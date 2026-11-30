@@ -490,73 +490,7 @@ pub fn audio(
         cancel,
     )
 }
-fn timestamp(s: &str) -> Result<u64> {
-    let (h, rest) = s.split_once(':').context("Bad timestamp")?;
-    let (m, rest) = rest.split_once(':').context("Bad timestamp")?;
-    let (sec, ms) = rest.split_once(',').context("Bad timestamp")?;
-    ensure!(
-        h.len() >= 2 && m.len() == 2 && sec.len() == 2 && ms.len() == 3,
-        "Bad timestamp width"
-    );
-    let h: u64 = h.parse()?;
-    let m: u64 = m.parse()?;
-    let sec: u64 = sec.parse()?;
-    let ms: u64 = ms.parse()?;
-    ensure!(
-        h < 100000 && m < 60 && sec < 60 && ms < 1000,
-        "Timestamp out of range"
-    );
-    Ok(((h * 60 + m) * 60 + sec) * 1000 + ms)
-}
-pub fn validate_srt(txt: &str, srt: &str, seconds: f64) -> Result<usize> {
-    ensure!(
-        seconds.is_finite() && seconds > 0.,
-        "Invalid audio duration"
-    );
-    ensure!(
-        !txt.contains('\0') && !srt.contains('\0'),
-        "Unexpected NUL in transcript"
-    );
-    let clean = srt.replace("\r\n", "\n");
-    if clean.trim().is_empty() {
-        ensure!(txt.trim().is_empty(), "TXT/SRT disagree about speech");
-        return Ok(0);
-    }
-    ensure!(!txt.trim().is_empty(), "TXT empty but SRT contains speech");
-    let mut prev = 0;
-    let mut prev_end = 0;
-    let mut count = 0;
-    let mut cue_text = String::new();
-    for block in clean.trim().split("\n\n").filter(|x| !x.trim().is_empty()) {
-        let mut lines = block.lines();
-        let n: usize = lines.next().context("Missing cue number")?.trim().parse()?;
-        count += 1;
-        ensure!(n == count, "SRT cue order invalid");
-        let (a, b) = lines
-            .next()
-            .context("Missing cue timestamp")?
-            .split_once(" --> ")
-            .context("Bad SRT timestamp separator")?;
-        let a = timestamp(a.trim())?;
-        let b = timestamp(b.trim())?;
-        ensure!(
-            a >= prev && b >= prev_end && b >= a && b as f64 <= seconds * 1000. + 1500.,
-            "SRT timestamps out of sequence or outside audio"
-        );
-        let body = lines.collect::<Vec<_>>().join(" ");
-        ensure!(!body.trim().is_empty(), "SRT cue missing text");
-        cue_text.push_str(&body);
-        cue_text.push(' ');
-        prev = a;
-        prev_end = b;
-    }
-    let normalize = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-    ensure!(
-        normalize(txt) == normalize(&cue_text),
-        "TXT/SRT text differs beyond whitespace; review outputs"
-    );
-    Ok(count)
-}
+pub use crate::subtitles::validate as validate_srt;
 pub fn whisper_preflight(c: &Config, cancel: &AtomicBool) -> Result<String> {
     safety::model_file(&c.whisper_settings.model)?;
     if c.whisper_settings.vad {
@@ -799,6 +733,7 @@ pub struct MusicWindow {
     pub start: f64,
     pub end: f64,
     pub peak_confidence: f64,
+    pub evidence_count: usize,
 }
 
 pub fn music_windows(events: &[SoundEvent], duration: f64) -> Vec<MusicWindow> {
@@ -810,19 +745,53 @@ pub fn music_windows(events: &[SoundEvent], duration: f64) -> Vec<MusicWindow> {
             start: e.start,
             end: (e.start + e.duration).min(duration),
             peak_confidence: e.confidence,
+            evidence_count: 1,
         })
         .collect();
     windows.sort_by(|a, b| a.start.total_cmp(&b.start));
     let mut merged: Vec<MusicWindow> = Vec::new();
+    let mut last_start = None;
     for window in windows {
         if let Some(previous) = merged.last_mut().filter(|p| window.start <= p.end) {
             previous.end = previous.end.max(window.end);
             previous.peak_confidence = previous.peak_confidence.max(window.peak_confidence);
+            if last_start != Some(window.start) {
+                previous.evidence_count += 1;
+            }
         } else {
+            last_start = Some(window.start);
             merged.push(window);
+            continue;
         }
+        last_start = Some(window.start);
     }
     merged
+}
+
+pub const MUSIC_TRANSCRIPT_FILES: [&str; 2] =
+    ["transcript-with-music.txt", "transcript-with-music.srt"];
+
+pub fn write_music_transcript(
+    directory: &Path,
+    transcript: &Saved,
+    windows: &[MusicWindow],
+) -> Result<bool> {
+    use std::io::Read;
+    if windows.iter().all(|window| window.evidence_count < 2) {
+        return Ok(false);
+    }
+    let mut txt = String::new();
+    let mut srt = String::new();
+    safety::open_artifact(&transcript.path.join("transcript.txt"))?.read_to_string(&mut txt)?;
+    safety::open_artifact(&transcript.path.join("transcript.srt"))?.read_to_string(&mut srt)?;
+    let Some((txt, srt)) =
+        crate::subtitles::annotate(&txt, &srt, transcript.artifact.duration, windows)?
+    else {
+        return Ok(false);
+    };
+    safety::write_new(&directory.join(MUSIC_TRANSCRIPT_FILES[0]), txt.as_bytes())?;
+    safety::write_new(&directory.join(MUSIC_TRANSCRIPT_FILES[1]), srt.as_bytes())?;
+    Ok(true)
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1065,6 +1034,11 @@ pub fn classify(
     let mut names = vec!["classification.json"];
     if c.sound {
         names.push("sound-events.jsonl");
+    }
+    if let (Some(transcript), Some(windows)) = (&tr, &music) {
+        if write_music_transcript(&p, transcript, windows)? {
+            names.extend(MUSIC_TRANSCRIPT_FILES);
+        }
     }
     commit(
         root,

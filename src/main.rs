@@ -10,6 +10,7 @@ mod process;
 mod review;
 mod safety;
 mod stream;
+mod subtitles;
 mod wav;
 mod webdav;
 use anyhow::{ensure, Context, Result};
@@ -1307,6 +1308,29 @@ impl App {
                 None => {
                     ui.label("This classification has no sound analysis.");
                 }
+            }
+            if self
+                .review_music
+                .as_ref()
+                .is_some_and(|windows| windows.iter().any(|w| w.evidence_count >= 2))
+                && ui
+                    .add_enabled(
+                        !busy && self.ready,
+                        egui::Button::new("Save / show transcript with [music]"),
+                    )
+                    .clicked()
+            {
+                self.review_status = match root(&self.config).and_then(|root| {
+                    review::export_music_transcript(
+                        &root,
+                        media,
+                        &self.review_id,
+                        &AtomicBool::new(false),
+                    )
+                }) {
+                    Ok(path) => format!("Transcript with music markers: {}", path.display()),
+                    Err(error) => format!("{error:#}"),
+                };
             }
             ui.label("Approved labels (one per line)");
             ui.text_edit_multiline(&mut self.review_labels);

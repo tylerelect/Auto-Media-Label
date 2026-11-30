@@ -62,9 +62,7 @@ pub struct ClassificationReview {
     pub music: Option<Vec<MusicWindow>>,
 }
 
-pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<ClassificationReview> {
-    let saved = current_classification(root, m, cancel)?;
-    let tags = classification_tags(&saved)?;
+fn detected_music(saved: &Saved, cancel: &AtomicBool) -> Result<Option<Vec<MusicWindow>>> {
     let music = if saved.artifact.files.contains_key("sound-events.jsonl") {
         // Derive it from the validated events so older classifications work too.
         let file = safety::open_artifact(&saved.path.join("sound-events.jsonl"))?;
@@ -80,12 +78,67 @@ pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Classifica
     } else {
         None
     };
+    Ok(music)
+}
+
+pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<ClassificationReview> {
+    let saved = current_classification(root, m, cancel)?;
+    let tags = classification_tags(&saved)?;
+    let music = detected_music(&saved, cancel)?;
     Ok(ClassificationReview {
         id: saved.artifact.id,
         tags,
         music,
     })
 }
+
+pub fn export_music_transcript(
+    root: &Path,
+    m: &Media,
+    id: &str,
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
+    let _lock = safety::lock_root(root)?;
+    let saved = current_classification(root, m, cancel)?;
+    ensure!(
+        saved.artifact.id == id,
+        "Classification changed; reload review before exporting"
+    );
+    if pipeline::MUSIC_TRANSCRIPT_FILES
+        .iter()
+        .all(|name| saved.artifact.files.contains_key(*name))
+    {
+        return Ok(saved.path);
+    }
+    let windows = detected_music(&saved, cancel)?.context("Sound analysis is required")?;
+    ensure!(
+        windows.iter().any(|w| w.evidence_count >= 2),
+        "No sustained music to annotate"
+    );
+    let transcript = pipeline::artifacts(root, m, Stage::Transcript)?
+        .into_iter()
+        .find(|t| t.artifact.id == saved.artifact.parent)
+        .context("Transcribe this recording and classify it again first")?;
+    pipeline::validate_saved(root, &transcript, cancel)?;
+    let dir = safety::new_run(root, "transcript-exports", &m.key)?;
+    ensure!(
+        pipeline::write_music_transcript(&dir, &transcript, &windows)?,
+        "No new music markers to export"
+    );
+    let files: std::collections::BTreeMap<_, _> = pipeline::MUSIC_TRANSCRIPT_FILES
+        .into_iter()
+        .map(|name| Ok((name, safety::hash_artifact(&dir.join(name), cancel)?)))
+        .collect::<Result<_>>()?;
+    safety::json_new(
+        &dir.join("manifest.json"),
+        &serde_json::json!({
+            "key": m.key, "revision": m.revision,
+            "transcript_id": transcript.artifact.id, "classification_id": id, "files": files,
+        }),
+    )?;
+    Ok(dir)
+}
+
 pub fn save(
     root: &Path,
     m: &Media,

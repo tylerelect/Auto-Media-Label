@@ -759,13 +759,39 @@ fn truncated_original_cannot_be_verified_or_cached() {
 }
 
 #[test]
-fn review_reads_music_windows_from_existing_classifications() {
+fn review_exports_music_transcripts_from_existing_classifications() {
     let root = output();
     let cancel = AtomicBool::new(false);
     let media = seed_audio(&root);
     let audio = pipeline::artifacts(&root, &media, pipeline::Stage::Audio)
         .unwrap()
         .remove(0);
+    let transcript = safety::new_run(&root, "transcripts", &media.key).unwrap();
+    let text = b"Mostly speech\n";
+    let srt = b"1\n00:00:00,000 --> 00:00:02,000\nMostly speech\n";
+    safety::write_new(&transcript.join("transcript.txt"), text).unwrap();
+    safety::write_new(&transcript.join("transcript.srt"), srt).unwrap();
+    let transcript_id = transcript.file_name().unwrap().to_str().unwrap().to_owned();
+    let transcript_manifest = pipeline::Artifact {
+        stage: "transcripts".into(),
+        key: media.key.clone(),
+        revision: media.revision.clone(),
+        fingerprint: "legacy-transcript".into(),
+        parent: audio.artifact.id,
+        id: transcript_id.clone(),
+        duration: 2.,
+        files: ["transcript.txt", "transcript.srt"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name.into(),
+                    safety::hash_artifact(&transcript.join(name), &cancel).unwrap(),
+                )
+            })
+            .collect(),
+        detail: serde_json::json!({}),
+    };
+    safety::json_new(&transcript.join("manifest.json"), &transcript_manifest).unwrap();
     let path = safety::new_run(&root, "metadata", &media.key).unwrap();
     safety::json_new(
         &path.join("classification.json"),
@@ -777,6 +803,7 @@ fn review_reads_music_windows_from_existing_classifications() {
 {"start":0.75,"duration":0.75,"label":"speech","confidence":0.96}
 {"start":1,"duration":0.5,"label":"background_music","confidence":0.7}
 {"start":1.75,"duration":0.75,"label":"music","confidence":0.79}
+{"start":1.75,"duration":0.75,"label":"background_music","confidence":0.77}
 {"completed":true}
 "#;
     safety::write_new(&path.join("sound-events.jsonl"), events.as_bytes()).unwrap();
@@ -794,7 +821,7 @@ fn review_reads_music_windows_from_existing_classifications() {
         key: media.key.clone(),
         revision: media.revision.clone(),
         fingerprint: "legacy".into(),
-        parent: audio.artifact.id,
+        parent: transcript_id,
         id: path.file_name().unwrap().to_str().unwrap().into(),
         duration: 2.,
         files,
@@ -810,8 +837,46 @@ fn review_reads_music_windows_from_existing_classifications() {
         (0.5, 1.5, 0.82)
     );
     assert_eq!((music[1].start, music[1].end), (1.75, 2.));
+    assert_eq!((music[0].evidence_count, music[1].evidence_count), (2, 1));
+    let exported =
+        crate::review::export_music_transcript(&root, &media, &review.id, &cancel).unwrap();
+    assert_eq!(
+        fs::read_to_string(exported.join("transcript-with-music.txt")).unwrap(),
+        "[music]\nMostly speech\n"
+    );
+    let revised_srt = fs::read_to_string(exported.join("transcript-with-music.srt")).unwrap();
+    assert_eq!(
+        pipeline::validate_srt("[music]\nMostly speech", &revised_srt, 2.).unwrap(),
+        1
+    );
+    assert_eq!(fs::read(transcript.join("transcript.txt")).unwrap(), text);
+    assert_eq!(fs::read(transcript.join("transcript.srt")).unwrap(), srt);
     assert_eq!(
         fs::read_to_string(path.join("sound-events.jsonl")).unwrap(),
         events
     );
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let helper = root.join("sound-helper.sh");
+        let script = format!("#!/bin/sh\nprintf '%s' '{events}'\n");
+        safety::write_new(&helper, script.as_bytes()).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = Config {
+            min_free_gib: 0,
+            native_helper: helper.to_str().unwrap().into(),
+            ..Config::default()
+        };
+        let fresh = pipeline::classify(&config, &root, &media, true, &cancel, |_, _| {}).unwrap();
+        pipeline::validate_saved(&root, &fresh, &cancel).unwrap();
+        assert_eq!(
+            fs::read(fresh.path.join("transcript-with-music.txt")).unwrap(),
+            fs::read(exported.join("transcript-with-music.txt")).unwrap()
+        );
+        assert_eq!(
+            crate::review::export_music_transcript(&root, &media, &fresh.artifact.id, &cancel)
+                .unwrap(),
+            fresh.path
+        );
+    }
 }
