@@ -1,3 +1,4 @@
+mod classification;
 mod config;
 mod index;
 #[cfg(test)]
@@ -42,13 +43,15 @@ struct Row {
     audio: bool,
     transcript: bool,
     tags: bool,
+    category: Option<String>,
+    tag_names: Vec<String>,
     review: bool,
     no_audio: bool,
 }
 enum Msg {
     Check(Check),
     Library(Vec<Row>),
-    MediaRow(Row),
+    MediaRow(Box<Row>),
     Status(String),
     Progress(String, f32),
     ScanCount(usize),
@@ -116,12 +119,28 @@ fn media_row(root: &Path, m: &Media) -> Row {
         .rev()
         .find(|x| Some(x.artifact.parent.as_str()) == last);
     let parent = tr.map(|x| x.artifact.id.as_str()).or(last);
+    let classification = k
+        .iter()
+        .rev()
+        .find(|x| Some(x.artifact.parent.as_str()) == parent);
     Row {
         media: m.clone(),
         date: library::filename_date(&m.relative),
         audio: !a.is_empty(),
         transcript: tr.is_some(),
-        tags: k.iter().any(|x| Some(x.artifact.parent.as_str()) == parent),
+        tags: classification.is_some(),
+        category: classification.map(|x| {
+            x.artifact.detail["primary_category"]
+                .as_str()
+                .unwrap_or("Unknown")
+                .into()
+        }),
+        tag_names: classification
+            .and_then(|x| x.artifact.detail["tags"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str().map(str::to_owned))
+            .collect(),
         review: tr.is_some_and(|x| x.artifact.detail["empty_requires_review"] == true),
         no_audio: a.is_empty() && journal::known_no_audio(root, m).unwrap_or(false),
     }
@@ -502,7 +521,7 @@ fn worker(
                     &serde_json::json!({"media":m,"stage":s.folder(),"success":success,"detail":detail}),
                 )?;
                 status(&tx, format!("{} · {} · {}", m.relative, s.folder(), detail));
-                let _ = tx.send(Msg::MediaRow(media_row(&root, m)));
+                let _ = tx.send(Msg::MediaRow(Box::new(media_row(&root, m))));
                 if !success {
                     if !no_audio {
                         errors += 1;
@@ -561,6 +580,11 @@ struct App {
     review_note: String,
     review_status: String,
     review_music: Option<Vec<pipeline::MusicWindow>>,
+    review_category: String,
+    approved_category: String,
+    review_semantic_status: String,
+    category_filter: String,
+    tag_filter: String,
 }
 impl App {
     fn new() -> Self {
@@ -604,6 +628,11 @@ impl App {
             review_note: String::new(),
             review_status: String::new(),
             review_music: None,
+            review_category: String::new(),
+            approved_category: String::new(),
+            review_semantic_status: String::new(),
+            category_filter: String::new(),
+            tag_filter: String::new(),
         };
         a.start(Job::Diagnose);
         a
@@ -663,7 +692,7 @@ impl App {
                             .iter_mut()
                             .find(|row| row.media.key == updated.media.key)
                         {
-                            *row = updated;
+                            *row = *updated;
                         }
                     }
                     Ok(Msg::Status(s)) => {
@@ -1088,8 +1117,35 @@ impl App {
                 });
             if ui.button("Reset search").clicked() {
                 self.search = library::Search::default();
+                self.category_filter.clear();
+                self.tag_filter.clear();
                 changed = true;
             }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Category");
+            egui::ComboBox::from_id_salt("category-filter")
+                .selected_text(if self.category_filter.is_empty() {
+                    "All"
+                } else {
+                    &self.category_filter
+                })
+                .show_ui(ui, |ui| {
+                    changed |= ui
+                        .selectable_value(&mut self.category_filter, String::new(), "All")
+                        .changed();
+                    for category in classification::CATEGORIES {
+                        changed |= ui
+                            .selectable_value(
+                                &mut self.category_filter,
+                                (*category).to_owned(),
+                                *category,
+                            )
+                            .changed();
+                    }
+                });
+            ui.label("Tag contains");
+            changed |= ui.text_edit_singleline(&mut self.tag_filter).changed();
         });
         if changed {
             self.library_page = 0;
@@ -1101,10 +1157,21 @@ impl App {
                 return;
             }
         };
+        let tag_query = self.tag_filter.trim().to_lowercase();
         let mut filtered: Vec<_> = self
             .rows
             .iter()
             .filter(|r| filter.matches(&r.media, r.date, r.transcript, r.tags))
+            .filter(|r| {
+                self.category_filter.is_empty()
+                    || r.category.as_deref() == Some(self.category_filter.as_str())
+            })
+            .filter(|r| {
+                tag_query.is_empty()
+                    || r.tag_names
+                        .iter()
+                        .any(|t| t.to_lowercase().contains(&tag_query))
+            })
             .collect();
         use library::Sort;
         use std::cmp::Reverse;
@@ -1218,6 +1285,8 @@ impl App {
                     "Pending"
                 });
                 ui.label(if r.tags { "Review" } else { "Pending" });
+                ui.label(r.category.as_deref().unwrap_or("Pending"));
+                ui.label(r.tag_names.join(", "));
                 ui.end_row();
             }
         });
@@ -1262,6 +1331,9 @@ impl App {
                             .collect::<Vec<_>>()
                             .join("\n");
                         self.review_music = review.music;
+                        self.approved_category = review.category.clone();
+                        self.review_category = review.category;
+                        self.review_semantic_status = review.semantic_status;
                         self.review_media = Some(media);
                         self.review_status.clear();
                     }
@@ -1271,6 +1343,11 @@ impl App {
         }
         if let Some(media) = &self.review_media {
             ui.label(&media.relative);
+            ui.label(format!("Category: {}", self.review_category));
+            ui.label(format!(
+                "Semantic analysis: {}",
+                self.review_semantic_status
+            ));
             match &self.review_music {
                 Some(windows) if windows.is_empty() => {
                     ui.label("No music detected above the confidence threshold.");
@@ -1332,6 +1409,20 @@ impl App {
                     Err(error) => format!("{error:#}"),
                 };
             }
+            ui.horizontal(|ui| {
+                ui.label("Approved category");
+                egui::ComboBox::from_id_salt("approved-category")
+                    .selected_text(&self.approved_category)
+                    .show_ui(ui, |ui| {
+                        for category in classification::CATEGORIES {
+                            ui.selectable_value(
+                                &mut self.approved_category,
+                                (*category).to_owned(),
+                                *category,
+                            );
+                        }
+                    });
+            });
             ui.label("Approved labels (one per line)");
             ui.text_edit_multiline(&mut self.review_labels);
             ui.label("Evidence and review notes");
@@ -1344,10 +1435,11 @@ impl App {
                 .clicked()
             {
                 self.review_status = match root(&self.config).and_then(|root| {
-                    review::save(
+                    review::save_category(
                         &root,
                         media,
                         &self.review_id,
+                        Some(&self.approved_category),
                         &self.review_labels,
                         &self.review_note,
                         &AtomicBool::new(false),
@@ -1363,9 +1455,9 @@ impl App {
         }
     }
     fn show_diagnostics(&self, ui: &mut egui::Ui, running: bool) {
-        ui.heading("Startup diagnostics");
+        ui.heading("Diagnostics");
         if running {
-            ui.label("Readiness will appear when diagnostics finish.");
+            ui.label("Checking dependencies…");
         } else {
             let state = |ready| if ready { "Ready" } else { "Unavailable" };
             ui.label(format!(
@@ -1408,7 +1500,6 @@ impl eframe::App for App {
         let busy = self.rx.is_some();
         let diagnosing = busy && matches!(self.active_job, Job::Diagnose);
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.heading("PhotoPrism Organizer · 0.3");
             ui.horizontal_wrapped(|ui| {
                 ui.label(if diagnosing {
                     "Checking readiness"
@@ -1473,10 +1564,9 @@ impl eframe::App for App {
                     ui.selectable_value(&mut self.tab, i, *name);
                 }
                 ui.separator();
-                ui.label("Read-only source · retained outputs");
             });
-        egui::CentralPanel::default().show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{match self.tab{0=>self.show_diagnostics(ui,diagnosing),1=>{ui.heading("Media library");ui.horizontal_wrapped(|ui|{for (name,j) in [("Scan network",Job::Scan),("Recover scan (ignore old snapshot)",Job::RecoverScan),("Extract WAV",Job::Audio),("Transcribe",Job::Transcript),("Classify",Job::Classify),("Run all stages",Job::All),("Benchmark selected",Job::Benchmark)]{if ui.add_enabled(!busy&&self.ready&&match j{Job::Audio=>self.stage_ready[0],Job::Transcript=>self.stage_ready[1],Job::Classify=>self.stage_ready[2],Job::All=>self.stage_ready.iter().any(|x|*x),Job::Benchmark=>self.stage_ready[1]&&self.selected.len()==1,_=>true},egui::Button::new(name)).clicked(){self.start(j);}}});ui.checkbox(&mut self.force,"Force a new version for manually selected jobs");ui.label("No selected rows = all discovered files. Status indicates manifest presence; hashes are revalidated before reuse. Empty transcript requires review.");ui.horizontal(|ui|{ui.label("Search");if ui.text_edit_singleline(&mut self.search.text).changed(){self.library_page=0;}
-if ui.button("Clear selection").clicked(){self.selected.clear();}ui.label(format!("{} selected",self.selected.len()));});self.show_library_page(ui,busy);},2=>{ui.heading("Whisper configuration");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|whisper_ui(ui,&mut self.config,&mut self.whisper_tab));if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();self.review_media=None;}},3=>{ui.heading("Application settings");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|{let c=&mut self.config;field(ui,"WebDAV folder URL",&mut c.source,"Use the originals URL or a subfolder; no embedded credentials.");field(ui,"Username",&mut c.username,"Read-only WebDAV account recommended.");toggle(ui,"Use cached Internet password",&mut c.use_internet_keychain,"Match the WebDAV host, port, protocol, path, and account in macOS Keychain.");if !c.use_internet_keychain{field(ui,"Keychain service",&mut c.keychain_service,"Generic password item name, matching account in Keychain Access.");}toggle(ui,"Allow HTTP",&mut c.allow_http,"Only for trusted LAN; HTTP does not encrypt credentials or files.");field(ui,"Mounted source root",&mut c.mounted_source,"Optional direct network-mounted folder matching WebDAV root; blank uses retained HTTP download cache.");toggle(ui,"Direct WebDAV range streaming",&mut c.direct_stream,"Experimental; requires strong ETag, byte ranges and exact Content-Length. Blank mount required. No fallback.");field(ui,"Output root",&mut c.output,"Existing separate absolute local folder.");field(ui,"FFmpeg",&mut c.ffmpeg,"Executable path or PATH name.");field(ui,"FFprobe",&mut c.ffprobe,"Executable path or PATH name.");field(ui,"Whisper CLI",&mut c.whisper,"Executable path or PATH name.");field(ui,"Native helper",&mut c.native_helper,"Compiled Swift Metal and SoundAnalysis helper.");field(ui,"Diagnostic fixture",&mut c.fixture,"Bundled 2-second silent WAV.");number(ui,"Minimum free GiB",&mut c.min_free_gib,"Reserve space, no automatic cleanup.");toggle(ui,"Apple SoundAnalysis",&mut c.sound,"On-device audio event recognition.");field(ui,"Ollama model",&mut c.ollama_model,"Optional exact installed local model name; blank disables semantic analysis.");toggle(ui,"Automatic scan",&mut c.auto_scan,"While app is open and readiness verified.");number(ui,"Scan interval (minutes)",&mut c.scan_minutes,"Minimum one minute.");number(ui,"Benchmark seconds",&mut c.benchmark_seconds,"Benchmark first 1–600 seconds of selected validated WAV; output never replaces full transcript.");toggle(ui,"Auto-extract WAV",&mut c.auto_audio,"Process discovered or changed media after a scan.");toggle(ui,"Auto-transcribe",&mut c.auto_transcribe,"Transcribe validated audio after scan.");toggle(ui,"Auto-classify",&mut c.auto_classify,"Classify validated media after scan.");ui.separator();ui.label(format!("Loaded: {}",self.config_path));field(ui,"Save new config",&mut self.save_path,"Existing configs are never overwritten. Pass the new file path at launch.");if ui.button("Save configuration as new file").clicked(){let r=toml::to_string_pretty(&self.config).map_err(anyhow::Error::from).and_then(|s|safety::write_new(Path::new(&self.save_path),s.as_bytes()));self.logs.push(match r{Ok(())=>format!("Saved {}",self.save_path),Err(e)=>format!("Save failed: {e:#}")});}});if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();self.review_media=None;}},4=>{ui.heading("Activity and logs");for s in self.logs.iter().rev(){ui.label(s);ui.separator();}},5=>self.show_classification_review(ui,busy),_=>{ui.heading("PhotoPrism integration");ui.label("Read-only API identity preview. Server label writes remain disabled. Configure a separate read-scoped API token in Keychain, select one classified and locally reviewed video, then run preview.");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|{field(ui,"PhotoPrism API base URL",&mut self.config.api_base,"HTTPS, same origin as WebDAV, ending /api/v1/; blank disables preview.");field(ui,"API Keychain service",&mut self.config.api_keychain_service,"Separate read-scoped bearer token, same account name as configured username.");field(ui,"Originals folder prefix",&mut self.config.api_originals_prefix,"Relative path from PhotoPrism originals to the scanned WebDAV folder; blank for full originals root.");});if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();}let api_ready=self.checks.iter().any(|c|c.label=="PhotoPrism read-only API"&&c.ok);if ui.add_enabled(!busy&&self.ready&&api_ready&&self.selected.len()==1,egui::Button::new("Verify selected record and save preview")).clicked(){self.start(Job::SyncPreview);}ui.label("Preview verifies the original and compares approved labels with existing PhotoPrism labels. The report is saved locally.");}}});});
+        egui::CentralPanel::default().show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{match self.tab{0=>self.show_diagnostics(ui,diagnosing),1=>{ui.heading("Media library");ui.horizontal_wrapped(|ui|{for (name,j) in [("Scan network",Job::Scan),("Recover scan (ignore old snapshot)",Job::RecoverScan),("Extract WAV",Job::Audio),("Transcribe",Job::Transcript),("Classify",Job::Classify),("Run all stages",Job::All),("Benchmark selected",Job::Benchmark)]{if ui.add_enabled(!busy&&self.ready&&match j{Job::Audio=>self.stage_ready[0],Job::Transcript=>self.stage_ready[1],Job::Classify=>self.stage_ready[2],Job::All=>self.stage_ready.iter().any(|x|*x),Job::Benchmark=>self.stage_ready[1]&&self.selected.len()==1,_=>true},egui::Button::new(name)).clicked(){self.start(j);}}});ui.checkbox(&mut self.force,"Create a new version");ui.label("With no selection, processing applies to every discovered video.");ui.horizontal(|ui|{ui.label("Search");if ui.text_edit_singleline(&mut self.search.text).changed(){self.library_page=0;}
+if ui.button("Clear selection").clicked(){self.selected.clear();}ui.label(format!("{} selected",self.selected.len()));});self.show_library_page(ui,busy);},2=>{ui.heading("Whisper configuration");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|whisper_ui(ui,&mut self.config,&mut self.whisper_tab));if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();self.review_media=None;}},3=>{ui.heading("Application settings");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|{let c=&mut self.config;field(ui,"WebDAV folder URL",&mut c.source,"Use the originals URL or a subfolder; no embedded credentials.");field(ui,"Username",&mut c.username,"Read-only WebDAV account recommended.");toggle(ui,"Use cached Internet password",&mut c.use_internet_keychain,"Match the WebDAV host, port, protocol, path, and account in macOS Keychain.");if !c.use_internet_keychain{field(ui,"Keychain service",&mut c.keychain_service,"Generic password item name, matching account in Keychain Access.");}toggle(ui,"Allow HTTP",&mut c.allow_http,"Only for trusted LAN; HTTP does not encrypt credentials or files.");field(ui,"Mounted source root",&mut c.mounted_source,"Optional direct network-mounted folder matching WebDAV root; blank uses retained HTTP download cache.");toggle(ui,"Direct WebDAV range streaming",&mut c.direct_stream,"Experimental; requires strong ETag, byte ranges and exact Content-Length. Blank mount required. No fallback.");field(ui,"Output root",&mut c.output,"Existing separate absolute local folder.");field(ui,"FFmpeg",&mut c.ffmpeg,"Executable path or PATH name.");field(ui,"FFprobe",&mut c.ffprobe,"Executable path or PATH name.");field(ui,"Whisper CLI",&mut c.whisper,"Executable path or PATH name.");field(ui,"Native helper",&mut c.native_helper,"Compiled Swift Metal and SoundAnalysis helper.");field(ui,"Diagnostic fixture",&mut c.fixture,"Bundled 2-second silent WAV.");number(ui,"Minimum free GiB",&mut c.min_free_gib,"Reserve space, no automatic cleanup.");toggle(ui,"Apple SoundAnalysis",&mut c.sound,"On-device audio event recognition.");field(ui,"Ollama model",&mut c.ollama_model,"Optional exact installed local model name; blank disables semantic analysis.");toggle(ui,"Automatic scan",&mut c.auto_scan,"While app is open and readiness verified.");number(ui,"Scan interval (minutes)",&mut c.scan_minutes,"Minimum one minute.");number(ui,"Benchmark seconds",&mut c.benchmark_seconds,"Benchmark first 1–600 seconds of selected validated WAV; output never replaces full transcript.");toggle(ui,"Auto-extract WAV",&mut c.auto_audio,"Process discovered or changed media after a scan.");toggle(ui,"Auto-transcribe",&mut c.auto_transcribe,"Transcribe validated audio after scan.");toggle(ui,"Auto-classify",&mut c.auto_classify,"Classify validated media after scan.");ui.separator();ui.label(format!("Loaded: {}",self.config_path));field(ui,"Save new config",&mut self.save_path,"Existing configs are never overwritten. Pass the new file path at launch.");if ui.button("Save configuration as new file").clicked(){let r=toml::to_string_pretty(&self.config).map_err(anyhow::Error::from).and_then(|s|safety::write_new(Path::new(&self.save_path),s.as_bytes()));self.logs.push(match r{Ok(())=>format!("Saved {}",self.save_path),Err(e)=>format!("Save failed: {e:#}")});}});if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();self.review_media=None;}},4=>{ui.heading("Activity");for s in self.logs.iter().rev(){ui.label(s);ui.separator();}},5=>self.show_classification_review(ui,busy),_=>{ui.heading("PhotoPrism integration");ui.label("Select one video with an approved local review. Use a separate read-only API token from Keychain.");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|{field(ui,"PhotoPrism API base URL",&mut self.config.api_base,"HTTPS, same origin as WebDAV, ending /api/v1/; blank disables preview.");field(ui,"API Keychain service",&mut self.config.api_keychain_service,"Separate read-scoped bearer token, same account name as configured username.");field(ui,"Originals folder prefix",&mut self.config.api_originals_prefix,"Relative path from PhotoPrism originals to the scanned WebDAV folder; blank for full originals root.");});if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();}let api_ready=self.checks.iter().any(|c|c.label=="PhotoPrism read-only API"&&c.ok);if ui.add_enabled(!busy&&self.ready&&api_ready&&self.selected.len()==1,egui::Button::new("Verify selected record and save preview")).clicked(){self.start(Job::SyncPreview);}ui.label("Preview saves a local comparison.");}}});});
     }
 }
 fn main() -> eframe::Result<()> {

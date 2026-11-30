@@ -2,10 +2,10 @@ use crate::pipeline::MusicWindow;
 use anyhow::{ensure, Context, Result};
 use std::fmt::Write;
 
-struct Cue {
-    start: u64,
-    end: u64,
-    text: String,
+pub(crate) struct Cue {
+    pub start: u64,
+    pub end: u64,
+    pub text: String,
 }
 
 fn timestamp(s: &str) -> Result<u64> {
@@ -26,7 +26,7 @@ fn timestamp(s: &str) -> Result<u64> {
     );
     Ok(((h * 60 + m) * 60 + sec) * 1000 + ms)
 }
-fn cues(srt: &str, seconds: f64) -> Result<Vec<Cue>> {
+pub(crate) fn cues(srt: &str, seconds: f64) -> Result<Vec<Cue>> {
     ensure!(
         seconds.is_finite() && seconds > 0.,
         "Invalid audio duration"

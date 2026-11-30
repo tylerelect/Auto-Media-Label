@@ -17,6 +17,8 @@ pub struct Review {
     pub key: String,
     pub revision: String,
     pub classification_id: String,
+    #[serde(default)]
+    pub category: Option<String>,
     pub labels: Vec<String>,
     pub note: String,
 }
@@ -60,6 +62,8 @@ pub struct ClassificationReview {
     pub id: String,
     pub tags: Vec<Tag>,
     pub music: Option<Vec<MusicWindow>>,
+    pub category: String,
+    pub semantic_status: String,
 }
 
 fn detected_music(saved: &Saved, cancel: &AtomicBool) -> Result<Option<Vec<MusicWindow>>> {
@@ -86,6 +90,14 @@ pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Classifica
     let tags = classification_tags(&saved)?;
     let music = detected_music(&saved, cancel)?;
     Ok(ClassificationReview {
+        category: saved.artifact.detail["primary_category"]
+            .as_str()
+            .unwrap_or("Unknown")
+            .into(),
+        semantic_status: saved.artifact.detail["semantic_status"]
+            .as_str()
+            .unwrap_or("unavailable")
+            .into(),
         id: saved.artifact.id,
         tags,
         music,
@@ -139,6 +151,7 @@ pub fn export_music_transcript(
     Ok(dir)
 }
 
+#[cfg(test)]
 pub fn save(
     root: &Path,
     m: &Media,
@@ -147,6 +160,21 @@ pub fn save(
     note: &str,
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
+    save_category(root, m, id, None, labels, note, cancel)
+}
+pub fn save_category(
+    root: &Path,
+    m: &Media,
+    id: &str,
+    category: Option<&str>,
+    labels: &str,
+    note: &str,
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
+    ensure!(
+        category.is_none_or(|c| crate::classification::CATEGORIES.contains(&c)),
+        "Invalid review category"
+    );
     let _lock = safety::lock_root(root)?;
     let (current, _) = suggestions(root, m, cancel)?;
     ensure!(
@@ -172,6 +200,7 @@ pub fn save(
         key: m.key.clone(),
         revision: m.revision.clone(),
         classification_id: id.into(),
+        category: category.map(str::to_owned),
         labels: clean,
         note: note.into(),
     };
