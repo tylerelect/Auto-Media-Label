@@ -18,14 +18,24 @@ macOS-first Rust/egui desktop application under development. Rust builds and syn
 ## Build when ready (Mac)
 
 1. macOS 12+ (Apple Silicon recommended), Xcode Command Line Tools, stable Rust from https://rustup.rs/, FFmpeg/FFprobe and a recent Whisper.cpp CLI. If using Homebrew, install tools if available and verify paths. Models are not bundled. Use official GGML models and provide trusted SHA-256 values where available. Missing expected hash means the app records a fingerprint but cannot authenticate the model.
-2. From project directory compile the Swift helper to a **new** output filename (do not overwrite an existing helper):
+2. Copy `config.example.toml` to a new filename. Set the WebDAV URL, account, local output directory, and model paths. The output directory must already exist and be separate from the originals. Use a read-only credential from Keychain. Enable `use_internet_keychain` to match an existing Internet password by host, port, protocol, WebDAV path, and account. HTTP requires explicit opt-in and sends credentials in plaintext.
+3. From the repository root, build and launch the debug app:
 
    ```sh
-   swiftc -O native/diagnostics.swift -o native/diagnostics -framework Metal -framework SoundAnalysis -framework CoreMedia
+   ./scripts/launch-dev.sh config.toml
    ```
 
-3. Copy `config.example.toml` to a new filename. Set WebDAV folder URL, account, separate existing absolute local output directory and model path. In Keychain Access, create a generic password with configured service and account. Alternatively, enable `use_internet_keychain` to use an Internet password matching the exact host, port, protocol, WebDAV path, and account. Use read-only source credentials; HTTPS preferred. HTTP requires explicit opt-in and exposes credentials and media on the LAN. Do not use the originals volume or alias as the output root. Choose one of the input modes; a mount and direct streaming cannot both be enabled. Direct streaming disabled by default; use only after range compatibility testing. Tool paths may be absolute; relative paths resolve from launch directory. No model auto-install.
-4. `cargo check --all-targets`, `cargo test --all-targets`, `cargo run --release -- config.toml`. The committed Cargo.lock pins dependency resolution; use --locked for reproducible builds. Build tooling is outside the running app's no-delete policy.
+   The launcher builds the Swift helper when needed and uses `cargo run --locked`. It defaults to the repository's `config.toml` when no path is given.
+4. Build optimized macOS binaries:
+
+   ```sh
+   ./scripts/build-prod.sh
+   cd target/prod
+   ./photoprism-organizer /absolute/path/to/config.toml
+   ```
+
+   The output directory contains the app executable, native helper, diagnostic fixture, and example config. Run from that directory so the default relative helper and fixture paths resolve. The build targets the current Mac and does not sign, notarize, or publish an installer. Both scripts expect Cargo and Swift on `PATH`. Set `CARGO` to use a different Cargo executable.
+
 5. Start with disposable synthetic read-only media. Diagnostics run on launch and after settings changes when explicitly requested. Scan, select one video, extract, transcribe, classify. All automation off by default; enable only after integration tests. Save settings to a new filename and launch with that filename.
 6. Optional API preview: configure HTTPS base ending `/api/v1/` on same origin as WebDAV, separate read-scoped bearer token in Keychain (same account, configured separate service), and originals prefix if WebDAV scans a subfolder. Run diagnostics; select one current classified recording, save local review in Classification Review, then run preview. API preview reads current labels and records which approved labels are missing in the local report. For direct-streamed audio the original hash was not retained; the preview verifies current ETag and computes hashes then. Server must support GET/ETag, exact file search, and the photo detail endpoint; API is fail-closed. Preview may fail for large originals because full conditional GET has a 90-second deadline.
 
