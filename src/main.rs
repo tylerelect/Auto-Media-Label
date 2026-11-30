@@ -115,6 +115,46 @@ fn media_row(root: &Path, m: &Media) -> Row {
         no_audio: a.is_empty() && journal::known_no_audio(root, m).unwrap_or(false),
     }
 }
+fn diagnose_whisper(
+    c: &Config,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(&str, f32),
+) -> Result<String> {
+    progress("Checking Whisper model SHA-256 and CLI options", 0.6);
+    let (mut args, _, v) = pipeline::whisper_profile(c, cancel)?;
+    args.extend(["--file".into(), c.fixture.clone()]);
+    progress("Running Whisper on the diagnostic WAV", 0.8);
+    let out = process::MediaSandbox::default().run(
+        &c.whisper,
+        &args,
+        cancel,
+        Duration::from_secs(600),
+    )?;
+    let l = out.stderr.to_lowercase();
+    ensure!(
+        l.contains("whisper_print_timings") || out.stdout.contains("whisper_print_timings"),
+        "No inference completion timings"
+    );
+    ensure!(
+        !l.contains("failed to") && !l.contains("error:"),
+        "Whisper smoke inference reported an error"
+    );
+    if c.whisper_settings.gpu {
+        ensure!(
+            pipeline::gpu_confirmed(&l),
+            "Metal backend not confirmed by CLI logs"
+        );
+    }
+    Ok(format!(
+        "{}; smoke inference completed; hash recorded{}",
+        v.trim(),
+        if c.whisper_settings.expected_sha256.is_empty() {
+            " (no trusted reference checksum supplied)"
+        } else {
+            " and checked against expected SHA-256"
+        }
+    ))
+}
 fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
     let mut ok = check(
         tx,
@@ -201,42 +241,12 @@ fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
     ok &= check(
         tx,
         "Whisper flags, model SHA-256 and inference",
-        (move || {
-            let (mut args, _, v) = pipeline::whisper_profile(c, cancel)?;
-            args.extend(["--file".into(), c.fixture.clone()]);
-            let out = process::MediaSandbox::default().run(
-                &c.whisper,
-                &args,
-                cancel,
-                Duration::from_secs(600),
-            )?;
-            let l = out.stderr.to_lowercase();
-            ensure!(
-                l.contains("whisper_print_timings") || out.stdout.contains("whisper_print_timings"),
-                "No inference completion timings"
-            );
-            ensure!(
-                !l.contains("failed to") && !l.contains("error:"),
-                "Whisper smoke inference reported an error"
-            );
-            if c.whisper_settings.gpu {
-                ensure!(
-                    pipeline::gpu_confirmed(&l),
-                    "Metal backend not confirmed by CLI logs"
-                );
-            }
-            Ok(format!(
-                "{}; smoke inference completed; hash recorded{}",
-                v.trim(),
-                if c.whisper_settings.expected_sha256.is_empty() {
-                    " (no trusted reference checksum supplied)"
-                } else {
-                    " and checked against expected SHA-256"
-                }
-            ))
-        })(),
+        diagnose_whisper(c, cancel, |label, fraction| {
+            let _ = tx.send(Msg::Progress(label.into(), fraction));
+        }),
     );
     if c.sound {
+        let _ = tx.send(Msg::Progress("Checking Apple SoundAnalysis".into(), 0.9));
         ok &= check(
             tx,
             "Apple SoundAnalysis",
@@ -1084,6 +1094,36 @@ impl App {
         });
     }
 }
+impl App {
+    fn show_diagnostics(&self, ui: &mut egui::Ui, running: bool) {
+        ui.heading("Startup diagnostics");
+        if running {
+            ui.label("Readiness will appear when diagnostics finish.");
+        } else {
+            let state = |ready| if ready { "Ready" } else { "Unavailable" };
+            ui.label(format!(
+                "Audio: {} · Transcription: {} · Classification: {}",
+                state(self.stage_ready[0]),
+                state(self.stage_ready[1]),
+                state(self.stage_ready[2])
+            ));
+        }
+        for check in &self.checks {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    let (color, result) = if check.ok {
+                        (egui::Color32::GREEN, "PASS")
+                    } else {
+                        (egui::Color32::RED, "FAIL")
+                    };
+                    ui.colored_label(color, result);
+                    ui.strong(&check.label);
+                });
+                ui.label(&check.detail);
+            });
+        }
+    }
+}
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll();
@@ -1099,10 +1139,13 @@ impl eframe::App for App {
             }
         }
         let busy = self.rx.is_some();
+        let diagnosing = busy && matches!(self.active_job, Job::Diagnose);
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.heading("PhotoPrism Organizer · 0.3");
             ui.horizontal_wrapped(|ui| {
-                ui.label(if self.ready {
+                ui.label(if diagnosing {
+                    "Checking readiness"
+                } else if self.ready {
                     "Source and output ready"
                 } else {
                     "Source/output readiness not verified"
@@ -1147,7 +1190,7 @@ impl eframe::App for App {
                 ui.separator();
                 ui.label("Read-only source · retained outputs");
             });
-        egui::CentralPanel::default().show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{match self.tab{0=>{ui.heading("Startup diagnostics");ui.label(format!("Stage readiness: Audio {} · Transcription {} · Classification {}",self.stage_ready[0],self.stage_ready[1],self.stage_ready[2]));for c in &self.checks{ui.group(|ui|{ui.horizontal(|ui|{ui.colored_label(if c.ok{egui::Color32::GREEN}else{egui::Color32::RED},if c.ok{"PASS"}else{"FAIL"});ui.strong(&c.label);});ui.label(&c.detail);});}},1=>{ui.heading("Media library");ui.horizontal_wrapped(|ui|{for (name,j) in [("Scan network",Job::Scan),("Recover scan (ignore old snapshot)",Job::RecoverScan),("Extract WAV",Job::Audio),("Transcribe",Job::Transcript),("Classify",Job::Classify),("Run all stages",Job::All),("Benchmark selected",Job::Benchmark)]{if ui.add_enabled(!busy&&self.ready&&match j{Job::Audio=>self.stage_ready[0],Job::Transcript=>self.stage_ready[1],Job::Classify=>self.stage_ready[2],Job::All=>self.stage_ready.iter().any(|x|*x),Job::Benchmark=>self.stage_ready[1]&&self.selected.len()==1,_=>true},egui::Button::new(name)).clicked(){self.start(j);}}});ui.checkbox(&mut self.force,"Force a new version for manually selected jobs");ui.label("No selected rows = all discovered files. Status indicates manifest presence; hashes are revalidated before reuse. Empty transcript requires review.");ui.horizontal(|ui|{ui.label("Search");if ui.text_edit_singleline(&mut self.search).changed(){self.library_page=0;}
+        egui::CentralPanel::default().show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{match self.tab{0=>self.show_diagnostics(ui,diagnosing),1=>{ui.heading("Media library");ui.horizontal_wrapped(|ui|{for (name,j) in [("Scan network",Job::Scan),("Recover scan (ignore old snapshot)",Job::RecoverScan),("Extract WAV",Job::Audio),("Transcribe",Job::Transcript),("Classify",Job::Classify),("Run all stages",Job::All),("Benchmark selected",Job::Benchmark)]{if ui.add_enabled(!busy&&self.ready&&match j{Job::Audio=>self.stage_ready[0],Job::Transcript=>self.stage_ready[1],Job::Classify=>self.stage_ready[2],Job::All=>self.stage_ready.iter().any(|x|*x),Job::Benchmark=>self.stage_ready[1]&&self.selected.len()==1,_=>true},egui::Button::new(name)).clicked(){self.start(j);}}});ui.checkbox(&mut self.force,"Force a new version for manually selected jobs");ui.label("No selected rows = all discovered files. Status indicates manifest presence; hashes are revalidated before reuse. Empty transcript requires review.");ui.horizontal(|ui|{ui.label("Search");if ui.text_edit_singleline(&mut self.search).changed(){self.library_page=0;}
 if ui.button("Clear selection").clicked(){self.selected.clear();}ui.label(format!("{} selected",self.selected.len()));});self.show_library_page(ui);},2=>{ui.heading("Whisper configuration");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|whisper_ui(ui,&mut self.config,&mut self.whisper_tab));if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();self.review_media=None;}},3=>{ui.heading("Application settings");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|{let c=&mut self.config;field(ui,"WebDAV folder URL",&mut c.source,"Use the originals URL or a subfolder; no embedded credentials.");field(ui,"Username",&mut c.username,"Read-only WebDAV account recommended.");toggle(ui,"Use cached Internet password",&mut c.use_internet_keychain,"Match the WebDAV host, port, protocol, path, and account in macOS Keychain.");if !c.use_internet_keychain{field(ui,"Keychain service",&mut c.keychain_service,"Generic password item name, matching account in Keychain Access.");}toggle(ui,"Allow HTTP",&mut c.allow_http,"Only for trusted LAN; HTTP does not encrypt credentials or files.");field(ui,"Mounted source root",&mut c.mounted_source,"Optional direct network-mounted folder matching WebDAV root; blank uses retained HTTP download cache.");toggle(ui,"Direct WebDAV range streaming",&mut c.direct_stream,"Experimental; requires strong ETag, byte ranges and exact Content-Length. Blank mount required. No fallback.");field(ui,"Output root",&mut c.output,"Existing separate absolute local folder.");field(ui,"FFmpeg",&mut c.ffmpeg,"Executable path or PATH name.");field(ui,"FFprobe",&mut c.ffprobe,"Executable path or PATH name.");field(ui,"Whisper CLI",&mut c.whisper,"Executable path or PATH name.");field(ui,"Native helper",&mut c.native_helper,"Compiled Swift Metal and SoundAnalysis helper.");field(ui,"Diagnostic fixture",&mut c.fixture,"Bundled 2-second silent WAV.");number(ui,"Minimum free GiB",&mut c.min_free_gib,"Reserve space, no automatic cleanup.");toggle(ui,"Apple SoundAnalysis",&mut c.sound,"On-device audio event recognition.");field(ui,"Ollama model",&mut c.ollama_model,"Optional exact installed local model name; blank disables semantic analysis.");toggle(ui,"Automatic scan",&mut c.auto_scan,"While app is open and readiness verified.");number(ui,"Scan interval (minutes)",&mut c.scan_minutes,"Minimum one minute.");number(ui,"Benchmark seconds",&mut c.benchmark_seconds,"Benchmark first 1–600 seconds of selected validated WAV; output never replaces full transcript.");toggle(ui,"Auto-extract WAV",&mut c.auto_audio,"Process discovered or changed media after a scan.");toggle(ui,"Auto-transcribe",&mut c.auto_transcribe,"Transcribe validated audio after scan.");toggle(ui,"Auto-classify",&mut c.auto_classify,"Classify validated media after scan.");ui.separator();ui.label(format!("Loaded: {}",self.config_path));field(ui,"Save new config",&mut self.save_path,"Existing configs are never overwritten. Pass the new file path at launch.");if ui.button("Save configuration as new file").clicked(){let r=toml::to_string_pretty(&self.config).map_err(anyhow::Error::from).and_then(|s|safety::write_new(Path::new(&self.save_path),s.as_bytes()));self.logs.push(match r{Ok(())=>format!("Saved {}",self.save_path),Err(e)=>format!("Save failed: {e:#}")});}});if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();self.review_media=None;}},4=>{ui.heading("Activity and logs");for s in self.logs.iter().rev(){ui.label(s);ui.separator();}},5=>{ui.heading("Classification review");ui.label("Local review only. Choose exactly one media row in the library, then load its most recent classification.");if ui.add_enabled(!busy&&self.ready&&self.selected.len()==1,egui::Button::new("Load selected classification")).clicked(){self.review_media=None;let media=self.rows.iter().find(|r|self.selected.contains(&r.media.key)).map(|r|r.media.clone());if let Some(m)=media{match root(&self.config).and_then(|r|review::suggestions(&r,&m,&AtomicBool::new(false))){Ok((id,tags))=>{self.review_id=id;self.review_labels=tags.iter().map(|t|t.label.as_str()).collect::<Vec<_>>().join("\n");self.review_note=tags.iter().map(|t|format!("{}: {} (confidence {:?})",t.label,t.evidence,t.confidence)).collect::<Vec<_>>().join("\n");self.review_media=Some(m);self.review_status="Edit the proposed labels; evidence is shown in notes.".into();},Err(e)=>self.review_status=format!("{e:#}")}}}
 if let Some(m)=self.review_media.clone(){ui.label(&m.relative);ui.label("Approved labels (one per line)");ui.text_edit_multiline(&mut self.review_labels);ui.label("Evidence and review notes");ui.text_edit_multiline(&mut self.review_note);if ui.add_enabled(!busy&&self.ready,egui::Button::new("Save new local review")).clicked(){self.review_status=match root(&self.config).and_then(|r|review::save(&r,&m,&self.review_id,&self.review_labels,&self.review_note,&AtomicBool::new(false))){Ok(p)=>format!("Review saved: {}",p.display()),Err(e)=>format!("{e:#}")};}}ui.label(&self.review_status);},_=>{ui.heading("PhotoPrism integration");ui.label("Read-only API identity preview. Server label writes remain disabled. Configure a separate read-scoped API token in Keychain, select one classified and locally reviewed video, then run preview.");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|{field(ui,"PhotoPrism API base URL",&mut self.config.api_base,"HTTPS, same origin as WebDAV, ending /api/v1/; blank disables preview.");field(ui,"API Keychain service",&mut self.config.api_keychain_service,"Separate read-scoped bearer token, same account name as configured username.");field(ui,"Originals folder prefix",&mut self.config.api_originals_prefix,"Relative path from PhotoPrism originals to the scanned WebDAV folder; blank for full originals root.");});if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();}let api_ready=self.checks.iter().any(|c|c.label=="PhotoPrism read-only API"&&c.ok);if ui.add_enabled(!busy&&self.ready&&api_ready&&self.selected.len()==1,egui::Button::new("Verify selected record and save preview")).clicked(){self.start(Job::SyncPreview);}ui.label("Preview verifies the original and compares approved labels with existing PhotoPrism labels. The report is saved locally.");}}});});
     }

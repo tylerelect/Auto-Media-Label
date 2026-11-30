@@ -20,5 +20,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 percent-encoding = "2"
 libc = "0.2"
 
+# Large model checksums run on every Whisper diagnostic, even in debug builds.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"

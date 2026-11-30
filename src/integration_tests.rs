@@ -486,6 +486,19 @@ fn real_native_transcription_classification_and_review() {
         ..Config::default()
     };
     let cancel = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let mut progress = Vec::new();
+    let result = crate::diagnose_whisper(&c, &cancel, |text, _| progress.push(text.to_owned()))
+        .expect("The same Whisper check used by startup diagnostics should succeed");
+    assert!(result.contains("smoke inference completed"));
+    assert_eq!(
+        progress,
+        [
+            "Checking Whisper model SHA-256 and CLI options",
+            "Running Whisper on the diagnostic WAV"
+        ]
+    );
+    println!("Whisper startup check passed in {:.2?}", started.elapsed());
     let transcript = pipeline::transcript(&c, &root, &media, false, &cancel, |_, _| {}).unwrap();
     pipeline::validate_saved(&root, &transcript, &cancel).unwrap();
     assert_eq!(
