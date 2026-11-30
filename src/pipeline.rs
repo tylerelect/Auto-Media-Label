@@ -557,23 +557,16 @@ pub fn validate_srt(txt: &str, srt: &str, seconds: f64) -> Result<usize> {
     );
     Ok(count)
 }
-pub fn whisper_profile(c: &Config, cancel: &AtomicBool) -> Result<(Vec<String>, String, String)> {
-    let executable = safety::executable_hash(&c.whisper, cancel)?;
+pub fn whisper_preflight(c: &Config, cancel: &AtomicBool) -> Result<String> {
+    safety::model_file(&c.whisper_settings.model)?;
+    if c.whisper_settings.vad {
+        safety::model_file(&c.whisper_settings.vad_model)?;
+    }
+    whisper_options(c, cancel)?;
+    Ok("Model files found and Whisper --help passed. Model integrity is checked when a job starts.".into())
+}
+fn whisper_options(c: &Config, cancel: &AtomicBool) -> Result<(Vec<String>, String)> {
     let a = c.whisper_settings.args()?;
-    let model = safety::model(
-        &c.whisper_settings.model,
-        &c.whisper_settings.expected_sha256,
-        cancel,
-    )?;
-    let vad = if c.whisper_settings.vad {
-        safety::model(
-            &c.whisper_settings.vad_model,
-            &c.whisper_settings.vad_sha256,
-            cancel,
-        )?
-    } else {
-        String::new()
-    };
     let h = MediaSandbox::default().short(&c.whisper, &["--help"], cancel)?;
     let h = format!("{}\n{}", h.stdout, h.stderr);
     let switches = [
@@ -612,6 +605,25 @@ pub fn whisper_profile(c: &Config, cancel: &AtomicBool) -> Result<(Vec<String>, 
             "Missing Whisper flag {flag}"
         );
     }
+    Ok((a, h))
+}
+pub fn whisper_profile(c: &Config, cancel: &AtomicBool) -> Result<(Vec<String>, String, String)> {
+    let executable = safety::executable_hash(&c.whisper, cancel)?;
+    let model = safety::model(
+        &c.whisper_settings.model,
+        &c.whisper_settings.expected_sha256,
+        cancel,
+    )?;
+    let vad = if c.whisper_settings.vad {
+        safety::model(
+            &c.whisper_settings.vad_model,
+            &c.whisper_settings.vad_sha256,
+            cancel,
+        )?
+    } else {
+        String::new()
+    };
+    let (a, h) = whisper_options(c, cancel)?;
     // Upstream whisper-cli builds do not necessarily implement --version.
     // The executable digest identifies all builds and detects replacement,
     // including two executables with identical version strings.

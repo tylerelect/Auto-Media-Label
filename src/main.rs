@@ -115,46 +115,6 @@ fn media_row(root: &Path, m: &Media) -> Row {
         no_audio: a.is_empty() && journal::known_no_audio(root, m).unwrap_or(false),
     }
 }
-fn diagnose_whisper(
-    c: &Config,
-    cancel: &AtomicBool,
-    mut progress: impl FnMut(&str, f32),
-) -> Result<String> {
-    progress("Checking Whisper model SHA-256 and CLI options", 0.6);
-    let (mut args, _, v) = pipeline::whisper_profile(c, cancel)?;
-    args.extend(["--file".into(), c.fixture.clone()]);
-    progress("Running Whisper on the diagnostic WAV", 0.8);
-    let out = process::MediaSandbox::default().run(
-        &c.whisper,
-        &args,
-        cancel,
-        Duration::from_secs(600),
-    )?;
-    let l = out.stderr.to_lowercase();
-    ensure!(
-        l.contains("whisper_print_timings") || out.stdout.contains("whisper_print_timings"),
-        "No inference completion timings"
-    );
-    ensure!(
-        !l.contains("failed to") && !l.contains("error:"),
-        "Whisper smoke inference reported an error"
-    );
-    if c.whisper_settings.gpu {
-        ensure!(
-            pipeline::gpu_confirmed(&l),
-            "Metal backend not confirmed by CLI logs"
-        );
-    }
-    Ok(format!(
-        "{}; smoke inference completed; hash recorded{}",
-        v.trim(),
-        if c.whisper_settings.expected_sha256.is_empty() {
-            " (no trusted reference checksum supplied)"
-        } else {
-            " and checked against expected SHA-256"
-        }
-    ))
-}
 fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
     let mut ok = check(
         tx,
@@ -238,12 +198,14 @@ fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
                 .map(|o| o.stdout),
         );
     }
+    let _ = tx.send(Msg::Progress(
+        "Checking Whisper model files and CLI help".into(),
+        0.75,
+    ));
     ok &= check(
         tx,
-        "Whisper flags, model SHA-256 and inference",
-        diagnose_whisper(c, cancel, |label, fraction| {
-            let _ = tx.send(Msg::Progress(label.into(), fraction));
-        }),
+        "Whisper configuration",
+        pipeline::whisper_preflight(c, cancel),
     );
     if c.sound {
         let _ = tx.send(Msg::Progress("Checking Apple SoundAnalysis".into(), 0.9));
@@ -690,7 +652,7 @@ impl App {
                         && passed("FFprobe")
                         && passed("FFmpeg / FFprobe fixture"),
                     self.ready
-                        && passed("Whisper flags, model SHA-256 and inference")
+                        && passed("Whisper configuration")
                         && (!self.config.whisper_settings.gpu || passed("Metal")),
                     self.ready
                         && (self.config.sound || !self.config.ollama_model.is_empty())
@@ -1102,7 +1064,7 @@ impl App {
         } else {
             let state = |ready| if ready { "Ready" } else { "Unavailable" };
             ui.label(format!(
-                "Audio: {} · Transcription: {} · Classification: {}",
+                "Audio: {} · Transcription setup: {} · Classification: {}",
                 state(self.stage_ready[0]),
                 state(self.stage_ready[1]),
                 state(self.stage_ready[2])

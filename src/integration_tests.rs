@@ -451,8 +451,23 @@ printf 'whisper_print_timings\n' >&2
     safety::write_new(&exe, script.as_bytes()).unwrap();
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
     let cancel = AtomicBool::new(false);
-    let before = pipeline::whisper_profile(&c, &cancel).unwrap().1;
+    // Startup should succeed without running inference or hashing the model.
+    // This fixture only writes output when an explicit output path is supplied.
+    assert!(pipeline::whisper_preflight(&c, &cancel).is_ok());
+    let mut wrong_checksum = c.clone();
+    wrong_checksum.whisper_settings.expected_sha256 = "0".repeat(64);
+    assert!(pipeline::whisper_preflight(&wrong_checksum, &cancel).is_ok());
     let media = seed_audio(&root);
+    let error = pipeline::transcript(&wrong_checksum, &root, &media, false, &cancel, |_, _| {})
+        .unwrap_err();
+    assert!(error.to_string().contains("Model SHA-256 mismatch"));
+    let mut missing_vad = c.clone();
+    missing_vad.whisper_settings.vad_model = root.join("missing-vad.bin").to_str().unwrap().into();
+    assert!(pipeline::whisper_preflight(&missing_vad, &cancel)
+        .unwrap_err()
+        .to_string()
+        .contains("Missing or empty model"));
+    let before = pipeline::whisper_profile(&c, &cancel).unwrap().1;
     let saved = pipeline::transcript(&c, &root, &media, false, &cancel, |_, _| {}).unwrap();
     assert_eq!(saved.artifact.detail["empty_requires_review"], true);
     assert_eq!(
@@ -487,17 +502,8 @@ fn real_native_transcription_classification_and_review() {
     };
     let cancel = AtomicBool::new(false);
     let started = std::time::Instant::now();
-    let mut progress = Vec::new();
-    let result = crate::diagnose_whisper(&c, &cancel, |text, _| progress.push(text.to_owned()))
-        .expect("The same Whisper check used by startup diagnostics should succeed");
-    assert!(result.contains("smoke inference completed"));
-    assert_eq!(
-        progress,
-        [
-            "Checking Whisper model SHA-256 and CLI options",
-            "Running Whisper on the diagnostic WAV"
-        ]
-    );
+    let result = pipeline::whisper_preflight(&c, &cancel).unwrap();
+    assert!(result.contains("Whisper --help passed"));
     println!("Whisper startup check passed in {:.2?}", started.elapsed());
     let transcript = pipeline::transcript(&c, &root, &media, false, &cancel, |_, _| {}).unwrap();
     pipeline::validate_saved(&root, &transcript, &cancel).unwrap();

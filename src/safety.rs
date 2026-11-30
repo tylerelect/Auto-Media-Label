@@ -177,12 +177,16 @@ pub fn free(root: &Path, min: u64, extra: u64) -> Result<u64> {
     );
     Ok(b)
 }
-pub fn model(p: &str, expected: &str, cancel: &AtomicBool) -> Result<String> {
+pub fn model_file(p: &str) -> Result<&Path> {
     let path = Path::new(p);
     ensure!(
-        path.is_file() && fs::metadata(path)?.len() > 0,
+        fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0),
         "Missing or empty model: {p}"
     );
+    Ok(path)
+}
+pub fn model(p: &str, expected: &str, cancel: &AtomicBool) -> Result<String> {
+    let path = model_file(p)?;
     ensure!(
         expected.is_empty()
             || (expected.len() == 64 && expected.bytes().all(|x| x.is_ascii_hexdigit())),
