@@ -39,6 +39,12 @@ macOS-first Rust/egui desktop application under development. Rust builds and syn
 5. Start with disposable synthetic read-only media. Diagnostics run on launch and after settings changes when explicitly requested. Scan, select one video, extract, transcribe, classify. All automation off by default; enable only after integration tests. Save settings to a new filename and launch with that filename.
 6. Optional API preview: configure HTTPS base ending `/api/v1/` on same origin as WebDAV, separate read-scoped bearer token in Keychain (same account, configured separate service), and originals prefix if WebDAV scans a subfolder. Run diagnostics; select one current classified recording, save local review in Classification Review, then run preview. API preview reads current labels and records which approved labels are missing in the local report. For direct-streamed audio the original hash was not retained; the preview verifies current ETag and computes hashes then. Server must support GET/ETag, exact file search, and the photo detail endpoint; API is fail-closed. Preview may fail for large originals because full conditional GET has a 90-second deadline.
 
+## Search, progress, and music
+
+- Media Library filters combine filename/path text, folder, extension, date range, file size in MiB, and missing outputs. Filename dates come from patterns such as `20261128_230828000_iOS.mp4`, `VID_2026-11-28.mp4`, or `2026_11_28.mp4`. Unknown sizes and dates fall outside bounded filters. Choose **Select matches** to limit processing to the current results across all pages. Changing a filter does not clear existing selections.
+- Scans show the number of videos found while WebDAV enumerates the library. Processing shows separate batch and current-stage bars.
+- With Apple SoundAnalysis enabled, **Classification Review → Load selected classification** shows when music was first detected and the approximate intervals. It can read earlier runs that saved sound events. The reported start is the beginning of a classifier window, and confidence is the peak within an interval.
+
 ## Output layout
 
 ```

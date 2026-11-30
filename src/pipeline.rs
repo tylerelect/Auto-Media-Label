@@ -793,6 +793,38 @@ pub struct SoundEvent {
     pub label: String,
     pub confidence: f64,
 }
+/// Times describe overlapping classifier windows, not exact track boundaries.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MusicWindow {
+    pub start: f64,
+    pub end: f64,
+    pub peak_confidence: f64,
+}
+
+pub fn music_windows(events: &[SoundEvent], duration: f64) -> Vec<MusicWindow> {
+    let mut windows: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e.label.as_str(), "music" | "background_music"))
+        .filter(|e| e.confidence >= 0.65 && e.start >= 0. && e.start < duration && e.duration > 0.)
+        .map(|e| MusicWindow {
+            start: e.start,
+            end: (e.start + e.duration).min(duration),
+            peak_confidence: e.confidence,
+        })
+        .collect();
+    windows.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut merged: Vec<MusicWindow> = Vec::new();
+    for window in windows {
+        if let Some(previous) = merged.last_mut().filter(|p| window.start <= p.end) {
+            previous.end = previous.end.max(window.end);
+            previous.peak_confidence = previous.peak_confidence.max(window.peak_confidence);
+        } else {
+            merged.push(window);
+        }
+    }
+    merged
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Tag {
     pub label: String,
@@ -882,11 +914,29 @@ pub fn classify(
     let mut tags: Vec<Tag> = vec![];
     if c.sound {
         progress(0.15, "Running SoundAnalysis");
-        let out = MediaSandbox::default().run(
+        let mut last_progress = 0.15;
+        let sound_progress_span = if c.ollama_model.is_empty() {
+            0.75
+        } else {
+            0.49
+        };
+        let out = MediaSandbox::default().run_guarded(
             &c.native_helper,
             &args(&["analyze", &string(&audio.path.join("audio.wav"))?]),
             cancel,
             Duration::from_secs(86400),
+            |line| {
+                if let Ok(event) = serde_json::from_str::<SoundEvent>(line) {
+                    let fraction =
+                        ((event.start + event.duration) / audio.artifact.duration).clamp(0., 1.);
+                    let next = 0.15 + sound_progress_span * fraction as f32;
+                    if next - last_progress >= 0.01 {
+                        last_progress = next;
+                        progress(next, "Analyzing sound and music");
+                    }
+                }
+            },
+            || Ok(()),
         )?;
         safety::write_new(&p.join("sound-events.jsonl"), out.stdout.as_bytes())?;
         let mut scores: BTreeMap<String, f64> = BTreeMap::new();
@@ -989,9 +1039,12 @@ pub fn classify(
         }
     }
     safety::check_cancel(cancel)?;
+    let music = c
+        .sound
+        .then(|| music_windows(&events, audio.artifact.duration));
     safety::json_new(
         &p.join("classification.json"),
-        &json!({"media":m,"tags":tags,"event_count":events.len(),"semantic_excerpt_only":!c.ollama_model.is_empty(),"review_required":true}),
+        &json!({"media":m,"tags":tags,"event_count":events.len(),"music_windows":music,"semantic_excerpt_only":!c.ollama_model.is_empty(),"review_required":true}),
     )?;
     validate_saved(root, &audio, cancel)?;
     if let Some(t) = &tr {

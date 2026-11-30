@@ -757,3 +757,61 @@ fn truncated_original_cannot_be_verified_or_cached() {
         assert!(!entry.unwrap().path().join("receipt.json").exists());
     }
 }
+
+#[test]
+fn review_reads_music_windows_from_existing_classifications() {
+    let root = output();
+    let cancel = AtomicBool::new(false);
+    let media = seed_audio(&root);
+    let audio = pipeline::artifacts(&root, &media, pipeline::Stage::Audio)
+        .unwrap()
+        .remove(0);
+    let path = safety::new_run(&root, "metadata", &media.key).unwrap();
+    safety::json_new(
+        &path.join("classification.json"),
+        &serde_json::json!({"tags":[]}),
+    )
+    .unwrap();
+    let events = r#"{"start":0,"duration":0.75,"label":"music","confidence":0.24}
+{"start":0.5,"duration":0.75,"label":"music","confidence":0.82}
+{"start":0.75,"duration":0.75,"label":"speech","confidence":0.96}
+{"start":1,"duration":0.5,"label":"background_music","confidence":0.7}
+{"start":1.75,"duration":0.75,"label":"music","confidence":0.79}
+{"completed":true}
+"#;
+    safety::write_new(&path.join("sound-events.jsonl"), events.as_bytes()).unwrap();
+    let files = ["classification.json", "sound-events.jsonl"]
+        .into_iter()
+        .map(|file| {
+            (
+                file.into(),
+                safety::hash_artifact(&path.join(file), &cancel).unwrap(),
+            )
+        })
+        .collect();
+    let manifest = pipeline::Artifact {
+        stage: "metadata".into(),
+        key: media.key.clone(),
+        revision: media.revision.clone(),
+        fingerprint: "legacy".into(),
+        parent: audio.artifact.id,
+        id: path.file_name().unwrap().to_str().unwrap().into(),
+        duration: 2.,
+        files,
+        detail: serde_json::json!({}),
+    };
+    safety::json_new(&path.join("manifest.json"), &manifest).unwrap();
+
+    let review = crate::review::inspect(&root, &media, &cancel).unwrap();
+    let music = review.music.unwrap();
+    assert_eq!(music.len(), 2);
+    assert_eq!(
+        (music[0].start, music[0].end, music[0].peak_confidence),
+        (0.5, 1.5, 0.82)
+    );
+    assert_eq!((music[1].start, music[1].end), (1.75, 2.));
+    assert_eq!(
+        fs::read_to_string(path.join("sound-events.jsonl")).unwrap(),
+        events
+    );
+}

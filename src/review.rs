@@ -1,6 +1,6 @@
 //! Local review records are immutable. They never alter generated classification or PhotoPrism.
 use crate::{
-    pipeline::{self, Stage, Tag},
+    pipeline::{self, MusicWindow, Saved, Stage, Tag},
     safety,
     webdav::Media,
 };
@@ -8,6 +8,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
@@ -19,7 +20,7 @@ pub struct Review {
     pub labels: Vec<String>,
     pub note: String,
 }
-pub fn suggestions(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<(String, Vec<Tag>)> {
+fn current_classification(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Saved> {
     let audio = pipeline::artifacts(root, m, Stage::Audio)?
         .pop()
         .context("No current audio artifact")?;
@@ -41,9 +42,49 @@ pub fn suggestions(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<(Strin
         .find(|k| k.artifact.parent == parent)
         .context("No current classification to review; classify current audio/transcript first")?;
     pipeline::validate_saved(root, &s, cancel)?;
-    let v: serde_json::Value = safety::read_json(&s.path.join("classification.json"))?;
-    let tags = serde_json::from_value(v["tags"].clone())?;
-    Ok((s.artifact.id, tags))
+    Ok(s)
+}
+
+fn classification_tags(saved: &Saved) -> Result<Vec<Tag>> {
+    let v: serde_json::Value = safety::read_json(&saved.path.join("classification.json"))?;
+    Ok(serde_json::from_value(v["tags"].clone())?)
+}
+
+pub fn suggestions(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<(String, Vec<Tag>)> {
+    let saved = current_classification(root, m, cancel)?;
+    let tags = classification_tags(&saved)?;
+    Ok((saved.artifact.id, tags))
+}
+
+pub struct ClassificationReview {
+    pub id: String,
+    pub tags: Vec<Tag>,
+    pub music: Option<Vec<MusicWindow>>,
+}
+
+pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<ClassificationReview> {
+    let saved = current_classification(root, m, cancel)?;
+    let tags = classification_tags(&saved)?;
+    let music = if saved.artifact.files.contains_key("sound-events.jsonl") {
+        // Derive it from the validated events so older classifications work too.
+        let file = safety::open_artifact(&saved.path.join("sound-events.jsonl"))?;
+        let mut events = Vec::new();
+        for line in BufReader::new(file).lines() {
+            safety::check_cancel(cancel)?;
+            let line = line?;
+            if line != r#"{"completed":true}"# {
+                events.push(serde_json::from_str(&line)?);
+            }
+        }
+        Some(pipeline::music_windows(&events, saved.artifact.duration))
+    } else {
+        None
+    };
+    Ok(ClassificationReview {
+        id: saved.artifact.id,
+        tags,
+        music,
+    })
 }
 pub fn save(
     root: &Path,
