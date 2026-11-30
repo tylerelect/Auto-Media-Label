@@ -1,3 +1,14 @@
+# v0.3 read-only deployment follow-up
+
+- Constrained FFmpeg, FFprobe, Whisper, and the Swift helper with macOS sandbox rules.
+- Limited child writes to their named new artifacts and streaming connections to the job’s loopback port.
+- Made new run directories private and rejected linked lock files and artifacts.
+- Verified mounted originals byte-for-byte by SHA-256 against the current WebDAV revision.
+- Compared approved local labels with current PhotoPrism labels in a read-only local preview.
+- Added explicit support for exact-match cached Internet passwords for WebDAV.
+- Added library pagination, per-file row updates, batch progress, and estimated time remaining.
+- Covered truncated downloads, sandbox denials, mount identity, and PhotoPrism label read-back with synthetic tests.
+
 # v0.3 implementation and verification follow-up
 
 - Applied the requested Whisper defaults, including large-v3 and Silero v6.2.0 paths, English, beam 8, context 128, and VAD settings.

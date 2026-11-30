@@ -69,7 +69,35 @@ impl Server {
                     ["PROPFIND", "GET", "HEAD"].contains(&method),
                     "Unexpected mutation: {method}"
                 );
-                let (status, headers, body) = if method == "PROPFIND" {
+                let (status, headers, body) = if path.starts_with("/api/v1/") {
+                    use serde_json::json;
+                    use sha1::{Digest, Sha1};
+                    assert_eq!(method, "GET");
+                    assert!(header
+                        .to_lowercase()
+                        .contains("authorization: bearer synthetic-token"));
+                    let hash = hex::encode(Sha1::digest(&blob));
+                    let uid = "p123456789";
+                    let name = "organ %.wav";
+                    let response = if path.starts_with("/api/v1/photos?") {
+                        assert!(path.contains(&hash));
+                        let exact = json!({"UID":uid,"FileName":name,"FileRoot":"/","Hash":hash});
+                        if fault == "duplicate-api" {
+                            json!([exact, exact])
+                        } else {
+                            json!([exact, {"UID":"p987654321","FileName":"elsewhere/organ %.wav","FileRoot":"/","Hash":hash}])
+                        }
+                    } else {
+                        assert_eq!(path, "/api/v1/photos/p123456789");
+                        json!({"UID":uid,"Labels":[{"Label":{"Name":"Organ"}}],
+                            "Files":[{"Name":name,"Root":"/","Hash":if fault == "stale-api" { "bogus" } else { &hash }}]})
+                    };
+                    (
+                        "200 OK",
+                        "Content-Type: application/json\r\n".into(),
+                        response.to_string().into_bytes(),
+                    )
+                } else if method == "PROPFIND" {
                     let item = format!("<d:response><d:href>/dav/organ%20%25.wav</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>\"v1\"</d:getetag><d:getcontentlength>{}</d:getcontentlength><d:getcontenttype>video/mp4</d:getcontenttype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>", blob.len());
                     let collection = "<d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>";
                     let content = if path == "/dav/" {
@@ -132,7 +160,13 @@ impl Server {
                     body.len()
                 );
                 if method != "HEAD" {
-                    let _ = socket.write_all(&body);
+                    let body =
+                        if fault == "truncated" && method == "GET" && path.starts_with("/dav/") {
+                            &body[..body.len() / 2]
+                        } else {
+                            &body
+                        };
+                    let _ = socket.write_all(body);
                 }
             }
         });
@@ -346,6 +380,9 @@ fn seed_audio(root: &std::path::Path) -> crate::webdav::Media {
         revision: safety::hash_bytes(b"synthetic revision"),
         reliable: false,
     };
+    seed_audio_for(root, m)
+}
+fn seed_audio_for(root: &std::path::Path, m: crate::webdav::Media) -> crate::webdav::Media {
     let path = safety::new_run(root, "audio", &m.key).unwrap();
     safety::write_new(
         &path.join("audio.wav"),
@@ -406,7 +443,8 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 [ -n "$base" ] || exit 98
-(set -C; : > "$base.txt"; : > "$base.srt") || exit 97
+set -C
+: > "$base.txt" && : > "$base.srt" || exit 97
 printf 'whisper_print_timings\n' >&2
 "#
     );
@@ -514,4 +552,189 @@ fn scan_and_job_recovery_preserve_prior_records() {
     assert!(crate::index::load_scan(&root, "synthetic").is_err());
     assert_eq!(fs::read(corrupt).unwrap(), b"incomplete JSON");
     assert_eq!(fs::read_dir(root.join("scans")).unwrap().count(), 2);
+}
+
+#[test]
+fn photo_preview_reads_existing_labels_and_rejects_identity_changes() {
+    for fault in ["", "duplicate-api", "stale-api"] {
+        use serde_json::json;
+        let root = output();
+        let server = Server::new(b"synthetic original".to_vec(), fault);
+        let dav = server.dav();
+        let cancel = AtomicBool::new(false);
+        let media = seed_audio_for(&root, dav.scan(&cancel, |_| {}).unwrap().remove(0));
+        let config = Config {
+            api_base: server.url.replace("/dav/", "/api/v1/"),
+            ..Config::default()
+        };
+        let audio = pipeline::artifacts(&root, &media, pipeline::Stage::Audio)
+            .unwrap()
+            .remove(0);
+        let path = safety::new_run(&root, "metadata", &media.key).unwrap();
+        let classification = path.join("classification.json");
+        safety::json_new(&classification, &json!({"tags":[]})).unwrap();
+        let id = path.file_name().unwrap().to_str().unwrap().to_owned();
+        let manifest = pipeline::Artifact {
+            stage: "metadata".into(),
+            key: media.key.clone(),
+            revision: media.revision.clone(),
+            fingerprint: "synthetic".into(),
+            parent: audio.artifact.id,
+            id: id.clone(),
+            duration: 2.,
+            files: [(
+                "classification.json".into(),
+                safety::hash_artifact(&classification, &cancel).unwrap(),
+            )]
+            .into(),
+            detail: json!({}),
+        };
+        safety::json_new(&path.join("manifest.json"), &manifest).unwrap();
+        crate::review::save(&root, &media, &id, "organ\nMusic session", "", &cancel).unwrap();
+
+        let result = crate::photoprism::preview_for_test(&config, &root, &dav, &media, &cancel);
+        if fault.is_empty() {
+            let preview: serde_json::Value = safety::read_json(&result.unwrap()).unwrap();
+            assert_eq!(preview["existing_labels"], json!(["Organ"]));
+            assert_eq!(preview["missing_labels"], json!(["Music session"]));
+            assert_eq!(preview["server_modified"], false);
+        } else {
+            let expected = if fault == "duplicate-api" {
+                "found 2"
+            } else {
+                "no longer matches"
+            };
+            assert!(result.unwrap_err().to_string().contains(expected));
+            assert!(!root.join("sync-previews").exists());
+        }
+        let requests = server.requests.lock().unwrap();
+        assert!(requests
+            .iter()
+            .any(|r| r.starts_with("GET /api/v1/photos?")));
+        assert!(requests
+            .iter()
+            .all(|r| r.starts_with("PROPFIND ") || r.starts_with("GET ")));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn media_sandbox_limits_writes_and_network_to_this_job() {
+    use crate::process::MediaSandbox;
+    let root = output();
+    let source = root.join("original.wav");
+    let dest = root.join("new.wav");
+    let stray = root.join("stray.wav");
+    safety::write_new(&source, b"original").unwrap();
+    let cancel = AtomicBool::new(false);
+    let sandbox = MediaSandbox {
+        outputs: &[&dest],
+        bridge_port: None,
+    };
+    let output = sandbox.short("/bin/sh", &[
+        "-c", r#"printf 'output' > "$1" || exit 1; if printf 'bad' > "$2"; then exit 2; fi; if printf 'bad' > "$3"; then exit 3; fi; exit 0"#,
+        "sh", dest.to_str().unwrap(), source.to_str().unwrap(), stray.to_str().unwrap()
+    ], &cancel);
+    assert!(output.is_ok());
+    assert_eq!(fs::read(&dest).unwrap(), b"output");
+    assert_eq!(fs::read(&source).unwrap(), b"original");
+    assert!(!stray.exists());
+    assert!(sandbox
+        .short("/bin/sh", &["-c", "exit 0"], &cancel)
+        .is_err());
+    assert!(MediaSandbox::default()
+        .short("/bin/sh", &["-c", "/usr/bin/true & wait $!"], &cancel)
+        .is_err());
+
+    let allowed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let denied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let allowed_port = allowed.local_addr().unwrap().port();
+    let denied_port = denied.local_addr().unwrap().port();
+    let connect = |sandbox: MediaSandbox<'_>, port: u16| {
+        sandbox.short(
+            "/usr/bin/nc",
+            &["-z", "-G", "1", "127.0.0.1", &port.to_string()],
+            &cancel,
+        )
+    };
+    assert!(connect(MediaSandbox::default(), allowed_port).is_err());
+    let bridge = || MediaSandbox {
+        bridge_port: Some(allowed_port),
+        ..Default::default()
+    };
+    assert!(connect(bridge(), allowed_port).is_ok());
+    assert!(connect(bridge(), denied_port).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_and_manifests_reject_linked_files() {
+    use std::os::unix::fs::symlink;
+    let root = output();
+    let source = root.join("original.json");
+    safety::write_new(&source, b"{}").unwrap();
+    let manifest = root.join("manifest.json");
+    fs::hard_link(&source, &manifest).unwrap();
+    assert!(safety::read_json::<serde_json::Value>(&manifest).is_err());
+    let lock = root.join(".organizer.lock");
+    fs::hard_link(&source, &lock).unwrap();
+    assert!(safety::lock_root(&root).is_err());
+    symlink(&source, root.join("symlink.json")).unwrap();
+    assert!(safety::read_json::<serde_json::Value>(&root.join("symlink.json")).is_err());
+    assert_eq!(fs::read(source).unwrap(), b"{}");
+}
+
+#[test]
+#[ignore = "requires an explicitly supplied PhotoPrism config and cached credentials"]
+fn live_read_only_webdav_collection_probe() {
+    let path = std::env::var_os("ORGANIZER_LIVE_CONFIG").expect("Set ORGANIZER_LIVE_CONFIG");
+    let config: Config = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let cancel = AtomicBool::new(false);
+    Dav::connect(&config, &cancel).unwrap().probe().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mounted_audio_rejects_a_same_length_source_mismatch() {
+    let mount = output();
+    let out = output();
+    let server = Server::new(b"real".to_vec(), "");
+    let dav = server.dav();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let media = dav.scan(&cancel, |_| {}).unwrap().remove(0);
+    let source = mount.join(&media.relative);
+    safety::write_new(&source, b"fake").unwrap();
+    let c = Config {
+        mounted_source: mount.to_str().unwrap().to_owned(),
+        ffmpeg: "/usr/bin/true".into(),
+        ffprobe: "/usr/bin/true".into(),
+        ..Config::default()
+    };
+    // The mount identity check runs before any conversion or output allocation.
+    let result = pipeline::audio(&c, &out, &dav, &media, false, &cancel, |_, _| {});
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("Mounted original differs"));
+    assert_eq!(fs::read(source).unwrap(), b"fake");
+    assert!(!out.join("audio").exists());
+}
+
+#[test]
+fn truncated_original_cannot_be_verified_or_cached() {
+    let root = output();
+    let server = Server::new(b"synthetic original".to_vec(), "truncated");
+    let dav = server.dav();
+    let cancel = AtomicBool::new(false);
+    let media = dav.scan(&cancel, |_| {}).unwrap().remove(0);
+    assert!(dav.original_hashes(&media, &cancel, |_| {}).is_err());
+    let config = Config {
+        min_free_gib: 0,
+        ..Config::default()
+    };
+    assert!(crate::webdav::cached_input(&config, &root, &dav, &media, &cancel, |_| {}).is_err());
+    let cache = root.join("cache").join(&media.key);
+    for entry in fs::read_dir(cache).unwrap() {
+        assert!(!entry.unwrap().path().join("receipt.json").exists());
+    }
 }

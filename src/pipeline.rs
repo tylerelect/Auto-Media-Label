@@ -1,6 +1,7 @@
 use crate::{
     config::Config,
-    process, safety,
+    process::MediaSandbox,
+    safety,
     webdav::{Dav, Media},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -123,7 +124,7 @@ pub fn validate_saved(root: &Path, s: &Saved, cancel: &AtomicBool) -> Result<()>
             "Invalid artifact file"
         );
         ensure!(
-            safety::hash_file(&p, cancel)? == *hash,
+            safety::hash_artifact(&p, cancel)? == *hash,
             "Artifact hash mismatch: {}",
             p.display()
         );
@@ -176,7 +177,7 @@ fn commit(
     let mut files = BTreeMap::new();
     for n in names {
         let p = path.join(n);
-        files.insert(n.to_string(), safety::hash_file(&p, cancel)?);
+        files.insert(n.to_string(), safety::hash_artifact(&p, cancel)?);
     }
     let artifact = Artifact {
         stage: stage.folder().into(),
@@ -195,9 +196,15 @@ fn commit(
     Ok(s)
 }
 pub fn probe(c: &Config, p: &Path, cancel: &AtomicBool) -> Result<Value> {
-    probe_input(c, &string(p)?, false, cancel)
+    probe_input(c, &string(p)?, None, cancel)
 }
-fn probe_input(c: &Config, p: &str, stream: bool, cancel: &AtomicBool) -> Result<Value> {
+fn probe_input(
+    c: &Config,
+    p: &str,
+    bridge_port: Option<u16>,
+    cancel: &AtomicBool,
+) -> Result<Value> {
+    let stream = bridge_port.is_some();
     let mut a = args(&[
         "-v",
         "error",
@@ -211,7 +218,11 @@ fn probe_input(c: &Config, p: &str, stream: bool, cancel: &AtomicBool) -> Result
         ]));
     }
     a.extend(args(&["-show_format", "-show_streams", "-of", "json", p]));
-    let result = process::run(&c.ffprobe, &a, cancel, Duration::from_secs(120), |_| {})?;
+    let result = MediaSandbox {
+        bridge_port,
+        ..Default::default()
+    }
+    .run(&c.ffprobe, &a, cancel, Duration::from_secs(120))?;
     ensure!(
         result.stderr.trim().is_empty(),
         "FFprobe reported errors: {}",
@@ -262,7 +273,7 @@ pub fn validate_wav(
             "WAV duration mismatch: expected {x:.3}s, got {d:.3}s"
         );
     }
-    let decoded = process::run(
+    let decoded = MediaSandbox::default().run(
         &c.ffmpeg,
         &args(&[
             "-nostdin",
@@ -281,7 +292,6 @@ pub fn validate_wav(
         ]),
         cancel,
         Duration::from_secs(86400),
-        |_| {},
     )?;
     ensure!(
         decoded.stderr.trim().is_empty(),
@@ -299,8 +309,16 @@ pub fn audio(
     cancel: &Arc<AtomicBool>,
     mut progress: impl FnMut(f32, &str),
 ) -> Result<Saved> {
-    let version = process::short(&c.ffmpeg, &["-version"], cancel)?.stdout;
-    let probe_version = process::short(&c.ffprobe, &["-version"], cancel)?.stdout;
+    ensure!(
+        !c.direct_stream || c.mounted_source.is_empty(),
+        "Select one source mode"
+    );
+    let version = MediaSandbox::default()
+        .short(&c.ffmpeg, &["-version"], cancel)?
+        .stdout;
+    let probe_version = MediaSandbox::default()
+        .short(&c.ffprobe, &["-version"], cancel)?
+        .stdout;
     let fp = safety::hash_bytes(&serde_json::to_vec(&(
         "pcm16-mono-16k-v2",
         &version,
@@ -308,39 +326,62 @@ pub fn audio(
         &c.mounted_source,
         c.direct_stream,
     ))?);
+    dav.verify(m)?;
+    let mounted = if c.mounted_source.is_empty() {
+        None
+    } else {
+        let path = crate::webdav::mounted(c, m)?;
+        ensure!(!path.starts_with(root), "Input overlaps output root");
+        let hash = safety::hash_file(&path, cancel)?;
+        let (_, remote_hash) = dav.original_hashes(m, cancel, |p| {
+            progress(p * 0.25, "Verifying mounted original against WebDAV")
+        })?;
+        ensure!(
+            hash == remote_hash,
+            "Mounted original differs from the WebDAV original"
+        );
+        Some((path, hash))
+    };
     if !force {
         if let Some(s) = latest(root, m, Stage::Audio, None, Some(&fp), cancel)? {
-            return Ok(s);
+            if mounted
+                .as_ref()
+                .is_none_or(|(_, hash)| s.artifact.detail["source_hash"].as_str() == Some(hash))
+            {
+                return Ok(s);
+            }
         }
     }
-    dav.verify(m)?;
     let path = safety::new_run(root, "audio", &m.key)?;
     let bridge = if c.direct_stream {
         Some(crate::stream::Bridge::start(dav, m, cancel.clone())?)
     } else {
         None
     };
-    let local = if bridge.is_some() {
-        None
-    } else if c.mounted_source.is_empty() {
+    let local = if let Some((path, _)) = &mounted {
+        Some(path.clone())
+    } else if bridge.is_none() {
         Some(crate::webdav::cached_input(c, root, dav, m, cancel, |p| {
             progress(p * 0.25, "Receiving source from WebDAV")
         })?)
     } else {
-        let p = crate::webdav::mounted(c, m)?;
-        ensure!(!p.starts_with(root), "Input overlaps output root");
-        Some(p)
+        None
     };
     let input = match (&bridge, &local) {
         (Some(b), _) => b.url.clone(),
         (_, Some(p)) => string(p)?,
         _ => bail!("No source input"),
     };
-    let source_hash = local
-        .as_ref()
-        .map(|p| safety::hash_file(p, cancel))
-        .transpose()?;
-    let meta = probe_input(c, &input, bridge.is_some(), cancel)?;
+    let source_hash = if let Some((_, hash)) = &mounted {
+        Some(hash.clone())
+    } else {
+        local
+            .as_ref()
+            .map(|p| safety::hash_file(p, cancel))
+            .transpose()?
+    };
+    let bridge_port = bridge.as_ref().map(|b| b.port);
+    let meta = probe_input(c, &input, bridge_port, cancel)?;
     if let Some(b) = &bridge {
         b.check()?;
     }
@@ -396,7 +437,11 @@ pub fn audio(
         "auto",
         &string(&output)?,
     ]));
-    let converted = process::run_guarded(
+    let converted = MediaSandbox {
+        outputs: &[&output],
+        bridge_port,
+    }
+    .run_guarded(
         &c.ffmpeg,
         &a,
         cancel,
@@ -529,7 +574,7 @@ pub fn whisper_profile(c: &Config, cancel: &AtomicBool) -> Result<(Vec<String>, 
     } else {
         String::new()
     };
-    let h = process::short(&c.whisper, &["--help"], cancel)?;
+    let h = MediaSandbox::default().short(&c.whisper, &["--help"], cancel)?;
     let h = format!("{}\n{}", h.stdout, h.stderr);
     let switches = [
         "--no-gpu",
@@ -574,7 +619,7 @@ pub fn whisper_profile(c: &Config, cancel: &AtomicBool) -> Result<(Vec<String>, 
         .split_whitespace()
         .any(|x| x.trim_end_matches(',') == "--version")
     {
-        let v = process::short(&c.whisper, &["--version"], cancel)?;
+        let v = MediaSandbox::default().short(&c.whisper, &["--version"], cancel)?;
         let text = format!("{}{}", v.stdout, v.stderr);
         ensure!(!text.trim().is_empty(), "Whisper version response empty");
         format!("{}; executable SHA-256 {executable}", text.trim())
@@ -664,7 +709,11 @@ pub fn transcript(
         &base,
         "--print-progress",
     ]));
-    let out = process::run_guarded(
+    let out = MediaSandbox {
+        outputs: &[&p.join("transcript.txt"), &p.join("transcript.srt")],
+        ..Default::default()
+    }
+    .run_guarded(
         &c.whisper,
         &a,
         cancel,
@@ -821,12 +870,11 @@ pub fn classify(
     let mut tags: Vec<Tag> = vec![];
     if c.sound {
         progress(0.15, "Running SoundAnalysis");
-        let out = process::run(
+        let out = MediaSandbox::default().run(
             &c.native_helper,
             &args(&["analyze", &string(&audio.path.join("audio.wav"))?]),
             cancel,
             Duration::from_secs(86400),
-            |_| {},
         )?;
         safety::write_new(&p.join("sound-events.jsonl"), out.stdout.as_bytes())?;
         let mut scores: BTreeMap<String, f64> = BTreeMap::new();
@@ -1020,7 +1068,11 @@ pub fn benchmark(
     }
     progress(0.05, "Benchmarking selected prefix");
     let started = std::time::Instant::now();
-    let output = process::run_guarded(
+    let output = MediaSandbox {
+        outputs: &[&p.join("sample.txt"), &p.join("sample.srt")],
+        ..Default::default()
+    }
+    .run_guarded(
         &c.whisper,
         &a,
         cancel,

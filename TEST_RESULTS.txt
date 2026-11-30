@@ -1,3 +1,26 @@
+Read-only deployment follow-up — 2026-11-30
+Platform: macOS 27.2.1, arm64, Apple M3 Max.
+Toolchain: Rust 1.100.1 with RUSTUP_HOME=/tmp/auto-media-rustup and CARGO_HOME=/tmp/auto-media-cargo.
+
+PASS baseline cargo test --all-targets --locked --offline: 20 passed.
+PASS cargo fmt --check
+PASS cargo check --all-targets --locked --offline
+PASS cargo clippy --all-targets --locked --offline: one existing too_many_arguments warning.
+PASS cargo test --all-targets --locked --offline: 25 passed, 3 ignored.
+     Synthetic read-only preview, link resistance, truncated bodies, mount hash mismatch, and OS sandbox restriction checks passed.
+PASS ORGANIZER_NATIVE_HELPER=/tmp/auto-media-diagnostics-v03 cargo --config 'profile.test.package.sha2.opt-level=3' test --locked --offline real_ -- --ignored --nocapture: 2 passed.
+     Real FFmpeg cache/direct streaming and real Whisper/VAD/SoundAnalysis under the production child-process policy.
+PASS python3 tests/external_smoke.py
+PASS python3 tests/edge_cases.py
+PASS cargo build --locked --offline and desktop startup with synthetic config.
+     The app remained running for 4 seconds without stderr output. Paging interactions were not exercised in this startup check.
+LIVE unauthenticated GET favorites and status returned HTTP 200.
+LIVE unauthenticated GET photos and depth-zero PROPFIND originals returned HTTP 401.
+LIVE HTTPS attempts failed on both tested ports. Keychain metadata matched the supplied WebDAV account and collection.
+     Authenticated live probe remains unexecuted. Only read requests were sent to the live server.
+
+Earlier verification:
+
 Current verification — 2026-11-30
 Platform: macOS 27.2.1, arm64, Apple M3 Max.
 Compiler: rustc 1.100.1 (20ddd0171 2026-11-25).

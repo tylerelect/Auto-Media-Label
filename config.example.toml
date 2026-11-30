@@ -2,6 +2,7 @@
 source = ""
 username = ""
 keychain_service = "PhotoPrism Organizer WebDAV"
+use_internet_keychain = false
 allow_http = false
 mounted_source = ""
 direct_stream = false

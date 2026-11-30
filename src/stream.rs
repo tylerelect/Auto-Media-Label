@@ -18,6 +18,7 @@ use std::{
 
 pub struct Bridge {
     pub url: String,
+    pub port: u16,
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -29,11 +30,8 @@ impl Bridge {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let token = safety::id();
-        let url = format!(
-            "http://127.0.0.1:{}/{}",
-            listener.local_addr()?.port(),
-            token
-        );
+        let port = listener.local_addr()?.port();
+        let url = format!("http://127.0.0.1:{port}/{token}");
         let stop = Arc::new(AtomicBool::new(false));
         let failed = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -84,6 +82,7 @@ impl Bridge {
         });
         Ok(Self {
             url,
+            port,
             stop,
             failed,
             worker: Some(worker),

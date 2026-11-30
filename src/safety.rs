@@ -22,7 +22,15 @@ pub fn hash_bytes(b: &[u8]) -> String {
     hex::encode(Sha256::digest(b))
 }
 pub fn hash_file(p: &Path, cancel: &AtomicBool) -> Result<String> {
-    let mut f = File::open(p).with_context(|| format!("Read {}", p.display()))?;
+    hash_reader(
+        File::open(p).with_context(|| format!("Read {}", p.display()))?,
+        cancel,
+    )
+}
+pub fn hash_artifact(p: &Path, cancel: &AtomicBool) -> Result<String> {
+    hash_reader(open_artifact(p)?, cancel)
+}
+fn hash_reader(mut f: File, cancel: &AtomicBool) -> Result<String> {
     let mut h = Sha256::new();
     let mut buf = [0; 65536];
     loop {
@@ -36,9 +44,9 @@ pub fn hash_file(p: &Path, cancel: &AtomicBool) -> Result<String> {
     Ok(hex::encode(h.finalize()))
 }
 /// Resolve the same executable selected by Command, then fingerprint its bytes.
-pub fn executable_hash(exe: &str, cancel: &AtomicBool) -> Result<String> {
+pub fn resolve_executable(exe: &str) -> Result<PathBuf> {
     let path = Path::new(exe);
-    let resolved = if path.components().count() > 1 || path.is_absolute() {
+    let resolved = if exe.contains(std::path::MAIN_SEPARATOR) {
         path.to_path_buf()
     } else {
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -59,7 +67,12 @@ pub fn executable_hash(exe: &str, cancel: &AtomicBool) -> Result<String> {
             })
             .context("Executable not found in PATH")?
     };
-    hash_file(&resolved, cancel)
+    resolved
+        .canonicalize()
+        .with_context(|| format!("Resolve executable {exe}"))
+}
+pub fn executable_hash(exe: &str, cancel: &AtomicBool) -> Result<String> {
+    hash_file(&resolve_executable(exe)?, cancel)
 }
 pub fn existing_root(p: &Path) -> Result<PathBuf> {
     ensure!(
@@ -105,7 +118,13 @@ pub fn dir(root: &Path, rel: &Path) -> Result<PathBuf> {
 pub fn new_run(root: &Path, kind: &str, key: &str) -> Result<PathBuf> {
     let parent = dir(root, &PathBuf::from(kind).join(key))?;
     let p = parent.join(id());
-    fs::create_dir(&p)?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&p)?;
     Ok(p)
 }
 pub fn create_new(p: &Path) -> Result<File> {
@@ -124,12 +143,30 @@ pub fn write_new(p: &Path, b: &[u8]) -> Result<()> {
 pub fn json_new<T: Serialize>(p: &Path, v: &T) -> Result<()> {
     write_new(p, &serde_json::to_vec_pretty(v)?)
 }
+pub fn open_artifact(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    validate_artifact_file(&file)?;
+    Ok(file)
+}
+fn validate_artifact_file(file: &File) -> Result<()> {
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "Expected a regular artifact file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(metadata.nlink() == 1, "Unexpected hard link in artifact");
+    }
+    Ok(())
+}
 pub fn read_json<T: DeserializeOwned>(p: &Path) -> Result<T> {
-    ensure!(
-        fs::symlink_metadata(p)?.is_file() && !fs::symlink_metadata(p)?.file_type().is_symlink(),
-        "Unsafe JSON input"
-    );
-    Ok(serde_json::from_reader(File::open(p)?)?)
+    Ok(serde_json::from_reader(open_artifact(p)?)?)
 }
 pub fn free(root: &Path, min: u64, extra: u64) -> Result<u64> {
     let b = fs2::available_space(root)?;
@@ -196,12 +233,17 @@ pub fn lock_root(root: &Path) -> Result<File> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&p)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600);
+    }
+    let f = options.open(&p)?;
+    validate_artifact_file(&f)?;
     f.try_lock_exclusive()
         .context("Another organizer job holds this output root; retry after it finishes")?;
     Ok(f)

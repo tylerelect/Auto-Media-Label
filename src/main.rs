@@ -45,6 +45,7 @@ struct Row {
 enum Msg {
     Check(Check),
     Library(Vec<Row>),
+    MediaRow(Row),
     Status(String),
     Progress(String, f32),
     Done(bool),
@@ -93,28 +94,26 @@ fn root(c: &Config) -> Result<PathBuf> {
     Ok(root)
 }
 fn rows(root: &Path, media: &[Media]) -> Vec<Row> {
-    media
+    media.iter().map(|m| media_row(root, m)).collect()
+}
+fn media_row(root: &Path, m: &Media) -> Row {
+    let a = pipeline::artifacts(root, m, Stage::Audio).unwrap_or_default();
+    let t = pipeline::artifacts(root, m, Stage::Transcript).unwrap_or_default();
+    let k = pipeline::artifacts(root, m, Stage::Classification).unwrap_or_default();
+    let last = a.last().map(|x| x.artifact.id.as_str());
+    let tr = t
         .iter()
-        .map(|m| {
-            let a = pipeline::artifacts(root, m, Stage::Audio).unwrap_or_default();
-            let t = pipeline::artifacts(root, m, Stage::Transcript).unwrap_or_default();
-            let k = pipeline::artifacts(root, m, Stage::Classification).unwrap_or_default();
-            let last = a.last().map(|x| x.artifact.id.as_str());
-            let tr = t
-                .iter()
-                .rev()
-                .find(|x| Some(x.artifact.parent.as_str()) == last);
-            let parent = tr.map(|x| x.artifact.id.as_str()).or(last);
-            Row {
-                media: m.clone(),
-                audio: !a.is_empty(),
-                transcript: tr.is_some(),
-                tags: k.iter().any(|x| Some(x.artifact.parent.as_str()) == parent),
-                review: tr.is_some_and(|x| x.artifact.detail["empty_requires_review"] == true),
-                no_audio: a.is_empty() && journal::known_no_audio(root, m).unwrap_or(false),
-            }
-        })
-        .collect()
+        .rev()
+        .find(|x| Some(x.artifact.parent.as_str()) == last);
+    let parent = tr.map(|x| x.artifact.id.as_str()).or(last);
+    Row {
+        media: m.clone(),
+        audio: !a.is_empty(),
+        transcript: tr.is_some(),
+        tags: k.iter().any(|x| Some(x.artifact.parent.as_str()) == parent),
+        review: tr.is_some_and(|x| x.artifact.detail["empty_requires_review"] == true),
+        no_audio: a.is_empty() && journal::known_no_audio(root, m).unwrap_or(false),
+    }
 }
 fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
     let mut ok = check(
@@ -131,25 +130,29 @@ fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
     let a = check(
         tx,
         "FFmpeg",
-        process::short(&c.ffmpeg, &["-version"], cancel).map(|x| {
-            x.stdout
-                .lines()
-                .next()
-                .unwrap_or("Version unavailable")
-                .to_owned()
-        }),
+        process::MediaSandbox::default()
+            .short(&c.ffmpeg, &["-version"], cancel)
+            .map(|x| {
+                x.stdout
+                    .lines()
+                    .next()
+                    .unwrap_or("Version unavailable")
+                    .to_owned()
+            }),
     );
     ok &= a;
     let b = check(
         tx,
         "FFprobe",
-        process::short(&c.ffprobe, &["-version"], cancel).map(|x| {
-            x.stdout
-                .lines()
-                .next()
-                .unwrap_or("Version unavailable")
-                .to_owned()
-        }),
+        process::MediaSandbox::default()
+            .short(&c.ffprobe, &["-version"], cancel)
+            .map(|x| {
+                x.stdout
+                    .lines()
+                    .next()
+                    .unwrap_or("Version unavailable")
+                    .to_owned()
+            }),
     );
     ok &= b;
     ok &= check(
@@ -190,7 +193,9 @@ fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
         ok &= check(
             tx,
             "Metal",
-            process::short(&c.native_helper, &["metal"], cancel).map(|o| o.stdout),
+            process::MediaSandbox::default()
+                .short(&c.native_helper, &["metal"], cancel)
+                .map(|o| o.stdout),
         );
     }
     ok &= check(
@@ -199,7 +204,12 @@ fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
         (move || {
             let (mut args, _, v) = pipeline::whisper_profile(c, cancel)?;
             args.extend(["--file".into(), c.fixture.clone()]);
-            let out = process::run(&c.whisper, &args, cancel, Duration::from_secs(600), |_| {})?;
+            let out = process::MediaSandbox::default().run(
+                &c.whisper,
+                &args,
+                cancel,
+                Duration::from_secs(600),
+            )?;
             let l = out.stderr.to_lowercase();
             ensure!(
                 l.contains("whisper_print_timings") || out.stdout.contains("whisper_print_timings"),
@@ -230,14 +240,20 @@ fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
         ok &= check(
             tx,
             "Apple SoundAnalysis",
-            process::short(&c.native_helper, &["sound"], cancel).and_then(|o| {
-                let a = process::short(&c.native_helper, &["analyze", &c.fixture], cancel)?;
-                ensure!(
-                    a.stdout.lines().any(|x| x == "{\"completed\":true}"),
-                    "Classifier smoke test did not complete"
-                );
-                Ok(o.stdout)
-            }),
+            process::MediaSandbox::default()
+                .short(&c.native_helper, &["sound"], cancel)
+                .and_then(|o| {
+                    let a = process::MediaSandbox::default().short(
+                        &c.native_helper,
+                        &["analyze", &c.fixture],
+                        cancel,
+                    )?;
+                    ensure!(
+                        a.stdout.lines().any(|x| x == "{\"completed\":true}"),
+                        "Classifier smoke test did not complete"
+                    );
+                    Ok(o.stdout)
+                }),
         );
     }
     if !c.ollama_model.is_empty() {
@@ -320,6 +336,7 @@ fn worker(
         let media = if matches!(job, Job::Scan | Job::RecoverScan) {
             let fresh = dav.scan(&cancel, |n| status(&tx, format!("Discovered {n} videos")))?;
             let (n, m, u, r) = index::changes(&old, &fresh)?;
+            safety::check_cancel(&cancel)?;
             index::save_scan(&root, &source_id, &fresh)?;
             status(
                 &tx,
@@ -406,11 +423,18 @@ fn worker(
                 available[n]
             })
             .collect::<Vec<_>>();
+        if stages.is_empty() {
+            return Ok(());
+        }
+        let batch: Vec<_> = media
+            .iter()
+            .filter(|m| selected.is_empty() || selected.contains(&m.key))
+            .collect();
+        let total = batch.len();
+        let batch_start = Instant::now();
         let mut errors = 0;
-        for m in &media {
-            if !selected.is_empty() && !selected.contains(&m.key) {
-                continue;
-            }
+        for (i, m) in batch.into_iter().enumerate() {
+            safety::check_cancel(&cancel)?;
             if !force
                 && m.reliable
                 && c.mounted_source.is_empty()
@@ -426,11 +450,25 @@ fn worker(
                 );
                 continue;
             }
-            for s in &stages {
+            for (phase, s) in stages.iter().enumerate() {
                 safety::check_cancel(&cancel)?;
                 let attempt = journal::Attempt::begin(&root, m, s.folder(), force)?;
                 let progress = |n: f32, desc: &str| {
-                    let _ = tx.send(Msg::Progress(format!("{} · {desc}", m.relative), n));
+                    let within_file = (phase as f32 + n.clamp(0., 1.)) / stages.len() as f32;
+                    let overall = (i as f32 + within_file) / total as f32;
+                    let eta = if i == 0 {
+                        String::new()
+                    } else {
+                        let rate = batch_start.elapsed().as_secs_f64() / i as f64;
+                        let minutes = (rate * (total as f64 - i as f64 - f64::from(within_file))
+                            / 60.)
+                            .ceil() as u64;
+                        format!(" · ~{minutes} min left")
+                    };
+                    let _ = tx.send(Msg::Progress(
+                        format!("{}/{} · {} · {desc}{eta}", i + 1, total, m.relative),
+                        overall,
+                    ));
                 };
                 progress(0., s.folder());
                 let result = dav.verify(m).and_then(|_| match s {
@@ -463,7 +501,7 @@ fn worker(
                     &serde_json::json!({"media":m,"stage":s.folder(),"success":success,"detail":detail}),
                 )?;
                 status(&tx, format!("{} · {} · {}", m.relative, s.folder(), detail));
-                let _ = tx.send(Msg::Library(rows(&root, &media)));
+                let _ = tx.send(Msg::MediaRow(media_row(&root, m)));
                 if !success {
                     if !no_audio {
                         errors += 1;
@@ -503,6 +541,7 @@ struct App {
     active_job: Job,
     stage_ready: [bool; 3],
     search: String,
+    library_page: usize,
     review_media: Option<Media>,
     review_id: String,
     review_labels: String,
@@ -541,6 +580,7 @@ impl App {
             active_job: Job::Diagnose,
             stage_ready: [false; 3],
             search: String::new(),
+            library_page: 0,
             review_media: None,
             review_id: String::new(),
             review_labels: String::new(),
@@ -593,7 +633,17 @@ impl App {
                     Ok(Msg::Library(r)) => {
                         self.selected
                             .retain(|key| r.iter().any(|row| &row.media.key == key));
-                        self.rows = r
+                        self.rows = r;
+                        self.library_page = 0;
+                    }
+                    Ok(Msg::MediaRow(updated)) => {
+                        if let Some(row) = self
+                            .rows
+                            .iter_mut()
+                            .find(|row| row.media.key == updated.media.key)
+                        {
+                            *row = updated;
+                        }
                     }
                     Ok(Msg::Status(s)) => {
                         self.logs.push(s);
@@ -957,6 +1007,83 @@ fn whisper_ui(ui: &mut egui::Ui, c: &mut Config, tab: &mut usize) {
         }
     }
 }
+impl App {
+    fn show_library_page(&mut self, ui: &mut egui::Ui) {
+        const PAGE_SIZE: usize = 50;
+        let query = self.search.to_lowercase();
+        let filtered: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|r| query.is_empty() || r.media.relative.to_lowercase().contains(&query))
+            .collect();
+        if filtered.is_empty() {
+            ui.label("No matching media");
+            return;
+        }
+        let page_count = filtered.len().div_ceil(PAGE_SIZE);
+        self.library_page = self.library_page.min(page_count - 1);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(self.library_page > 0, egui::Button::new("Previous"))
+                .clicked()
+            {
+                self.library_page -= 1;
+            }
+            ui.label(format!(
+                "Page {} of {} · {} recordings",
+                self.library_page + 1,
+                page_count,
+                filtered.len()
+            ));
+            if ui
+                .add_enabled(
+                    self.library_page + 1 < page_count,
+                    egui::Button::new("Next"),
+                )
+                .clicked()
+            {
+                self.library_page += 1;
+            }
+        });
+        egui::Grid::new("library").striped(true).show(ui, |ui| {
+            for label in ["Select", "Path", "WAV", "TXT/SRT", "Tags"] {
+                ui.strong(label);
+            }
+            ui.end_row();
+            for r in filtered
+                .into_iter()
+                .skip(self.library_page * PAGE_SIZE)
+                .take(PAGE_SIZE)
+            {
+                let mut selected = self.selected.contains(&r.media.key);
+                if ui.checkbox(&mut selected, "").changed() {
+                    if selected {
+                        self.selected.insert(r.media.key.clone());
+                    } else {
+                        self.selected.remove(&r.media.key);
+                    }
+                }
+                ui.label(&r.media.relative);
+                ui.label(if r.audio {
+                    "Saved"
+                } else if r.no_audio {
+                    "No audio"
+                } else {
+                    "Pending"
+                });
+                ui.label(if r.review {
+                    "Review empty"
+                } else if r.transcript {
+                    "Saved"
+                } else {
+                    "Pending"
+                });
+                ui.label(if r.tags { "Review" } else { "Pending" });
+                ui.end_row();
+            }
+        });
+    }
+}
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll();
@@ -1020,8 +1147,9 @@ impl eframe::App for App {
                 ui.separator();
                 ui.label("Read-only source · retained outputs");
             });
-        egui::CentralPanel::default().show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{match self.tab{0=>{ui.heading("Startup diagnostics");ui.label(format!("Stage readiness: Audio {} · Transcription {} · Classification {}",self.stage_ready[0],self.stage_ready[1],self.stage_ready[2]));for c in &self.checks{ui.group(|ui|{ui.horizontal(|ui|{ui.colored_label(if c.ok{egui::Color32::GREEN}else{egui::Color32::RED},if c.ok{"PASS"}else{"FAIL"});ui.strong(&c.label);});ui.label(&c.detail);});}},1=>{ui.heading("Media library");ui.horizontal_wrapped(|ui|{for (name,j) in [("Scan network",Job::Scan),("Recover scan (ignore old snapshot)",Job::RecoverScan),("Extract WAV",Job::Audio),("Transcribe",Job::Transcript),("Classify",Job::Classify),("Run all stages",Job::All),("Benchmark selected",Job::Benchmark)]{if ui.add_enabled(!busy&&self.ready&&match j{Job::Audio=>self.stage_ready[0],Job::Transcript=>self.stage_ready[1],Job::Classify=>self.stage_ready[2],Job::All=>self.stage_ready.iter().any(|x|*x),Job::Benchmark=>self.stage_ready[1]&&self.selected.len()==1,_=>true},egui::Button::new(name)).clicked(){self.start(j);}}});ui.checkbox(&mut self.force,"Force a new version for manually selected jobs");ui.label("No selected rows = all discovered files. Status indicates manifest presence; hashes are revalidated before reuse. Empty transcript requires review.");ui.horizontal(|ui|{ui.label("Search");ui.text_edit_singleline(&mut self.search);if ui.button("Clear selection").clicked(){self.selected.clear();}ui.label(format!("{} selected",self.selected.len()));});egui::Grid::new("library").striped(true).show(ui,|ui|{ui.strong("Select");ui.strong("Path");ui.strong("WAV");ui.strong("TXT/SRT");ui.strong("Tags");ui.end_row();for r in self.rows.iter().filter(|r|r.media.relative.to_lowercase().contains(&self.search.to_lowercase())){let mut on=self.selected.contains(&r.media.key);if ui.checkbox(&mut on,"").changed(){if on{self.selected.insert(r.media.key.clone());}else{self.selected.remove(&r.media.key);}}ui.label(&r.media.relative);ui.label(if r.audio{"Saved"}else if r.no_audio{"No audio"}else{"Pending"});ui.label(if r.review{"Review empty"}else if r.transcript{"Saved"}else{"Pending"});ui.label(if r.tags{"Review"}else{"Pending"});ui.end_row();}});},2=>{ui.heading("Whisper configuration");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|whisper_ui(ui,&mut self.config,&mut self.whisper_tab));if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();self.review_media=None;}},3=>{ui.heading("Application settings");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|{let c=&mut self.config;field(ui,"WebDAV folder URL",&mut c.source,"Use the originals URL or a subfolder; no embedded credentials.");field(ui,"Username",&mut c.username,"Read-only WebDAV account recommended.");field(ui,"Keychain service",&mut c.keychain_service,"Generic password item name, matching account in Keychain Access.");toggle(ui,"Allow HTTP",&mut c.allow_http,"Only for trusted LAN; HTTP does not encrypt credentials or files.");field(ui,"Mounted source root",&mut c.mounted_source,"Optional direct network-mounted folder matching WebDAV root; blank uses retained HTTP download cache.");toggle(ui,"Direct WebDAV range streaming",&mut c.direct_stream,"Experimental; requires strong ETag, byte ranges and exact Content-Length. Blank mount required. No fallback.");field(ui,"Output root",&mut c.output,"Existing separate absolute local folder.");field(ui,"FFmpeg",&mut c.ffmpeg,"Executable path or PATH name.");field(ui,"FFprobe",&mut c.ffprobe,"Executable path or PATH name.");field(ui,"Whisper CLI",&mut c.whisper,"Executable path or PATH name.");field(ui,"Native helper",&mut c.native_helper,"Compiled Swift Metal and SoundAnalysis helper.");field(ui,"Diagnostic fixture",&mut c.fixture,"Bundled 2-second silent WAV.");number(ui,"Minimum free GiB",&mut c.min_free_gib,"Reserve space, no automatic cleanup.");toggle(ui,"Apple SoundAnalysis",&mut c.sound,"On-device audio event recognition.");field(ui,"Ollama model",&mut c.ollama_model,"Optional exact installed local model name; blank disables semantic analysis.");toggle(ui,"Automatic scan",&mut c.auto_scan,"While app is open and readiness verified.");number(ui,"Scan interval (minutes)",&mut c.scan_minutes,"Minimum one minute.");number(ui,"Benchmark seconds",&mut c.benchmark_seconds,"Benchmark first 1–600 seconds of selected validated WAV; output never replaces full transcript.");toggle(ui,"Auto-extract WAV",&mut c.auto_audio,"Process discovered or changed media after a scan.");toggle(ui,"Auto-transcribe",&mut c.auto_transcribe,"Transcribe validated audio after scan.");toggle(ui,"Auto-classify",&mut c.auto_classify,"Classify validated media after scan.");ui.separator();ui.label(format!("Loaded: {}",self.config_path));field(ui,"Save new config",&mut self.save_path,"Existing configs are never overwritten. Pass the new file path at launch.");if ui.button("Save configuration as new file").clicked(){let r=toml::to_string_pretty(&self.config).map_err(anyhow::Error::from).and_then(|s|safety::write_new(Path::new(&self.save_path),s.as_bytes()));self.logs.push(match r{Ok(())=>format!("Saved {}",self.save_path),Err(e)=>format!("Save failed: {e:#}")});}});if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();self.review_media=None;}},4=>{ui.heading("Activity and logs");for s in self.logs.iter().rev(){ui.label(s);ui.separator();}},5=>{ui.heading("Classification review");ui.label("Local review only. Choose exactly one media row in the library, then load its most recent classification.");if ui.add_enabled(!busy&&self.ready&&self.selected.len()==1,egui::Button::new("Load selected classification")).clicked(){self.review_media=None;let media=self.rows.iter().find(|r|self.selected.contains(&r.media.key)).map(|r|r.media.clone());if let Some(m)=media{match root(&self.config).and_then(|r|review::suggestions(&r,&m,&AtomicBool::new(false))){Ok((id,tags))=>{self.review_id=id;self.review_labels=tags.iter().map(|t|t.label.as_str()).collect::<Vec<_>>().join("\n");self.review_note=tags.iter().map(|t|format!("{}: {} (confidence {:?})",t.label,t.evidence,t.confidence)).collect::<Vec<_>>().join("\n");self.review_media=Some(m);self.review_status="Edit the proposed labels; evidence is shown in notes.".into();},Err(e)=>self.review_status=format!("{e:#}")}}}
-if let Some(m)=self.review_media.clone(){ui.label(&m.relative);ui.label("Approved labels (one per line)");ui.text_edit_multiline(&mut self.review_labels);ui.label("Evidence and review notes");ui.text_edit_multiline(&mut self.review_note);if ui.add_enabled(!busy&&self.ready,egui::Button::new("Save new local review")).clicked(){self.review_status=match root(&self.config).and_then(|r|review::save(&r,&m,&self.review_id,&self.review_labels,&self.review_note,&AtomicBool::new(false))){Ok(p)=>format!("Review saved: {}",p.display()),Err(e)=>format!("{e:#}")};}}ui.label(&self.review_status);},_=>{ui.heading("PhotoPrism integration");ui.label("Read-only API identity preview. Server label writes remain disabled. Configure a separate read-scoped API token in Keychain, select one classified and locally reviewed video, then run preview.");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|{field(ui,"PhotoPrism API base URL",&mut self.config.api_base,"HTTPS, same origin as WebDAV, ending /api/v1/; blank disables preview.");field(ui,"API Keychain service",&mut self.config.api_keychain_service,"Separate read-scoped bearer token, same account name as configured username.");field(ui,"Originals folder prefix",&mut self.config.api_originals_prefix,"Relative path from PhotoPrism originals to the scanned WebDAV folder; blank for full originals root.");});if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();}let api_ready=self.checks.iter().any(|c|c.label=="PhotoPrism read-only API"&&c.ok);if ui.add_enabled(!busy&&self.ready&&api_ready&&self.selected.len()==1,egui::Button::new("Verify selected record and save preview")).clicked(){self.start(Job::SyncPreview);}ui.label("Preview hashes the source over WebDAV and requires one exact original-path and SHA1 match. No API writes.");}}});});
+        egui::CentralPanel::default().show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{match self.tab{0=>{ui.heading("Startup diagnostics");ui.label(format!("Stage readiness: Audio {} · Transcription {} · Classification {}",self.stage_ready[0],self.stage_ready[1],self.stage_ready[2]));for c in &self.checks{ui.group(|ui|{ui.horizontal(|ui|{ui.colored_label(if c.ok{egui::Color32::GREEN}else{egui::Color32::RED},if c.ok{"PASS"}else{"FAIL"});ui.strong(&c.label);});ui.label(&c.detail);});}},1=>{ui.heading("Media library");ui.horizontal_wrapped(|ui|{for (name,j) in [("Scan network",Job::Scan),("Recover scan (ignore old snapshot)",Job::RecoverScan),("Extract WAV",Job::Audio),("Transcribe",Job::Transcript),("Classify",Job::Classify),("Run all stages",Job::All),("Benchmark selected",Job::Benchmark)]{if ui.add_enabled(!busy&&self.ready&&match j{Job::Audio=>self.stage_ready[0],Job::Transcript=>self.stage_ready[1],Job::Classify=>self.stage_ready[2],Job::All=>self.stage_ready.iter().any(|x|*x),Job::Benchmark=>self.stage_ready[1]&&self.selected.len()==1,_=>true},egui::Button::new(name)).clicked(){self.start(j);}}});ui.checkbox(&mut self.force,"Force a new version for manually selected jobs");ui.label("No selected rows = all discovered files. Status indicates manifest presence; hashes are revalidated before reuse. Empty transcript requires review.");ui.horizontal(|ui|{ui.label("Search");if ui.text_edit_singleline(&mut self.search).changed(){self.library_page=0;}
+if ui.button("Clear selection").clicked(){self.selected.clear();}ui.label(format!("{} selected",self.selected.len()));});self.show_library_page(ui);},2=>{ui.heading("Whisper configuration");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|whisper_ui(ui,&mut self.config,&mut self.whisper_tab));if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();self.review_media=None;}},3=>{ui.heading("Application settings");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|{let c=&mut self.config;field(ui,"WebDAV folder URL",&mut c.source,"Use the originals URL or a subfolder; no embedded credentials.");field(ui,"Username",&mut c.username,"Read-only WebDAV account recommended.");toggle(ui,"Use cached Internet password",&mut c.use_internet_keychain,"Match the WebDAV host, port, protocol, path, and account in macOS Keychain.");if !c.use_internet_keychain{field(ui,"Keychain service",&mut c.keychain_service,"Generic password item name, matching account in Keychain Access.");}toggle(ui,"Allow HTTP",&mut c.allow_http,"Only for trusted LAN; HTTP does not encrypt credentials or files.");field(ui,"Mounted source root",&mut c.mounted_source,"Optional direct network-mounted folder matching WebDAV root; blank uses retained HTTP download cache.");toggle(ui,"Direct WebDAV range streaming",&mut c.direct_stream,"Experimental; requires strong ETag, byte ranges and exact Content-Length. Blank mount required. No fallback.");field(ui,"Output root",&mut c.output,"Existing separate absolute local folder.");field(ui,"FFmpeg",&mut c.ffmpeg,"Executable path or PATH name.");field(ui,"FFprobe",&mut c.ffprobe,"Executable path or PATH name.");field(ui,"Whisper CLI",&mut c.whisper,"Executable path or PATH name.");field(ui,"Native helper",&mut c.native_helper,"Compiled Swift Metal and SoundAnalysis helper.");field(ui,"Diagnostic fixture",&mut c.fixture,"Bundled 2-second silent WAV.");number(ui,"Minimum free GiB",&mut c.min_free_gib,"Reserve space, no automatic cleanup.");toggle(ui,"Apple SoundAnalysis",&mut c.sound,"On-device audio event recognition.");field(ui,"Ollama model",&mut c.ollama_model,"Optional exact installed local model name; blank disables semantic analysis.");toggle(ui,"Automatic scan",&mut c.auto_scan,"While app is open and readiness verified.");number(ui,"Scan interval (minutes)",&mut c.scan_minutes,"Minimum one minute.");number(ui,"Benchmark seconds",&mut c.benchmark_seconds,"Benchmark first 1–600 seconds of selected validated WAV; output never replaces full transcript.");toggle(ui,"Auto-extract WAV",&mut c.auto_audio,"Process discovered or changed media after a scan.");toggle(ui,"Auto-transcribe",&mut c.auto_transcribe,"Transcribe validated audio after scan.");toggle(ui,"Auto-classify",&mut c.auto_classify,"Classify validated media after scan.");ui.separator();ui.label(format!("Loaded: {}",self.config_path));field(ui,"Save new config",&mut self.save_path,"Existing configs are never overwritten. Pass the new file path at launch.");if ui.button("Save configuration as new file").clicked(){let r=toml::to_string_pretty(&self.config).map_err(anyhow::Error::from).and_then(|s|safety::write_new(Path::new(&self.save_path),s.as_bytes()));self.logs.push(match r{Ok(())=>format!("Saved {}",self.save_path),Err(e)=>format!("Save failed: {e:#}")});}});if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();self.review_media=None;}},4=>{ui.heading("Activity and logs");for s in self.logs.iter().rev(){ui.label(s);ui.separator();}},5=>{ui.heading("Classification review");ui.label("Local review only. Choose exactly one media row in the library, then load its most recent classification.");if ui.add_enabled(!busy&&self.ready&&self.selected.len()==1,egui::Button::new("Load selected classification")).clicked(){self.review_media=None;let media=self.rows.iter().find(|r|self.selected.contains(&r.media.key)).map(|r|r.media.clone());if let Some(m)=media{match root(&self.config).and_then(|r|review::suggestions(&r,&m,&AtomicBool::new(false))){Ok((id,tags))=>{self.review_id=id;self.review_labels=tags.iter().map(|t|t.label.as_str()).collect::<Vec<_>>().join("\n");self.review_note=tags.iter().map(|t|format!("{}: {} (confidence {:?})",t.label,t.evidence,t.confidence)).collect::<Vec<_>>().join("\n");self.review_media=Some(m);self.review_status="Edit the proposed labels; evidence is shown in notes.".into();},Err(e)=>self.review_status=format!("{e:#}")}}}
+if let Some(m)=self.review_media.clone(){ui.label(&m.relative);ui.label("Approved labels (one per line)");ui.text_edit_multiline(&mut self.review_labels);ui.label("Evidence and review notes");ui.text_edit_multiline(&mut self.review_note);if ui.add_enabled(!busy&&self.ready,egui::Button::new("Save new local review")).clicked(){self.review_status=match root(&self.config).and_then(|r|review::save(&r,&m,&self.review_id,&self.review_labels,&self.review_note,&AtomicBool::new(false))){Ok(p)=>format!("Review saved: {}",p.display()),Err(e)=>format!("{e:#}")};}}ui.label(&self.review_status);},_=>{ui.heading("PhotoPrism integration");ui.label("Read-only API identity preview. Server label writes remain disabled. Configure a separate read-scoped API token in Keychain, select one classified and locally reviewed video, then run preview.");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|{field(ui,"PhotoPrism API base URL",&mut self.config.api_base,"HTTPS, same origin as WebDAV, ending /api/v1/; blank disables preview.");field(ui,"API Keychain service",&mut self.config.api_keychain_service,"Separate read-scoped bearer token, same account name as configured username.");field(ui,"Originals folder prefix",&mut self.config.api_originals_prefix,"Relative path from PhotoPrism originals to the scanned WebDAV folder; blank for full originals root.");});if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();}let api_ready=self.checks.iter().any(|c|c.label=="PhotoPrism read-only API"&&c.ok);if ui.add_enabled(!busy&&self.ready&&api_ready&&self.selected.len()==1,egui::Button::new("Verify selected record and save preview")).clicked(){self.start(Job::SyncPreview);}ui.label("Preview verifies the original and compares approved labels with existing PhotoPrism labels. The report is saved locally.");}}});});
     }
 }
 fn main() -> eframe::Result<()> {

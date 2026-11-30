@@ -1,7 +1,8 @@
 use crate::safety::check_cancel;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::{
     io::{BufRead, BufReader, Read},
+    path::Path,
     process::{Command, Stdio},
     sync::{atomic::AtomicBool, mpsc},
     thread,
@@ -62,11 +63,92 @@ pub fn run<F: FnMut(&str)>(
     timeout: Duration,
     on_line: F,
 ) -> Result<Output> {
-    run_guarded(exe, args, cancel, timeout, on_line, || Ok(()))
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    run_command(cmd, exe, cancel, timeout, on_line, || Ok(()))
 }
-pub fn run_guarded<F: FnMut(&str), G: FnMut() -> Result<()>>(
+
+/// Media tools may only create or write the explicitly named new outputs.
+/// For range streaming, FFmpeg can connect only to the bridge's ephemeral port.
+#[derive(Default)]
+pub struct MediaSandbox<'a> {
+    pub outputs: &'a [&'a Path],
+    pub bridge_port: Option<u16>,
+}
+impl MediaSandbox<'_> {
+    pub fn run(
+        &self,
+        exe: &str,
+        args: &[String],
+        cancel: &AtomicBool,
+        timeout: Duration,
+    ) -> Result<Output> {
+        self.run_guarded(exe, args, cancel, timeout, |_| {}, || Ok(()))
+    }
+
+    pub fn short(&self, exe: &str, args: &[&str], cancel: &AtomicBool) -> Result<Output> {
+        self.run(
+            exe,
+            &args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>(),
+            cancel,
+            Duration::from_secs(45),
+        )
+    }
+
+    pub fn run_guarded<F: FnMut(&str), G: FnMut() -> Result<()>>(
+        &self,
+        exe: &str,
+        args: &[String],
+        cancel: &AtomicBool,
+        timeout: Duration,
+        on_line: F,
+        guard: G,
+    ) -> Result<Output> {
+        ensure!(
+            cfg!(target_os = "macos"),
+            "Media tool sandbox requires macOS"
+        );
+        let mut profile = String::from(
+            "(version 1)(allow default)(deny file-write*)(deny network*)(deny process-fork)",
+        );
+        let mut definitions = Vec::new();
+        for (i, path) in self.outputs.iter().enumerate() {
+            let parent = path
+                .parent()
+                .context("Output must have a parent directory")?;
+            ensure!(
+                parent.is_absolute() && parent.canonicalize()? == parent,
+                "Sandbox output parent is not canonical"
+            );
+            ensure!(
+                matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+                "Sandbox output already exists or cannot be checked"
+            );
+            let key = format!("OUTPUT{i}");
+            profile.push_str(&format!(
+                "(allow file-write-create file-write-data (literal (param \"{key}\")))"
+            ));
+            definitions.push(format!(
+                "{key}={}",
+                path.to_str().context("Non-UTF8 sandbox output path")?
+            ));
+        }
+        if let Some(port) = self.bridge_port {
+            profile.push_str("(allow network-outbound (remote ip (param \"BRIDGE\")))");
+            definitions.push(format!("BRIDGE=localhost:{port}"));
+        }
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.args(["-p", &profile]);
+        for definition in definitions {
+            cmd.args(["-D", &definition]);
+        }
+        cmd.arg(crate::safety::resolve_executable(exe)?).args(args);
+        run_command(cmd, exe, cancel, timeout, on_line, guard)
+    }
+}
+fn run_command<F: FnMut(&str), G: FnMut() -> Result<()>>(
+    mut cmd: Command,
     exe: &str,
-    args: &[String],
     cancel: &AtomicBool,
     timeout: Duration,
     mut on_line: F,
@@ -74,9 +156,7 @@ pub fn run_guarded<F: FnMut(&str), G: FnMut() -> Result<()>>(
 ) -> Result<Output> {
     check_cancel(cancel)?;
     guard()?;
-    let mut cmd = Command::new(exe);
-    cmd.args(args)
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Tools are local-only; don't allow inherited proxy configuration to redirect loopback traffic.

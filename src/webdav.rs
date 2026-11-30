@@ -70,7 +70,46 @@ impl Dav {
             root = Url::parse(&format!("{}/", root.as_str()))?;
         }
         ensure!(!c.username.is_empty(), "WebDAV username missing");
-        let secret=process::short("/usr/bin/security",&["find-generic-password","-s",&c.keychain_service,"-a",&c.username,"-w"],cancel).map_err(|_|anyhow::anyhow!("Keychain credential not available; create matching service/account in Keychain Access"))?.stdout;
+        let port;
+        let lookup = if c.use_internet_keychain {
+            let protocol = match root.scheme() {
+                "http" => "http",
+                "https" => "htps",
+                _ => unreachable!("checked source scheme"),
+            };
+            port = root
+                .port_or_known_default()
+                .context("WebDAV port missing")?
+                .to_string();
+            let trimmed = root.path().trim_end_matches('/');
+            let path = if trimmed.is_empty() { "/" } else { trimmed };
+            vec![
+                "find-internet-password",
+                "-s",
+                root.host_str().context("WebDAV host missing")?,
+                "-P",
+                &port,
+                "-r",
+                protocol,
+                "-p",
+                path,
+                "-a",
+                &c.username,
+                "-w",
+            ]
+        } else {
+            vec![
+                "find-generic-password",
+                "-s",
+                &c.keychain_service,
+                "-a",
+                &c.username,
+                "-w",
+            ]
+        };
+        let secret = process::short("/usr/bin/security", &lookup, cancel)
+            .map_err(|_| anyhow::anyhow!("Matching WebDAV credential not available in Keychain"))?
+            .stdout;
         let secret = secret.strip_suffix('\n').unwrap_or(&secret).to_owned();
         ensure!(!secret.is_empty(), "Empty WebDAV credential");
         let client = Client::builder()
@@ -504,6 +543,42 @@ pub fn cached_input(
     Ok(p)
 }
 impl Dav {
+    pub(crate) fn original_hashes(
+        &self,
+        m: &Media,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(f32),
+    ) -> Result<(String, String)> {
+        use sha1::{Digest, Sha1};
+        use sha2::Sha256;
+
+        let size = m
+            .bytes
+            .filter(|&n| n > 0)
+            .context("Expected known, nonzero original size")?;
+        safety::check_cancel(cancel)?;
+        let mut response = self.range_get(m, None, false)?;
+        let mut sha1 = Sha1::new();
+        let mut sha256 = Sha256::new();
+        let mut bytes_read = 0u64;
+        let mut buffer = [0; 65536];
+        loop {
+            safety::check_cancel(cancel)?;
+            let n = response.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            bytes_read = bytes_read
+                .checked_add(n as u64)
+                .context("Source size overflow")?;
+            ensure!(bytes_read <= size, "Original exceeds expected length");
+            sha1.update(&buffer[..n]);
+            sha256.update(&buffer[..n]);
+            progress((bytes_read as f64 / size as f64) as f32);
+        }
+        ensure!(bytes_read == size, "Incomplete original");
+        Ok((hex::encode(sha1.finalize()), hex::encode(sha256.finalize())))
+    }
     pub(crate) fn range_get(
         &self,
         m: &Media,
