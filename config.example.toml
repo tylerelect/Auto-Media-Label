@@ -1,0 +1,66 @@
+# Copy to a NEW filename and set your actual local paths.
+source = ""
+username = ""
+keychain_service = "PhotoPrism Organizer WebDAV"
+allow_http = false
+mounted_source = ""
+direct_stream = false
+output = ""
+ffmpeg = "ffmpeg"
+ffprobe = "ffprobe"
+# whisper defaults to $HOME/whisper.cpp/build/bin/whisper-cli.
+# Set an absolute path here if installed elsewhere.
+native_helper = "native/diagnostics"
+fixture = "fixtures/silence.wav"
+min_free_gib = 5
+auto_scan = false
+scan_minutes = 15
+auto_audio = false
+auto_transcribe = false
+auto_classify = false
+sound = true
+ollama_model = ""
+benchmark_seconds = 60
+api_base = ""
+api_keychain_service = "PhotoPrism Organizer API Read Token"
+api_originals_prefix = ""
+
+[whisper_settings]
+# model defaults to $HOME/whisper.cpp/models/ggml-large-v3.bin.
+expected_sha256 = ""
+language = "en"
+translate = false
+gpu = true
+flash = true
+threads = 4
+processors = 1
+beam = 8
+best_of = 5
+temperature = 0.0
+temperature_inc = 0.2
+no_fallback = false
+prompt = ""
+carry_prompt = false
+vad = true
+# vad_model defaults to $HOME/whisper.cpp/models/ggml-silero-v6.2.0.bin.
+vad_sha256 = ""
+vad_threshold = 0.35
+vad_min_speech = 250
+vad_min_silence = 400
+vad_padding = 300
+vad_max_speech_s = 0.0
+vad_overlap_s = 0.1
+max_len = 0
+split_on_word = false
+audio_ctx = 0
+max_context = 128
+entropy = 2.4
+logprob = -1.0
+no_speech = 0.6
+suppress_nst = true
+no_context = false
+word_threshold = 0.01
+suppress_regex = ""
+grammar = ""
+grammar_rule = ""
+grammar_penalty = 100.0

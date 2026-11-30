@@ -1,0 +1,73 @@
+Current verification — 2026-11-30
+Platform: macOS 27.2.1, arm64, Apple M3 Max.
+Compiler: rustc 1.100.1 (20ddd0171 2026-11-25).
+Rust toolchain installed in /tmp/auto-media-cargo and /tmp/auto-media-rustup.
+Commands used RUSTUP_HOME=/tmp/auto-media-rustup and CARGO_HOME=/tmp/auto-media-cargo.
+Cargo commands below used /tmp/auto-media-cargo/bin/cargo.
+
+Baseline, before source edits:
+- cargo test initially unavailable: command not found: cargo.
+- After isolated toolchain installation: cargo test --all-targets: 12 passed.
+- python3 tests/external_smoke.py: passed.
+- python3 tests/edge_cases.py: loopback bind denied by sandbox; passed with network permission.
+- Swift framework compilation failed at Metal fill(buffer:range:value:).
+- New regressions reproduced orphan descendant writes and invalid RF64 sample acceptance.
+
+Final checks:
+PASS cargo fmt --check
+PASS cargo check --all-targets --locked --offline
+PASS cargo build --locked --offline
+PASS cargo test --all-targets --locked --offline: 20 passed, 0 failed, 2 explicitly ignored integration tests.
+PASS cargo test --locked --offline real_media -- --ignored --nocapture: 1 passed.
+     Actual Rust pipeline with FFmpeg, mock WebDAV, retained cache and direct streaming.
+     Verified source preservation, cache reuse, forced new artifacts, and audio duration independent of longer video.
+PASS cargo clippy --all-targets --locked --offline: one existing too_many_arguments warning in pipeline::commit.
+PASS python3 tests/external_smoke.py
+PASS python3 tests/edge_cases.py: all six groups passed.
+PASS swiftc -module-cache-path /tmp/auto-media-swift-cache -O native/diagnostics.swift -o /tmp/auto-media-diagnostics-v03 -framework Metal -framework SoundAnalysis -framework CoreMedia
+PASS /tmp/auto-media-diagnostics-v03 metal: Metal verified: Apple M3 Max
+PASS /tmp/auto-media-diagnostics-v03 sound: SoundAnalysis initialized: 303 labels
+PASS /tmp/auto-media-diagnostics-v03 analyze fixtures/silence.wav: {"completed":true}
+PASS target/debug/photoprism-organizer <synthetic-config>: GUI remained running for 4 seconds without stderr errors.
+     Only startup was checked; no GUI interaction suite was executed.
+PASS ORGANIZER_NATIVE_HELPER=/tmp/auto-media-diagnostics-v03 cargo --config 'profile.test.package.sha2.opt-level=3' test --locked --offline real_native -- --ignored --nocapture: 1 passed in 27.60 seconds.
+     Used the requested large-v3 and Silero v6.2.0 models, English, beam 8, context 128, and VAD parameters.
+     Verified transcript manifests, separate benchmark outputs, SoundAnalysis classification, and local review.
+     Both explicitly ignored tests were executed separately and passed.
+     Initial native integration exposed the CPU VAD / Metal validation defect; corrected and regression-tested.
+     A subsequent test-harness assertion read the benchmark directory instead of benchmark.json; corrected.
+     Optimized SHA-256 code shortened model hashing without skipping integrity checks.
+     Retained artifacts: /private/var/folders/hr/zw2gz69j4f1g083l39v6x5nc0000gn/T/organizer-integration-fd3202a0-5001-496e-be19-0ce183cab4d6
+
+Known limitations:
+- Synthetic mocks do not establish compatibility with a live PhotoPrism server.
+- Whisper/model integration uses synthetic silence; transcription accuracy remains unmeasured.
+- OS sandbox enforcement, adversarial path races, detached process containment, and the full handoff matrix remain open.
+- No signing, notarization, Intel runtime test, or remote CI result is claimed.
+- Deferred product features remain documented in README.md; server label writes remain disabled.
+- Original source files were backed up under /tmp/auto-media-v03-original before editing.
+- Generated artifacts remain in temporary directories; the application did not delete test media.
+
+Historical delivery results (from the original checkout; not current verification):
+
+PASS config parses; automation off; fixture 2 s mono PCM16 16 kHz
+PASS real video-to-WAV conversion
+PASS FFprobe encoding/duration and complete decode validation
+INFO collision exit status: 0 (application must reject stderr errors even if zero)
+PASS FFmpeg -n refuses overwrite; source and output SHA-256 unchanged
+PASS invalid WAV rejected and preserved
+PASS exclusive-create filesystem behavior (Python analogue of Rust create_new)
+PASS SQLite change-detection queries (Python SQLite, not Rust)
+All external smoke tests passed. Test files retained: /tmp/photoprism-smoke-ta4yenub
+PASS real FFprobe and FFmpeg local HTTP range streaming with restricted input protocols; range requests: 4
+PASS RF64-auto small file is valid RIFF, exact physical length and PCM sample count
+PASS truncated WAV rejected by equivalent physical-container invariant; file retained
+PASS real FFmpeg RF64 ds64 length and sample count
+PASS no-audio media distinguished by real FFprobe
+PASS OS advisory lock rejects second owner, releases on close, retains sentinel
+All six external edge-case groups passed; test files retained: /tmp/photoprism-edge-kig7wujz
+
+Swift syntax parse: PASS (not Apple SDK type check).
+Rust lexical delimiter balance and explicit destructive-call scan: PASS (not compilation).
+Rust compilation, Rust unit tests, and actual macOS integration: NOT RUN.
+Codex / Light Astra: unavailable in this session.

@@ -1,0 +1,517 @@
+//! Synthetic integration tests use the same stage entry points as the GUI worker.
+use crate::{config::Config, pipeline, safety, stream::Bridge, webdav::Dav};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::Duration,
+};
+
+struct Server {
+    url: String,
+    requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl Server {
+    fn new(blob: Vec<u8>, fault: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/dav/", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (records, done) = (requests.clone(), stop.clone());
+        let worker = thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut header = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                    header.push_str(&line);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let length = header
+                    .lines()
+                    .find_map(|l| {
+                        l.to_lowercase()
+                            .strip_prefix("content-length: ")
+                            .and_then(|v| v.parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                records.lock().unwrap().push(header.clone());
+                let mut words = header.split_whitespace();
+                let method = words.next().unwrap();
+                let path = words.next().unwrap();
+                assert!(
+                    ["PROPFIND", "GET", "HEAD"].contains(&method),
+                    "Unexpected mutation: {method}"
+                );
+                let (status, headers, body) = if method == "PROPFIND" {
+                    let item = format!("<d:response><d:href>/dav/organ%20%25.wav</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>\"v1\"</d:getetag><d:getcontentlength>{}</d:getcontentlength><d:getcontenttype>video/mp4</d:getcontenttype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>", blob.len());
+                    let collection = "<d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>";
+                    let content = if path == "/dav/" {
+                        format!(
+                            "{}{item}",
+                            if fault == "missing-self" {
+                                ""
+                            } else {
+                                collection
+                            }
+                        )
+                    } else {
+                        item
+                    };
+                    (
+                        "207 Multi-Status",
+                        String::new(),
+                        format!("<d:multistatus xmlns:d=\"DAV:\">{content}</d:multistatus>")
+                            .into_bytes(),
+                    )
+                } else {
+                    assert!(header.to_lowercase().contains("if-match: \"v1\""));
+                    let range = header.lines().find_map(|l| {
+                        l.to_lowercase()
+                            .strip_prefix("range: bytes=")
+                            .map(str::to_owned)
+                    });
+                    let (a, b) = range
+                        .as_ref()
+                        .map(|r| {
+                            let (a, b) = r.split_once('-').unwrap();
+                            (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())
+                        })
+                        .unwrap_or((0, blob.len() - 1));
+                    let status = if range.is_some() && fault != "ignored-range" {
+                        "206 Partial Content"
+                    } else {
+                        "200 OK"
+                    };
+                    let mut headers = if fault == "missing-etag" {
+                        String::new()
+                    } else {
+                        format!(
+                            "ETag: \"{}\"\r\n",
+                            if fault == "changed-etag" { "v2" } else { "v1" }
+                        )
+                    };
+                    if range.is_some() {
+                        headers.push_str(&format!(
+                            "Content-Range: bytes {}-{b}/{}\r\n",
+                            if fault == "wrong-range" { a + 1 } else { a },
+                            blob.len()
+                        ));
+                    }
+                    (status, headers, blob[a..=b].to_vec())
+                };
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if method != "HEAD" {
+                    let _ = socket.write_all(&body);
+                }
+            }
+        });
+        Self {
+            url,
+            requests,
+            stop,
+            worker: Some(worker),
+        }
+    }
+    fn dav(&self) -> Dav {
+        Dav::for_test(&self.url)
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.worker.take().unwrap().join().unwrap();
+    }
+}
+fn output() -> PathBuf {
+    let p = std::env::temp_dir().join(format!("organizer-integration-{}", safety::id()));
+    fs::create_dir(&p).unwrap();
+    p.canonicalize().unwrap()
+}
+#[test]
+fn dav_scan_bridge_and_revision_validation() {
+    let blob = b"synthetic source bytes".to_vec();
+    let server = Server::new(blob.clone(), "");
+    let dav = server.dav();
+    dav.probe().unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let media = dav.scan(&cancel, |_| {}).unwrap();
+    assert_eq!(media[0].relative, "organ %.wav");
+    let bridge = Bridge::start(&dav, &media[0], cancel).unwrap();
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap();
+    let response = client
+        .get(&bridge.url)
+        .header("Range", "bytes=3-7")
+        .send()
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 206);
+    assert_eq!(response.bytes().unwrap().as_ref(), &blob[3..8]);
+    assert_eq!(
+        client
+            .get(format!("{}-wrong", bridge.url))
+            .send()
+            .unwrap()
+            .status()
+            .as_u16(),
+        404
+    );
+    assert_eq!(
+        client
+            .get(&bridge.url)
+            .header("Range", "bytes=99-")
+            .send()
+            .unwrap()
+            .status()
+            .as_u16(),
+        416
+    );
+    bridge.finish().unwrap();
+    assert!(server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.starts_with("GET") && r.to_lowercase().contains("authorization: basic ")));
+}
+#[test]
+fn dav_rejects_incomplete_listing_and_bad_range_responses() {
+    let cancel = AtomicBool::new(false);
+    for fault in [
+        "missing-self",
+        "ignored-range",
+        "missing-etag",
+        "changed-etag",
+        "wrong-range",
+    ] {
+        let server = Server::new(b"synthetic".to_vec(), fault);
+        let dav = server.dav();
+        let media = dav.scan(&cancel, |_| {});
+        if fault == "missing-self" {
+            assert!(media.is_err());
+        } else {
+            assert!(
+                dav.range_get(&media.unwrap()[0], Some((0, 2)), false)
+                    .is_err(),
+                "{fault}"
+            );
+        }
+    }
+}
+#[test]
+fn default_whisper_arguments_match_requested_command() {
+    let c = Config::default();
+    let args = c.whisper_settings.args().unwrap();
+    for (flag, value) in [
+        ("--language", "en"),
+        ("--beam-size", "8"),
+        ("--max-context", "128"),
+        ("--temperature", "0"),
+        ("--vad-threshold", "0.35"),
+        ("--vad-min-silence-duration-ms", "400"),
+        ("--vad-speech-pad-ms", "300"),
+    ] {
+        assert!(args.windows(2).any(|v| v == [flag, value]), "{flag}");
+    }
+    for flag in ["--suppress-nst", "--vad"] {
+        assert!(args.iter().any(|v| v == flag));
+    }
+    assert!(c.whisper.ends_with("/whisper.cpp/build/bin/whisper-cli"));
+    assert!(c
+        .whisper_settings
+        .model
+        .ends_with("/whisper.cpp/models/ggml-large-v3.bin"));
+    assert!(c
+        .whisper_settings
+        .vad_model
+        .ends_with("/whisper.cpp/models/ggml-silero-v6.2.0.bin"));
+    let example: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+    assert_eq!(
+        serde_json::to_value(example).unwrap(),
+        serde_json::to_value(c).unwrap()
+    );
+    let custom: Config = toml::from_str(
+        "whisper='custom-cli'\n[whisper_settings]\nmodel='custom.bin'\nvad=false\nbeam=3",
+    )
+    .unwrap();
+    assert_eq!(custom.whisper, "custom-cli");
+    assert_eq!(custom.whisper_settings.beam, 3);
+    assert!(!custom.whisper_settings.vad);
+}
+#[test]
+#[ignore = "requires real FFmpeg and FFprobe; run cargo test real_media -- --ignored"]
+fn real_media_audio_cache_and_direct_stream() {
+    let root = output();
+    let source = root.join("synthetic.mp4");
+    let c = Config {
+        min_free_gib: 0,
+        ..Config::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    crate::process::short(
+        &c.ffmpeg,
+        &[
+            "-nostdin",
+            "-n",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=160x120:r=5:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=523:sample_rate=16000:duration=1",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            source.to_str().unwrap(),
+        ],
+        &cancel,
+    )
+    .unwrap();
+    let original = fs::read(&source).unwrap();
+    let server = Server::new(original.clone(), "");
+    let dav = server.dav();
+    let media = dav.scan(&cancel, |_| {}).unwrap().remove(0);
+    for direct in [false, true] {
+        let dest = output();
+        let config = Config {
+            direct_stream: direct,
+            ..c.clone()
+        };
+        let saved =
+            pipeline::audio(&config, &dest, &dav, &media, false, &cancel, |_, _| {}).unwrap();
+        pipeline::validate_saved(&dest, &saved, &cancel).unwrap();
+        assert!((saved.artifact.duration - 1.).abs() < 0.25);
+        let hash = safety::hash_file(&saved.path.join("audio.wav"), &cancel).unwrap();
+        let reused =
+            pipeline::audio(&config, &dest, &dav, &media, false, &cancel, |_, _| {}).unwrap();
+        assert_eq!(saved.path, reused.path);
+        let forced =
+            pipeline::audio(&config, &dest, &dav, &media, true, &cancel, |_, _| {}).unwrap();
+        assert_ne!(saved.path, forced.path);
+        assert_eq!(
+            safety::hash_file(&saved.path.join("audio.wav"), &cancel).unwrap(),
+            hash
+        );
+        assert_eq!(dest.join("cache").exists(), !direct);
+    }
+    assert_eq!(fs::read(source).unwrap(), original);
+}
+
+fn seed_audio(root: &std::path::Path) -> crate::webdav::Media {
+    let url = "http://127.0.0.1/synthetic/silence.wav".to_owned();
+    let m = crate::webdav::Media {
+        key: safety::hash_bytes(url.as_bytes()),
+        url,
+        relative: "silence.wav".into(),
+        etag: String::new(),
+        modified: String::new(),
+        bytes: None,
+        revision: safety::hash_bytes(b"synthetic revision"),
+        reliable: false,
+    };
+    let path = safety::new_run(root, "audio", &m.key).unwrap();
+    safety::write_new(
+        &path.join("audio.wav"),
+        include_bytes!("../fixtures/silence.wav"),
+    )
+    .unwrap();
+    safety::write_new(&path.join("source.json"), b"{\"synthetic\":true}").unwrap();
+    let files = ["audio.wav", "source.json"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.into(),
+                safety::hash_file(&path.join(name), &AtomicBool::new(false)).unwrap(),
+            )
+        })
+        .collect();
+    let a = pipeline::Artifact {
+        stage: "audio".into(),
+        key: m.key.clone(),
+        revision: m.revision.clone(),
+        fingerprint: "synthetic".into(),
+        parent: String::new(),
+        id: path.file_name().unwrap().to_str().unwrap().into(),
+        duration: 2.,
+        files,
+        detail: serde_json::json!({}),
+    };
+    safety::json_new(&path.join("manifest.json"), &a).unwrap();
+    m
+}
+
+#[cfg(unix)]
+#[test]
+fn whisper_without_version_transcribes_and_detects_executable_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = output();
+    let model = root.join("model.bin");
+    safety::write_new(&model, b"synthetic test model").unwrap();
+    let exe = root.join("whisper-cli");
+    let mut c = Config {
+        min_free_gib: 0,
+        whisper: exe.to_str().unwrap().into(),
+        ..Config::default()
+    };
+    c.whisper_settings.model = model.to_str().unwrap().into();
+    c.whisper_settings.vad_model = model.to_str().unwrap().into();
+    c.whisper_settings.gpu = false; // Explicit CPU selection for this synthetic executable.
+    let flags = c.whisper_settings.args().unwrap().join(" ");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--help" ]; then
+  printf '%s\n' '{flags} --file --output-txt --output-srt --output-file --print-progress --duration'
+  exit 0
+fi
+if [ "$1" = "--version" ]; then exit 99; fi
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--output-file" ]; then shift; base="$1"; fi
+  shift
+done
+[ -n "$base" ] || exit 98
+(set -C; : > "$base.txt"; : > "$base.srt") || exit 97
+printf 'whisper_print_timings\n' >&2
+"#
+    );
+    safety::write_new(&exe, script.as_bytes()).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let cancel = AtomicBool::new(false);
+    let before = pipeline::whisper_profile(&c, &cancel).unwrap().1;
+    let media = seed_audio(&root);
+    let saved = pipeline::transcript(&c, &root, &media, false, &cancel, |_, _| {}).unwrap();
+    assert_eq!(saved.artifact.detail["empty_requires_review"], true);
+    assert_eq!(
+        pipeline::transcript(&c, &root, &media, false, &cancel, |_, _| {})
+            .unwrap()
+            .path,
+        saved.path
+    );
+    // Only the synthetic executable is changed; committed output remains intact.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&exe)
+        .unwrap()
+        .write_all(b"\n# changed build\n")
+        .unwrap();
+    assert_ne!(before, pipeline::whisper_profile(&c, &cancel).unwrap().1);
+    let changed = pipeline::transcript(&c, &root, &media, false, &cancel, |_, _| {}).unwrap();
+    assert_ne!(changed.path, saved.path);
+    pipeline::validate_saved(&root, &saved, &cancel).unwrap();
+}
+
+#[test]
+#[ignore = "requires configured Whisper models, Metal, and ORGANIZER_NATIVE_HELPER"]
+fn real_native_transcription_classification_and_review() {
+    let root = output();
+    let media = seed_audio(&root);
+    let c = Config {
+        min_free_gib: 0,
+        native_helper: std::env::var("ORGANIZER_NATIVE_HELPER")
+            .expect("Set compiled Swift helper path"),
+        ..Config::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let transcript = pipeline::transcript(&c, &root, &media, false, &cancel, |_, _| {}).unwrap();
+    pipeline::validate_saved(&root, &transcript, &cancel).unwrap();
+    assert_eq!(
+        transcript.artifact.detail["settings"]["vad_threshold"],
+        serde_json::json!(c.whisper_settings.vad_threshold)
+    );
+    let benchmark = pipeline::benchmark(&c, &root, &media, &cancel, |_, _| {}).unwrap();
+    let value: serde_json::Value = safety::read_json(&benchmark.join("benchmark.json")).unwrap();
+    assert_eq!(value["not_full_transcript"], true);
+    let tags = pipeline::classify(&c, &root, &media, false, &cancel, |_, _| {}).unwrap();
+    pipeline::validate_saved(&root, &tags, &cancel).unwrap();
+    let (id, _) = crate::review::suggestions(&root, &media, &cancel).unwrap();
+    crate::review::save(
+        &root,
+        &media,
+        &id,
+        "Synthetic fixture",
+        "Test only",
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        crate::review::latest(&root, &media, &cancel)
+            .unwrap()
+            .labels,
+        vec!["Synthetic fixture"]
+    );
+    assert_eq!(
+        pipeline::artifacts(&root, &media, pipeline::Stage::Transcript)
+            .unwrap()
+            .len(),
+        1
+    );
+    println!("Retained native integration artifacts: {}", root.display());
+}
+
+#[test]
+fn scan_and_job_recovery_preserve_prior_records() {
+    let root = output();
+    let media = seed_audio(&root);
+    crate::index::save_scan(&root, "synthetic", std::slice::from_ref(&media)).unwrap();
+    let loaded = crate::index::load_scan(&root, "synthetic").unwrap();
+    assert_eq!(loaded[0].key, media.key);
+    assert_eq!(
+        crate::index::changes(&loaded, &loaded).unwrap(),
+        (0, 0, 1, 0)
+    );
+    assert_eq!(crate::index::changes(&loaded, &[]).unwrap(), (0, 0, 0, 1));
+    let interrupted = crate::journal::Attempt::begin(&root, &media, "audio", false).unwrap();
+    assert_eq!(
+        crate::journal::report(&root).unwrap()["interrupted_or_invalid"],
+        1
+    );
+    interrupted
+        .finish("no_audio", "Synthetic no-audio result")
+        .unwrap();
+    assert!(crate::journal::known_no_audio(&root, &media).unwrap());
+    let mut changed = media.clone();
+    changed.revision = safety::hash_bytes(b"changed source");
+    assert!(!crate::journal::known_no_audio(&root, &changed).unwrap());
+    // A corrupt latest snapshot blocks loading and remains available for inspection.
+    let corrupt = root.join("scans").join("zz-corrupt.json");
+    safety::write_new(&corrupt, b"incomplete JSON").unwrap();
+    assert!(crate::index::load_scan(&root, "synthetic").is_err());
+    assert_eq!(fs::read(corrupt).unwrap(), b"incomplete JSON");
+    assert_eq!(fs::read_dir(root.join("scans")).unwrap().count(), 2);
+}

@@ -1,0 +1,247 @@
+//! Optional local, single-resource HTTP range bridge. WebDAV credentials never reach FFmpeg.
+//! Every upstream GET is conditional on the scanned strong ETag; no silent cache fallback.
+use crate::{
+    safety,
+    webdav::{Dav, Media},
+};
+use anyhow::{bail, ensure, Context, Result};
+use std::{
+    io::{BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+pub struct Bridge {
+    pub url: String,
+    stop: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+impl Bridge {
+    pub fn start(dav: &Dav, m: &Media, cancel: Arc<AtomicBool>) -> Result<Self> {
+        ensure!(m.reliable&&m.bytes.is_some_and(|n|n>0),"Direct streaming requires a strong ETag and known nonzero source size; choose retained download or a trusted mount explicitly");
+        dav.verify(m)?;
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let token = safety::id();
+        let url = format!(
+            "http://127.0.0.1:{}/{}",
+            listener.local_addr()?.port(),
+            token
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
+        let (s, f) = (stop.clone(), failed.clone());
+        let dav = dav.clone();
+        let m = m.clone();
+        let worker = thread::spawn(move || {
+            while !s.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        if active.load(Ordering::Relaxed) >= 8 {
+                            let _=socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                            continue;
+                        }
+                        active.fetch_add(1, Ordering::Relaxed);
+                        let (a, s, f, c, d, m, t) = (
+                            active.clone(),
+                            s.clone(),
+                            f.clone(),
+                            cancel.clone(),
+                            dav.clone(),
+                            m.clone(),
+                            token.clone(),
+                        );
+                        thread::spawn(move || {
+                            let result = serve(&mut socket, &d, &m, &t, &s, &c);
+                            if result.is_err()
+                                && !s.load(Ordering::Relaxed)
+                                && !c.load(Ordering::Relaxed)
+                            {
+                                f.store(true, Ordering::Relaxed);
+                            }
+                            a.fetch_sub(1, Ordering::Relaxed);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20))
+                    }
+                    Err(_) => {
+                        f.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+            while active.load(Ordering::Relaxed) > 0 {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        Ok(Self {
+            url,
+            stop,
+            failed,
+            worker: Some(worker),
+        })
+    }
+    pub fn finish(mut self) -> Result<()> {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(w) = self.worker.take() {
+            w.join()
+                .map_err(|_| anyhow::anyhow!("Range bridge worker panicked"))?;
+        }
+        self.check()
+    }
+    pub fn check(&self) -> Result<()> {
+        ensure!(
+            !self.failed.load(Ordering::Relaxed),
+            "Direct stream encountered a failed request; no result accepted"
+        );
+        Ok(())
+    }
+}
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}
+fn parse_range(value: &str, size: u64) -> Result<(u64, u64)> {
+    ensure!(size > 0, "Cannot range an empty resource");
+    let spec = value.strip_prefix("bytes=").context("Invalid range unit")?;
+    let (a, b) = spec.split_once('-').context("Invalid range syntax")?;
+    ensure!(
+        !a.is_empty() && !b.contains(','),
+        "Only single forward byte ranges are supported"
+    );
+    let a: u64 = a.parse()?;
+    let b = if b.is_empty() {
+        size - 1
+    } else {
+        b.parse::<u64>()?.min(size - 1)
+    };
+    ensure!(a <= b && a < size, "Unsatisfiable range");
+    Ok((a, b))
+}
+fn serve(
+    socket: &mut TcpStream,
+    dav: &Dav,
+    m: &Media,
+    token: &str,
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let mut reader = BufReader::new(socket.try_clone()?);
+    let mut header = Vec::new();
+    loop {
+        ensure!(header.len() < 16384, "HTTP request too large");
+        let mut byte = [0u8; 1];
+        reader.read_exact(&mut byte)?;
+        header.push(byte[0]);
+        if header.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let text = std::str::from_utf8(&header)?;
+    let mut lines = text.split("\r\n");
+    let mut first = lines.next().context("Missing request")?.split_whitespace();
+    let method = first.next().unwrap_or("");
+    let target = first.next().unwrap_or("");
+    if !["GET", "HEAD"].contains(&method) || target != format!("/{token}") {
+        let _ = socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return Ok(());
+    }
+    let mut range = None;
+    for line in lines.filter(|l| !l.is_empty()) {
+        let (name, value) = line.split_once(':').context("Malformed HTTP header")?;
+        if name.eq_ignore_ascii_case("range") {
+            ensure!(range.is_none(), "Duplicate Range header");
+            range = Some(value.trim());
+        }
+    }
+    let size = m.bytes.context("Unknown source size")?;
+    let partial = range.is_some();
+    let (a, b) = match range {
+        Some(r) => match parse_range(r, size) {
+            Ok(v) => v,
+            Err(_) => {
+                write!(socket,"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                return Ok(());
+            }
+        },
+        None => (0, size - 1),
+    };
+    let count = b - a + 1;
+    let mut upstream = dav.range_get(
+        m,
+        if partial { Some((a, b)) } else { None },
+        method == "HEAD",
+    )?;
+    let status = if partial {
+        "206 Partial Content"
+    } else {
+        "200 OK"
+    };
+    write!(socket,"HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {count}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n")?;
+    if partial {
+        write!(socket, "Content-Range: bytes {a}-{b}/{size}\r\n")?;
+    }
+    socket.write_all(b"\r\n")?;
+    if method == "HEAD" {
+        return Ok(());
+    }
+    let mut remaining = count;
+    let mut buf = vec![0u8; 256 * 1024];
+    while remaining > 0 {
+        if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let limit = remaining.min(buf.len() as u64) as usize;
+        let n = upstream.read(&mut buf[..limit])?;
+        if n == 0 {
+            bail!("Truncated upstream range");
+        }
+        match socket.write_all(&buf[..n]) {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                return Ok(())
+            }
+            Err(e) => return Err(e.into()),
+        }
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ranges() {
+        assert_eq!(parse_range("bytes=4-", 10).unwrap(), (4, 9));
+        assert_eq!(parse_range("bytes=0-100", 10).unwrap(), (0, 9));
+        for v in [
+            "bytes=-4",
+            "bytes=10-",
+            "bytes=3-2",
+            "bytes=0-1,4-5",
+            "items=0-1",
+        ] {
+            assert!(parse_range(v, 10).is_err());
+        }
+    }
+}

@@ -1,0 +1,1036 @@
+mod config;
+mod index;
+#[cfg(test)]
+mod integration_tests;
+mod journal;
+mod photoprism;
+mod pipeline;
+mod process;
+mod review;
+mod safety;
+mod stream;
+mod wav;
+mod webdav;
+use anyhow::{ensure, Context, Result};
+use config::Config;
+use eframe::egui;
+use pipeline::Stage;
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use webdav::{Dav, Media};
+#[derive(Clone)]
+struct Check {
+    label: String,
+    ok: bool,
+    detail: String,
+}
+#[derive(Clone)]
+struct Row {
+    media: Media,
+    audio: bool,
+    transcript: bool,
+    tags: bool,
+    review: bool,
+    no_audio: bool,
+}
+enum Msg {
+    Check(Check),
+    Library(Vec<Row>),
+    Status(String),
+    Progress(String, f32),
+    Done(bool),
+}
+#[derive(Clone, Copy)]
+enum Job {
+    Diagnose,
+    Load,
+    Scan,
+    Audio,
+    Transcript,
+    Classify,
+    All,
+    Benchmark,
+    SyncPreview,
+    RecoverScan,
+}
+fn status(tx: &mpsc::Sender<Msg>, s: impl Into<String>) {
+    let _ = tx.send(Msg::Status(s.into()));
+}
+fn check(tx: &mpsc::Sender<Msg>, label: &str, result: Result<String>) -> bool {
+    let (ok, detail) = match result {
+        Ok(s) => (true, s),
+        Err(e) => (false, format!("{e:#}")),
+    };
+    let _ = tx.send(Msg::Check(Check {
+        label: label.into(),
+        ok,
+        detail,
+    }));
+    ok
+}
+fn root(c: &Config) -> Result<PathBuf> {
+    ensure!(
+        !c.direct_stream || c.mounted_source.is_empty(),
+        "Direct stream and mounted source cannot both be selected"
+    );
+    let root = safety::existing_root(&c.root())?;
+    if !c.mounted_source.is_empty() {
+        let s = Path::new(&c.mounted_source).canonicalize()?;
+        ensure!(
+            !root.starts_with(&s) && !s.starts_with(&root),
+            "Source/output paths overlap"
+        );
+    }
+    Ok(root)
+}
+fn rows(root: &Path, media: &[Media]) -> Vec<Row> {
+    media
+        .iter()
+        .map(|m| {
+            let a = pipeline::artifacts(root, m, Stage::Audio).unwrap_or_default();
+            let t = pipeline::artifacts(root, m, Stage::Transcript).unwrap_or_default();
+            let k = pipeline::artifacts(root, m, Stage::Classification).unwrap_or_default();
+            let last = a.last().map(|x| x.artifact.id.as_str());
+            let tr = t
+                .iter()
+                .rev()
+                .find(|x| Some(x.artifact.parent.as_str()) == last);
+            let parent = tr.map(|x| x.artifact.id.as_str()).or(last);
+            Row {
+                media: m.clone(),
+                audio: !a.is_empty(),
+                transcript: tr.is_some(),
+                tags: k.iter().any(|x| Some(x.artifact.parent.as_str()) == parent),
+                review: tr.is_some_and(|x| x.artifact.detail["empty_requires_review"] == true),
+                no_audio: a.is_empty() && journal::known_no_audio(root, m).unwrap_or(false),
+            }
+        })
+        .collect()
+}
+fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
+    let mut ok = check(
+        tx,
+        "Platform",
+        if cfg!(target_os = "macos") {
+            Ok(format!("macOS {}", std::env::consts::ARCH))
+        } else {
+            Err(anyhow::anyhow!(
+                "macOS required for production; this platform is development only"
+            ))
+        },
+    );
+    let a = check(
+        tx,
+        "FFmpeg",
+        process::short(&c.ffmpeg, &["-version"], cancel).map(|x| {
+            x.stdout
+                .lines()
+                .next()
+                .unwrap_or("Version unavailable")
+                .to_owned()
+        }),
+    );
+    ok &= a;
+    let b = check(
+        tx,
+        "FFprobe",
+        process::short(&c.ffprobe, &["-version"], cancel).map(|x| {
+            x.stdout
+                .lines()
+                .next()
+                .unwrap_or("Version unavailable")
+                .to_owned()
+        }),
+    );
+    ok &= b;
+    ok &= check(
+        tx,
+        "Output and free space",
+        (move || {
+            let r = root(c)?;
+            let _lock = safety::lock_root(&r)?;
+            let free = safety::free(&r, c.min_free_gib, 0)?;
+            let d = safety::new_run(&r, "diagnostics", "write-probes")?;
+            let p = d.join("probe.txt");
+            safety::write_new(&p, b"write/read probe")?;
+            ensure!(
+                fs::read(&p)? == b"write/read probe",
+                "Output readback mismatch"
+            );
+            Ok(format!(
+                "{} bytes free; retained probe {}",
+                free,
+                p.display()
+            ))
+        })(),
+    );
+    ok &= check(
+        tx,
+        "WebDAV",
+        Dav::connect(c, cancel)
+            .and_then(|d| d.probe())
+            .map(|_| "Authenticated read-only PROPFIND verified".into()),
+    );
+    ok &= check(
+        tx,
+        "FFmpeg / FFprobe fixture",
+        pipeline::validate_wav(c, Path::new(&c.fixture), Some(2.), cancel)
+            .map(|d| format!("{d:.2}s PCM WAV fully decoded")),
+    );
+    if c.whisper_settings.gpu {
+        ok &= check(
+            tx,
+            "Metal",
+            process::short(&c.native_helper, &["metal"], cancel).map(|o| o.stdout),
+        );
+    }
+    ok &= check(
+        tx,
+        "Whisper flags, model SHA-256 and inference",
+        (move || {
+            let (mut args, _, v) = pipeline::whisper_profile(c, cancel)?;
+            args.extend(["--file".into(), c.fixture.clone()]);
+            let out = process::run(&c.whisper, &args, cancel, Duration::from_secs(600), |_| {})?;
+            let l = out.stderr.to_lowercase();
+            ensure!(
+                l.contains("whisper_print_timings") || out.stdout.contains("whisper_print_timings"),
+                "No inference completion timings"
+            );
+            ensure!(
+                !l.contains("failed to") && !l.contains("error:"),
+                "Whisper smoke inference reported an error"
+            );
+            if c.whisper_settings.gpu {
+                ensure!(
+                    pipeline::gpu_confirmed(&l),
+                    "Metal backend not confirmed by CLI logs"
+                );
+            }
+            Ok(format!(
+                "{}; smoke inference completed; hash recorded{}",
+                v.trim(),
+                if c.whisper_settings.expected_sha256.is_empty() {
+                    " (no trusted reference checksum supplied)"
+                } else {
+                    " and checked against expected SHA-256"
+                }
+            ))
+        })(),
+    );
+    if c.sound {
+        ok &= check(
+            tx,
+            "Apple SoundAnalysis",
+            process::short(&c.native_helper, &["sound"], cancel).and_then(|o| {
+                let a = process::short(&c.native_helper, &["analyze", &c.fixture], cancel)?;
+                ensure!(
+                    a.stdout.lines().any(|x| x == "{\"completed\":true}"),
+                    "Classifier smoke test did not complete"
+                );
+                Ok(o.stdout)
+            }),
+        );
+    }
+    if !c.ollama_model.is_empty() {
+        ok &= check(
+            tx,
+            "Local Ollama model",
+            (move || {
+                let client = reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(15))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()?;
+                let v: serde_json::Value = client
+                    .get("http://127.0.0.1:11434/api/tags")
+                    .send()?
+                    .error_for_status()?
+                    .json()?;
+                ensure!(
+                    v["models"].as_array().is_some_and(|a| a
+                        .iter()
+                        .any(|m| m["name"].as_str() == Some(c.ollama_model.as_str())
+                            || m["model"].as_str() == Some(c.ollama_model.as_str()))),
+                    "Model not installed; use ollama list and configure exact name"
+                );
+                Ok(
+                    "Model advertised by local Ollama; generation tested during classification"
+                        .into(),
+                )
+            })(),
+        );
+    }
+    if !c.api_base.is_empty() {
+        ok &= check(
+            tx,
+            "PhotoPrism read-only API",
+            photoprism::diagnose(c, cancel),
+        );
+    }
+    ok
+}
+fn worker(
+    c: Config,
+    job: Job,
+    selected: HashSet<String>,
+    force: bool,
+    available: [bool; 3],
+    tx: mpsc::Sender<Msg>,
+    cancel: Arc<AtomicBool>,
+) {
+    let res = (|| -> Result<()> {
+        if matches!(job, Job::Diagnose) {
+            ensure!(
+                diagnose(&c, &tx, &cancel),
+                "One or more readiness checks failed"
+            );
+            return Ok(());
+        }
+        let root = root(&c)?;
+        let _lock = safety::lock_root(&root)?;
+        let source_id = safety::hash_bytes(&serde_json::to_vec(&(&c.source, &c.username))?);
+        let old = if matches!(job, Job::RecoverScan) {
+            status(
+                &tx,
+                "Recovery scan: intentionally ignoring prior snapshot; all old data retained",
+            );
+            vec![]
+        } else {
+            index::load_scan(&root, &source_id)?
+        };
+        status(
+            &tx,
+            format!("Retained job history: {:?}", journal::report(&root)?),
+        );
+        if matches!(job, Job::Load) {
+            let _ = tx.send(Msg::Library(rows(&root, &old)));
+            return Ok(());
+        }
+        let dav = Dav::connect(&c, &cancel)?;
+        dav.probe()?;
+        let media = if matches!(job, Job::Scan | Job::RecoverScan) {
+            let fresh = dav.scan(&cancel, |n| status(&tx, format!("Discovered {n} videos")))?;
+            let (n, m, u, r) = index::changes(&old, &fresh)?;
+            index::save_scan(&root, &source_id, &fresh)?;
+            status(
+                &tx,
+                if matches!(job, Job::RecoverScan) {
+                    format!("Recovery scan: {} current files; prior comparison intentionally skipped; all old snapshots retained",fresh.len())
+                } else {
+                    format!("Scan: {n} new, {m} changed/unverified, {u} unchanged, {r} externally removed (outputs retained)")
+                },
+            );
+            let _ = tx.send(Msg::Library(rows(&root, &fresh)));
+            fresh
+        } else {
+            old
+        };
+        if matches!(job, Job::SyncPreview) {
+            ensure!(
+                selected.len() == 1,
+                "Select one media record for API preview"
+            );
+            let m = media
+                .iter()
+                .find(|m| selected.contains(&m.key))
+                .context("Media selection missing")?;
+            let p = photoprism::preview(&c, &root, &dav, m, &cancel, |n| {
+                let _ = tx.send(Msg::Progress(
+                    format!("{} · Verifying remote identity", m.relative),
+                    n,
+                ));
+            })?;
+            status(&tx, format!("Read-only API preview saved: {}", p.display()));
+            return Ok(());
+        }
+        if matches!(job, Job::Benchmark) {
+            ensure!(
+                available[1] && selected.len() == 1,
+                "Benchmark requires verified Whisper and exactly one selected recording"
+            );
+            let m = media
+                .iter()
+                .find(|m| selected.contains(&m.key))
+                .context("Benchmark selection no longer present")?;
+            dav.verify(m)?;
+            let p = pipeline::benchmark(&c, &root, m, &cancel, |n, desc| {
+                let _ = tx.send(Msg::Progress(format!("{} · {desc}", m.relative), n));
+            })?;
+            status(&tx, format!("Benchmark saved: {}", p.display()));
+            return Ok(());
+        }
+        let stages = match job {
+            Job::Scan => [
+                (c.auto_audio, Stage::Audio),
+                (c.auto_transcribe, Stage::Transcript),
+                (c.auto_classify, Stage::Classification),
+            ]
+            .into_iter()
+            .filter_map(|(yes, s)| yes.then_some(s))
+            .collect::<Vec<_>>(),
+            Job::Audio => vec![Stage::Audio],
+            Job::Transcript => vec![Stage::Transcript],
+            Job::Classify => vec![Stage::Classification],
+            Job::All => vec![Stage::Audio, Stage::Transcript, Stage::Classification],
+            _ => vec![],
+        };
+        ensure!(
+            selected
+                .iter()
+                .all(|key| media.iter().any(|m| &m.key == key)),
+            "Selection is stale; rescan and select again"
+        );
+        let stages = stages
+            .into_iter()
+            .filter(|s| {
+                let n = match s {
+                    Stage::Audio => 0,
+                    Stage::Transcript => 1,
+                    Stage::Classification => 2,
+                };
+                if !available[n] {
+                    status(
+                        &tx,
+                        format!("{} blocked: diagnostics not passed", s.folder()),
+                    );
+                }
+                available[n]
+            })
+            .collect::<Vec<_>>();
+        let mut errors = 0;
+        for m in &media {
+            if !selected.is_empty() && !selected.contains(&m.key) {
+                continue;
+            }
+            if !force
+                && m.reliable
+                && c.mounted_source.is_empty()
+                && journal::known_no_audio(&root, m)?
+                && pipeline::artifacts(&root, m, Stage::Audio)?.is_empty()
+            {
+                status(
+                    &tx,
+                    format!(
+                        "{} · no audio stream previously verified; force to recheck",
+                        m.relative
+                    ),
+                );
+                continue;
+            }
+            for s in &stages {
+                safety::check_cancel(&cancel)?;
+                let attempt = journal::Attempt::begin(&root, m, s.folder(), force)?;
+                let progress = |n: f32, desc: &str| {
+                    let _ = tx.send(Msg::Progress(format!("{} · {desc}", m.relative), n));
+                };
+                progress(0., s.folder());
+                let result = dav.verify(m).and_then(|_| match s {
+                    Stage::Audio => pipeline::audio(&c, &root, &dav, m, force, &cancel, progress),
+                    Stage::Transcript => {
+                        pipeline::transcript(&c, &root, m, force, &cancel, progress)
+                    }
+                    Stage::Classification => {
+                        pipeline::classify(&c, &root, m, force, &cancel, progress)
+                    }
+                });
+                let (success, detail) = match result {
+                    Ok(a) => (true, format!("Validated {}", a.path.display())),
+                    Err(e) => (false, format!("{e:#}")),
+                };
+                let no_audio = !success && detail.contains("NO_AUDIO_STREAM");
+                let state = if success {
+                    "validated"
+                } else if cancel.load(Ordering::Relaxed) {
+                    "cancelled"
+                } else if no_audio {
+                    "no_audio"
+                } else {
+                    "failed"
+                };
+                attempt.finish(state, &detail)?;
+                let logdir = safety::dir(&root, Path::new("logs"))?;
+                safety::json_new(
+                    &logdir.join(format!("{}.json", safety::id())),
+                    &serde_json::json!({"media":m,"stage":s.folder(),"success":success,"detail":detail}),
+                )?;
+                status(&tx, format!("{} · {} · {}", m.relative, s.folder(), detail));
+                let _ = tx.send(Msg::Library(rows(&root, &media)));
+                if !success {
+                    if !no_audio {
+                        errors += 1;
+                    }
+                    break;
+                }
+                progress(1., "Validated");
+            }
+        }
+        ensure!(
+            errors == 0,
+            "{errors} processing errors; see activity and immutable logs"
+        );
+        Ok(())
+    })();
+    if let Err(e) = &res {
+        status(&tx, format!("FAILED: {e:#}"));
+    }
+    let _ = tx.send(Msg::Done(res.is_ok()));
+}
+struct App {
+    config: Config,
+    config_path: String,
+    save_path: String,
+    tab: usize,
+    whisper_tab: usize,
+    checks: Vec<Check>,
+    rows: Vec<Row>,
+    selected: HashSet<String>,
+    logs: Vec<String>,
+    rx: Option<mpsc::Receiver<Msg>>,
+    cancel: Arc<AtomicBool>,
+    progress: (String, f32),
+    force: bool,
+    ready: bool,
+    last_scan: Instant,
+    active_job: Job,
+    stage_ready: [bool; 3],
+    search: String,
+    review_media: Option<Media>,
+    review_id: String,
+    review_labels: String,
+    review_note: String,
+    review_status: String,
+}
+impl App {
+    fn new() -> Self {
+        let p = std::env::args().nth(1).unwrap_or("config.toml".into());
+        let (config, log) = match fs::read_to_string(&p) {
+            Ok(s) => match toml::from_str(&s) {
+                Ok(c) => (c, format!("Loaded {p}")),
+                Err(e) => (
+                    Config::default(),
+                    format!("Invalid config: {e}; correct settings before processing"),
+                ),
+            },
+            Err(e) => (Config::default(), format!("Configuration not loaded: {e}")),
+        };
+        let mut a = Self {
+            config,
+            config_path: p,
+            save_path: format!("config-{}.toml", safety::id()),
+            tab: 0,
+            whisper_tab: 0,
+            checks: vec![],
+            rows: vec![],
+            selected: HashSet::new(),
+            logs: vec![log],
+            rx: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: (String::new(), 0.),
+            force: false,
+            ready: false,
+            last_scan: Instant::now(),
+            active_job: Job::Diagnose,
+            stage_ready: [false; 3],
+            search: String::new(),
+            review_media: None,
+            review_id: String::new(),
+            review_labels: String::new(),
+            review_note: String::new(),
+            review_status: String::new(),
+        };
+        a.start(Job::Diagnose);
+        a
+    }
+    fn start(&mut self, j: Job) {
+        if self.rx.is_some() {
+            return;
+        }
+        self.review_media = None;
+        self.progress = ("Starting job".into(), 0.);
+        if matches!(j, Job::Diagnose) {
+            self.ready = false;
+            self.stage_ready = [false; 3];
+            self.checks.clear();
+        }
+        if matches!(j, Job::Scan | Job::RecoverScan) {
+            self.last_scan = Instant::now();
+        }
+        if !matches!(j, Job::Diagnose | Job::Load) && !self.ready {
+            self.logs
+                .push("Run successful readiness checks before processing".into());
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        let c = self.config.clone();
+        let selected = if matches!(j, Job::Scan | Job::RecoverScan) {
+            HashSet::new()
+        } else {
+            self.selected.clone()
+        };
+        let force = self.force && !matches!(j, Job::Scan | Job::RecoverScan);
+        self.active_job = j;
+        let available = self.stage_ready;
+        thread::spawn(move || worker(c, j, selected, force, available, tx, cancel));
+        self.rx = Some(rx);
+    }
+    fn poll(&mut self) {
+        let mut done = None;
+        if let Some(rx) = &self.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(Msg::Check(c)) => self.checks.push(c),
+                    Ok(Msg::Library(r)) => {
+                        self.selected
+                            .retain(|key| r.iter().any(|row| &row.media.key == key));
+                        self.rows = r
+                    }
+                    Ok(Msg::Status(s)) => {
+                        self.logs.push(s);
+                        if self.logs.len() > 2000 {
+                            self.logs.drain(..1000);
+                        }
+                    }
+                    Ok(Msg::Progress(s, n)) => self.progress = (s, n),
+                    Ok(Msg::Done(ok)) => {
+                        done = Some(ok);
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.logs
+                            .push("Worker disconnected without completion".into());
+                        done = Some(false);
+                        break;
+                    }
+                }
+            }
+        }
+        if done.is_some() {
+            self.rx = None;
+            if matches!(self.active_job, Job::Diagnose) {
+                let passed = |name: &str| self.checks.iter().any(|c| c.label == name && c.ok);
+                self.ready = passed("Platform")
+                    && passed("Output and free space")
+                    && passed("WebDAV")
+                    && !self.cancel.load(Ordering::Relaxed);
+                self.stage_ready = [
+                    self.ready
+                        && passed("FFmpeg")
+                        && passed("FFprobe")
+                        && passed("FFmpeg / FFprobe fixture"),
+                    self.ready
+                        && passed("Whisper flags, model SHA-256 and inference")
+                        && (!self.config.whisper_settings.gpu || passed("Metal")),
+                    self.ready
+                        && (self.config.sound || !self.config.ollama_model.is_empty())
+                        && (!self.config.sound || passed("Apple SoundAnalysis"))
+                        && (self.config.ollama_model.is_empty() || passed("Local Ollama model")),
+                ];
+                if self.ready {
+                    self.start(Job::Load);
+                }
+            }
+        }
+    }
+}
+fn field(ui: &mut egui::Ui, name: &str, value: &mut String, help: &str) {
+    ui.horizontal(|ui| {
+        ui.label(name);
+        ui.text_edit_singleline(value).on_hover_text(help);
+    });
+    ui.small(help);
+}
+fn toggle(ui: &mut egui::Ui, name: &str, v: &mut bool, help: &str) {
+    ui.checkbox(v, name);
+    ui.small(help);
+}
+fn number<T: egui::emath::Numeric>(ui: &mut egui::Ui, name: &str, v: &mut T, help: &str) {
+    ui.horizontal(|ui| {
+        ui.label(name);
+        ui.add(egui::DragValue::new(v).speed(0.1));
+    });
+    ui.small(help);
+}
+fn whisper_ui(ui: &mut egui::Ui, c: &mut Config, tab: &mut usize) {
+    let names = [
+        "Model Selection",
+        "Performance & Hardware",
+        "Transcription Accuracy",
+        "Speech & Audio Detection",
+        "Text & Timestamp Formatting",
+        "Decoding & Context",
+    ];
+    ui.horizontal_wrapped(|ui| {
+        for (i, n) in names.iter().enumerate() {
+            ui.selectable_value(tab, i, *n);
+        }
+    });
+    ui.separator();
+    let w = &mut c.whisper_settings;
+    match *tab {
+        0 => {
+            field(ui,"Model file",&mut w.model,"GGML model path (--model). Larger models often improve accuracy; quantized models save memory.");
+            field(
+                ui,
+                "Expected SHA-256",
+                &mut w.expected_sha256,
+                "Optional trusted checksum; if supplied, mismatch blocks inference.",
+            );
+            field(
+                ui,
+                "Language",
+                &mut w.language,
+                "--language; auto detects the language, or enter a code such as en.",
+            );
+            toggle(
+                ui,
+                "Translate to English",
+                &mut w.translate,
+                "--translate; use a multilingual model suitable for translation, not turbo.",
+            );
+        }
+        1 => {
+            toggle(
+                ui,
+                "Require GPU / Metal",
+                &mut w.gpu,
+                "--no-gpu when disabled. Logs must confirm Metal when enabled.",
+            );
+            toggle(
+                ui,
+                "Flash attention",
+                &mut w.flash,
+                "--flash-attn or --no-flash-attn; backend-dependent attention optimization.",
+            );
+            number(
+                ui,
+                "CPU threads",
+                &mut w.threads,
+                "--threads; recommended starting value 4, tune to hardware (1–256).",
+            );
+            number(ui,"Processors",&mut w.processors,"--processors; default 1. Additional parallel inference contexts may consume much more memory.");
+        }
+        2 => {
+            number(
+                ui,
+                "Beam size",
+                &mut w.beam,
+                "--beam-size; default 8; explores alternative candidate sequences (1–64).",
+            );
+            number(
+                ui,
+                "Best of",
+                &mut w.best_of,
+                "--best-of; default 5; sampling candidates (1–64).",
+            );
+            number(
+                ui,
+                "Temperature",
+                &mut w.temperature,
+                "--temperature; default 0; sampling randomness (0–1).",
+            );
+            number(
+                ui,
+                "Temperature increment",
+                &mut w.temperature_inc,
+                "--temperature-inc; default 0.2; fallback step (0–1).",
+            );
+            toggle(
+                ui,
+                "Disable temperature fallback",
+                &mut w.no_fallback,
+                "--no-fallback; avoids retrying decoding at higher temperature.",
+            );
+            field(
+                ui,
+                "Initial prompt",
+                &mut w.prompt,
+                "--prompt; vocabulary or context, not a general-purpose instruction.",
+            );
+            toggle(
+                ui,
+                "Carry initial prompt",
+                &mut w.carry_prompt,
+                "--carry-initial-prompt; prepend the configured context to each decoding window.",
+            );
+        }
+        3 => {
+            toggle(
+                ui,
+                "Voice activity detection",
+                &mut w.vad,
+                "--vad; use a separate speech detection model.",
+            );
+            ui.add_enabled_ui(w.vad, |ui| {
+                field(
+                    ui,
+                    "VAD model",
+                    &mut w.vad_model,
+                    "--vad-model; path to compatible GGML VAD model.",
+                );
+                field(
+                    ui,
+                    "VAD checksum",
+                    &mut w.vad_sha256,
+                    "Optional trusted SHA-256.",
+                );
+                number(
+                    ui,
+                    "Speech threshold",
+                    &mut w.vad_threshold,
+                    "--vad-threshold; default 0.35; range 0–1.",
+                );
+                number(
+                    ui,
+                    "Minimum speech ms",
+                    &mut w.vad_min_speech,
+                    "--vad-min-speech-duration-ms; default 250.",
+                );
+                number(
+                    ui,
+                    "Minimum silence ms",
+                    &mut w.vad_min_silence,
+                    "--vad-min-silence-duration-ms; default 400.",
+                );
+                number(
+                    ui,
+                    "Speech padding ms",
+                    &mut w.vad_padding,
+                    "--vad-speech-pad-ms; default 300.",
+                );
+                number(
+                    ui,
+                    "Maximum speech segment seconds",
+                    &mut w.vad_max_speech_s,
+                    "--vad-max-speech-duration-s; 0 leaves the CLI default (no fixed limit).",
+                );
+                number(
+                    ui,
+                    "VAD overlap seconds",
+                    &mut w.vad_overlap_s,
+                    "--vad-samples-overlap; default 0.10, overlap adjacent speech regions.",
+                );
+            });
+            number(
+                ui,
+                "No-speech threshold",
+                &mut w.no_speech,
+                "--no-speech-thold; default 0.6; range 0–1.",
+            );
+        }
+        4 => {
+            number(
+                ui,
+                "Max segment characters",
+                &mut w.max_len,
+                "--max-len; default 0 for no fixed maximum.",
+            );
+            toggle(
+                ui,
+                "Split at words",
+                &mut w.split_on_word,
+                "--split-on-word; prefer word boundaries for segments.",
+            );
+            number(
+                ui,
+                "Word timestamp threshold",
+                &mut w.word_threshold,
+                "--word-thold; default 0.01; probability threshold for word timestamps.",
+            );
+            ui.label("TXT and SRT are always generated and verified. Speaker diarization is not implemented (mono WAV cannot provide stereo diarization).");
+        }
+        _ => {
+            number(
+                ui,
+                "Audio context",
+                &mut w.audio_ctx,
+                "--audio-ctx; default 0 uses model default.",
+            );
+            number(
+                ui,
+                "Max text context",
+                &mut w.max_context,
+                "--max-context; default 128.",
+            );
+            number(
+                ui,
+                "Entropy threshold",
+                &mut w.entropy,
+                "--entropy-thold; default 2.4; decoder failure threshold.",
+            );
+            number(
+                ui,
+                "Log probability threshold",
+                &mut w.logprob,
+                "--logprob-thold; default -1; decoder failure threshold.",
+            );
+            toggle(
+                ui,
+                "Suppress non-speech tokens",
+                &mut w.suppress_nst,
+                "--suppress-nst; suppresses certain non-speech tokens, not sound detection.",
+            );
+            toggle(
+                ui,
+                "Disable context",
+                &mut w.no_context,
+                "Sets --max-context to 0; disables retained text context.",
+            );
+            field(
+                ui,
+                "Suppress token regex",
+                &mut w.suppress_regex,
+                "--suppress-regex; can remove real words, leave blank unless needed.",
+            );
+            ui.label("Inline GBNF grammar (optional, constrains the decoded text)");
+            ui.text_edit_multiline(&mut w.grammar);
+            field(
+                ui,
+                "Grammar start rule",
+                &mut w.grammar_rule,
+                "--grammar-rule; required if grammar is set.",
+            );
+            number(
+                ui,
+                "Grammar penalty",
+                &mut w.grammar_penalty,
+                "--grammar-penalty; default 100; greater values discourage non-grammar tokens.",
+            );
+        }
+    }
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Suggested presets (current model retained):");
+        for (name, beam, best, temp, nf) in [
+            ("Fast", 1, 1, 0.0, true),
+            ("Balanced", 5, 5, 0.0, false),
+            ("High accuracy", 8, 8, 0.0, false),
+            ("Speech-heavy journal", 5, 5, 0.0, true),
+        ] {
+            if ui.button(name).clicked() {
+                w.beam = beam;
+                w.best_of = best;
+                w.temperature = temp;
+                w.no_fallback = nf;
+            }
+        }
+    });
+    if ui
+        .button("Reset Whisper settings (paths retained)")
+        .clicked()
+    {
+        let (m, ms, v, vs) = (
+            w.model.clone(),
+            w.expected_sha256.clone(),
+            w.vad_model.clone(),
+            w.vad_sha256.clone(),
+        );
+        *w = config::Whisper::default();
+        w.model = m;
+        w.expected_sha256 = ms;
+        w.vad_model = v;
+        w.vad_sha256 = vs;
+    }
+    ui.hyperlink_to(
+        "Official Whisper.cpp CLI reference",
+        "https://github.com/ggml-org/whisper.cpp/blob/master/examples/cli/README.md",
+    );
+    match w.args() {
+        Ok(a) => {
+            ui.collapsing("Argument vector preview (not executed)", |ui| {
+                ui.monospace(format!("{}\n{}", c.whisper, a.join("\n")));
+            });
+        }
+        Err(e) => {
+            ui.colored_label(egui::Color32::RED, e.to_string());
+        }
+    }
+}
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll();
+        let busy = self.rx.is_some();
+        if busy {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.config.auto_scan && self.ready {
+            ctx.request_repaint_after(Duration::from_secs(1));
+            if self.last_scan.elapsed()
+                >= Duration::from_secs(self.config.scan_minutes.max(1).saturating_mul(60))
+            {
+                self.start(Job::Scan);
+            }
+        }
+        let busy = self.rx.is_some();
+        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            ui.heading("PhotoPrism Organizer · 0.3");
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if self.ready {
+                    "Source and output ready"
+                } else {
+                    "Source/output readiness not verified"
+                });
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Run diagnostics"))
+                    .clicked()
+                {
+                    self.start(Job::Diagnose);
+                }
+                if ui
+                    .add_enabled(busy, egui::Button::new("Cancel active job"))
+                    .clicked()
+                {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                if busy {
+                    ui.spinner();
+                }
+            });
+            if busy {
+                ui.add(egui::ProgressBar::new(self.progress.1).text(self.progress.0.clone()));
+            }
+        });
+        egui::SidePanel::left("navigation")
+            .default_width(190.)
+            .show(ctx, |ui| {
+                for (i, name) in [
+                    "System Diagnostics",
+                    "Media Library",
+                    "Whisper Configuration",
+                    "Application Settings",
+                    "Activity & Logs",
+                    "Classification Review",
+                    "PhotoPrism Integration",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    ui.selectable_value(&mut self.tab, i, *name);
+                }
+                ui.separator();
+                ui.label("Read-only source · retained outputs");
+            });
+        egui::CentralPanel::default().show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{match self.tab{0=>{ui.heading("Startup diagnostics");ui.label(format!("Stage readiness: Audio {} · Transcription {} · Classification {}",self.stage_ready[0],self.stage_ready[1],self.stage_ready[2]));for c in &self.checks{ui.group(|ui|{ui.horizontal(|ui|{ui.colored_label(if c.ok{egui::Color32::GREEN}else{egui::Color32::RED},if c.ok{"PASS"}else{"FAIL"});ui.strong(&c.label);});ui.label(&c.detail);});}},1=>{ui.heading("Media library");ui.horizontal_wrapped(|ui|{for (name,j) in [("Scan network",Job::Scan),("Recover scan (ignore old snapshot)",Job::RecoverScan),("Extract WAV",Job::Audio),("Transcribe",Job::Transcript),("Classify",Job::Classify),("Run all stages",Job::All),("Benchmark selected",Job::Benchmark)]{if ui.add_enabled(!busy&&self.ready&&match j{Job::Audio=>self.stage_ready[0],Job::Transcript=>self.stage_ready[1],Job::Classify=>self.stage_ready[2],Job::All=>self.stage_ready.iter().any(|x|*x),Job::Benchmark=>self.stage_ready[1]&&self.selected.len()==1,_=>true},egui::Button::new(name)).clicked(){self.start(j);}}});ui.checkbox(&mut self.force,"Force a new version for manually selected jobs");ui.label("No selected rows = all discovered files. Status indicates manifest presence; hashes are revalidated before reuse. Empty transcript requires review.");ui.horizontal(|ui|{ui.label("Search");ui.text_edit_singleline(&mut self.search);if ui.button("Clear selection").clicked(){self.selected.clear();}ui.label(format!("{} selected",self.selected.len()));});egui::Grid::new("library").striped(true).show(ui,|ui|{ui.strong("Select");ui.strong("Path");ui.strong("WAV");ui.strong("TXT/SRT");ui.strong("Tags");ui.end_row();for r in self.rows.iter().filter(|r|r.media.relative.to_lowercase().contains(&self.search.to_lowercase())){let mut on=self.selected.contains(&r.media.key);if ui.checkbox(&mut on,"").changed(){if on{self.selected.insert(r.media.key.clone());}else{self.selected.remove(&r.media.key);}}ui.label(&r.media.relative);ui.label(if r.audio{"Saved"}else if r.no_audio{"No audio"}else{"Pending"});ui.label(if r.review{"Review empty"}else if r.transcript{"Saved"}else{"Pending"});ui.label(if r.tags{"Review"}else{"Pending"});ui.end_row();}});},2=>{ui.heading("Whisper configuration");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|whisper_ui(ui,&mut self.config,&mut self.whisper_tab));if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();self.review_media=None;}},3=>{ui.heading("Application settings");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|{let c=&mut self.config;field(ui,"WebDAV folder URL",&mut c.source,"Use the originals URL or a subfolder; no embedded credentials.");field(ui,"Username",&mut c.username,"Read-only WebDAV account recommended.");field(ui,"Keychain service",&mut c.keychain_service,"Generic password item name, matching account in Keychain Access.");toggle(ui,"Allow HTTP",&mut c.allow_http,"Only for trusted LAN; HTTP does not encrypt credentials or files.");field(ui,"Mounted source root",&mut c.mounted_source,"Optional direct network-mounted folder matching WebDAV root; blank uses retained HTTP download cache.");toggle(ui,"Direct WebDAV range streaming",&mut c.direct_stream,"Experimental; requires strong ETag, byte ranges and exact Content-Length. Blank mount required. No fallback.");field(ui,"Output root",&mut c.output,"Existing separate absolute local folder.");field(ui,"FFmpeg",&mut c.ffmpeg,"Executable path or PATH name.");field(ui,"FFprobe",&mut c.ffprobe,"Executable path or PATH name.");field(ui,"Whisper CLI",&mut c.whisper,"Executable path or PATH name.");field(ui,"Native helper",&mut c.native_helper,"Compiled Swift Metal and SoundAnalysis helper.");field(ui,"Diagnostic fixture",&mut c.fixture,"Bundled 2-second silent WAV.");number(ui,"Minimum free GiB",&mut c.min_free_gib,"Reserve space, no automatic cleanup.");toggle(ui,"Apple SoundAnalysis",&mut c.sound,"On-device audio event recognition.");field(ui,"Ollama model",&mut c.ollama_model,"Optional exact installed local model name; blank disables semantic analysis.");toggle(ui,"Automatic scan",&mut c.auto_scan,"While app is open and readiness verified.");number(ui,"Scan interval (minutes)",&mut c.scan_minutes,"Minimum one minute.");number(ui,"Benchmark seconds",&mut c.benchmark_seconds,"Benchmark first 1–600 seconds of selected validated WAV; output never replaces full transcript.");toggle(ui,"Auto-extract WAV",&mut c.auto_audio,"Process discovered or changed media after a scan.");toggle(ui,"Auto-transcribe",&mut c.auto_transcribe,"Transcribe validated audio after scan.");toggle(ui,"Auto-classify",&mut c.auto_classify,"Classify validated media after scan.");ui.separator();ui.label(format!("Loaded: {}",self.config_path));field(ui,"Save new config",&mut self.save_path,"Existing configs are never overwritten. Pass the new file path at launch.");if ui.button("Save configuration as new file").clicked(){let r=toml::to_string_pretty(&self.config).map_err(anyhow::Error::from).and_then(|s|safety::write_new(Path::new(&self.save_path),s.as_bytes()));self.logs.push(match r{Ok(())=>format!("Saved {}",self.save_path),Err(e)=>format!("Save failed: {e:#}")});}});if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();self.review_media=None;}},4=>{ui.heading("Activity and logs");for s in self.logs.iter().rev(){ui.label(s);ui.separator();}},5=>{ui.heading("Classification review");ui.label("Local review only. Choose exactly one media row in the library, then load its most recent classification.");if ui.add_enabled(!busy&&self.ready&&self.selected.len()==1,egui::Button::new("Load selected classification")).clicked(){self.review_media=None;let media=self.rows.iter().find(|r|self.selected.contains(&r.media.key)).map(|r|r.media.clone());if let Some(m)=media{match root(&self.config).and_then(|r|review::suggestions(&r,&m,&AtomicBool::new(false))){Ok((id,tags))=>{self.review_id=id;self.review_labels=tags.iter().map(|t|t.label.as_str()).collect::<Vec<_>>().join("\n");self.review_note=tags.iter().map(|t|format!("{}: {} (confidence {:?})",t.label,t.evidence,t.confidence)).collect::<Vec<_>>().join("\n");self.review_media=Some(m);self.review_status="Edit the proposed labels; evidence is shown in notes.".into();},Err(e)=>self.review_status=format!("{e:#}")}}}
+if let Some(m)=self.review_media.clone(){ui.label(&m.relative);ui.label("Approved labels (one per line)");ui.text_edit_multiline(&mut self.review_labels);ui.label("Evidence and review notes");ui.text_edit_multiline(&mut self.review_note);if ui.add_enabled(!busy&&self.ready,egui::Button::new("Save new local review")).clicked(){self.review_status=match root(&self.config).and_then(|r|review::save(&r,&m,&self.review_id,&self.review_labels,&self.review_note,&AtomicBool::new(false))){Ok(p)=>format!("Review saved: {}",p.display()),Err(e)=>format!("{e:#}")};}}ui.label(&self.review_status);},_=>{ui.heading("PhotoPrism integration");ui.label("Read-only API identity preview. Server label writes remain disabled. Configure a separate read-scoped API token in Keychain, select one classified and locally reviewed video, then run preview.");let old=serde_json::to_vec(&self.config).ok();ui.add_enabled_ui(!busy,|ui|{field(ui,"PhotoPrism API base URL",&mut self.config.api_base,"HTTPS, same origin as WebDAV, ending /api/v1/; blank disables preview.");field(ui,"API Keychain service",&mut self.config.api_keychain_service,"Separate read-scoped bearer token, same account name as configured username.");field(ui,"Originals folder prefix",&mut self.config.api_originals_prefix,"Relative path from PhotoPrism originals to the scanned WebDAV folder; blank for full originals root.");});if old!=serde_json::to_vec(&self.config).ok(){self.ready=false;self.stage_ready=[false;3];self.rows.clear();self.selected.clear();}let api_ready=self.checks.iter().any(|c|c.label=="PhotoPrism read-only API"&&c.ok);if ui.add_enabled(!busy&&self.ready&&api_ready&&self.selected.len()==1,egui::Button::new("Verify selected record and save preview")).clicked(){self.start(Job::SyncPreview);}ui.label("Preview hashes the source over WebDAV and requires one exact original-path and SHA1 match. No API writes.");}}});});
+    }
+}
+fn main() -> eframe::Result<()> {
+    eframe::run_native(
+        "PhotoPrism Organizer",
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default().with_inner_size([1250., 850.]),
+            ..Default::default()
+        },
+        Box::new(|_| Ok(Box::new(App::new()))),
+    )
+}

@@ -1,0 +1,573 @@
+use crate::{config::Config, process, safety};
+use anyhow::{ensure, Context, Result};
+use reqwest::{blocking::Client, Method, Url};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashSet, VecDeque},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+    time::Duration,
+};
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Media {
+    pub url: String,
+    pub relative: String,
+    pub etag: String,
+    pub modified: String,
+    pub bytes: Option<u64>,
+    pub key: String,
+    pub revision: String,
+    pub reliable: bool,
+}
+#[derive(Debug)]
+struct Entry {
+    url: Url,
+    collection: bool,
+    etag: String,
+    modified: String,
+    bytes: Option<u64>,
+    content_type: String,
+}
+#[derive(Clone)]
+pub struct Dav {
+    client: Client,
+    root: Url,
+    user: String,
+    secret: String,
+}
+impl Dav {
+    #[cfg(test)]
+    pub(crate) fn for_test(root: &str) -> Self {
+        let root = Url::parse(root).unwrap();
+        assert_eq!(root.host_str(), Some("127.0.0.1"));
+        Self {
+            root,
+            client: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            user: "synthetic".into(),
+            secret: "test-only".into(),
+        }
+    }
+    pub fn connect(c: &Config, cancel: &AtomicBool) -> Result<Self> {
+        let mut root = Url::parse(&c.source).context("Enter WebDAV source URL")?;
+        ensure!(
+            root.scheme() == "https" || (root.scheme() == "http" && c.allow_http),
+            "HTTPS required unless HTTP is explicitly enabled"
+        );
+        ensure!(
+            root.username().is_empty()
+                && root.password().is_none()
+                && root.query().is_none()
+                && root.fragment().is_none(),
+            "No credentials, query or fragment in URL"
+        );
+        if !root.path().ends_with('/') {
+            root = Url::parse(&format!("{}/", root.as_str()))?;
+        }
+        ensure!(!c.username.is_empty(), "WebDAV username missing");
+        let secret=process::short("/usr/bin/security",&["find-generic-password","-s",&c.keychain_service,"-a",&c.username,"-w"],cancel).map_err(|_|anyhow::anyhow!("Keychain credential not available; create matching service/account in Keychain Access"))?.stdout;
+        let secret = secret.strip_suffix('\n').unwrap_or(&secret).to_owned();
+        ensure!(!secret.is_empty(), "Empty WebDAV credential");
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(1800))
+            .build()?;
+        Ok(Self {
+            client,
+            root,
+            user: c.username.clone(),
+            secret,
+        })
+    }
+    fn relative(&self, u: &Url) -> Result<String> {
+        ensure!(
+            u.origin() == self.root.origin()
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.query().is_none()
+                && u.fragment().is_none(),
+            "WebDAV href outside configured origin"
+        );
+        let raw = u
+            .path()
+            .strip_prefix(self.root.path())
+            .context("WebDAV href outside source root")?;
+        let mut result = Vec::new();
+        for segment in raw
+            .trim_end_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+        {
+            let s = percent_encoding::percent_decode_str(segment).decode_utf8()?;
+            ensure!(
+                s != "."
+                    && s != ".."
+                    && !s.contains('/')
+                    && !s.contains('\\')
+                    && !s.chars().any(char::is_control),
+                "Unsafe encoded path component"
+            );
+            result.push(s.into_owned());
+        }
+        Ok(result.join("/"))
+    }
+    fn list(&self, u: &Url, depth: &str) -> Result<Vec<Entry>> {
+        self.relative(u)?;
+        let method = Method::from_bytes(b"PROPFIND")?;
+        let r=self.client.request(method,u.clone()).basic_auth(&self.user,Some(&self.secret)).header("Depth",depth).header("Content-Type","application/xml").body(r#"<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getlastmodified/><d:getcontentlength/><d:getcontenttype/></d:prop></d:propfind>"#).send().map_err(|_|anyhow::anyhow!("WebDAV PROPFIND failed; check URL, credentials and network"))?;
+        ensure!(
+            r.status().as_u16() == 207,
+            "Expected HTTP 207; got {}",
+            r.status()
+        );
+        let mut xml = String::new();
+        r.take(16 * 1024 * 1024 + 1).read_to_string(&mut xml)?;
+        ensure!(xml.len() <= 16 * 1024 * 1024, "WebDAV response too large");
+        let doc = roxmltree::Document::parse(&xml)?;
+        let root = doc.root_element();
+        ensure!(
+            root.has_tag_name(("DAV:", "multistatus")),
+            "Invalid WebDAV multistatus response"
+        );
+        let mut out = vec![];
+        for response in root
+            .children()
+            .filter(|n| n.has_tag_name(("DAV:", "response")))
+        {
+            let href = response
+                .children()
+                .find(|n| n.has_tag_name(("DAV:", "href")))
+                .and_then(|n| n.text())
+                .context("WebDAV response missing href")?;
+            let url = u.join(href)?;
+            self.relative(&url)?;
+            let mut e = Entry {
+                url,
+                collection: false,
+                etag: String::new(),
+                modified: String::new(),
+                bytes: None,
+                content_type: String::new(),
+            };
+            let mut got_type = false;
+            for ps in response
+                .children()
+                .filter(|n| n.has_tag_name(("DAV:", "propstat")))
+            {
+                let status = ps
+                    .children()
+                    .find(|n| n.has_tag_name(("DAV:", "status")))
+                    .and_then(|n| n.text())
+                    .unwrap_or("");
+                if status.split_whitespace().nth(1) != Some("200") {
+                    continue;
+                }
+                if let Some(prop) = ps.children().find(|n| n.has_tag_name(("DAV:", "prop"))) {
+                    for item in prop
+                        .children()
+                        .filter(|n| n.is_element() && n.tag_name().namespace() == Some("DAV:"))
+                    {
+                        match item.tag_name().name() {
+                            "resourcetype" => {
+                                got_type = true;
+                                e.collection = item
+                                    .children()
+                                    .any(|n| n.has_tag_name(("DAV:", "collection")));
+                            }
+                            "getetag" => e.etag = item.text().unwrap_or("").into(),
+                            "getlastmodified" => e.modified = item.text().unwrap_or("").into(),
+                            "getcontentlength" => {
+                                e.bytes = item.text().and_then(|s| s.parse().ok())
+                            }
+                            "getcontenttype" => e.content_type = item.text().unwrap_or("").into(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            ensure!(
+                got_type,
+                "Missing successful resourcetype property for href"
+            );
+            out.push(e);
+        }
+        ensure!(!out.is_empty(), "WebDAV response contained no entries");
+        Ok(out)
+    }
+    pub fn probe(&self) -> Result<()> {
+        let entries = self.list(&self.root, "0")?;
+        ensure!(
+            entries
+                .iter()
+                .any(|e| e.collection && self.relative(&e.url).is_ok_and(|p| p.is_empty())),
+            "Configured source is not a WebDAV collection"
+        );
+        Ok(())
+    }
+    pub fn scan<F: FnMut(usize)>(
+        &self,
+        cancel: &AtomicBool,
+        mut progress: F,
+    ) -> Result<Vec<Media>> {
+        let mut queue = VecDeque::from([self.root.clone()]);
+        let mut visited = HashSet::new();
+        let mut files = vec![];
+        let mut file_urls = HashSet::new();
+        let mut relative_paths = HashSet::new();
+        while let Some(folder) = queue.pop_front() {
+            safety::check_cancel(cancel)?;
+            if !visited.insert(folder.path().trim_end_matches('/').to_owned()) {
+                continue;
+            }
+            ensure!(visited.len() <= 100000, "Folder traversal limit exceeded");
+            let entries = self.list(&folder, "1")?;
+            ensure!(
+                entries
+                    .iter()
+                    .filter(|e| e.collection
+                        && e.url.path().trim_end_matches('/')
+                            == folder.path().trim_end_matches('/'))
+                    .count()
+                    == 1,
+                "Incomplete folder listing: missing or duplicate collection self response"
+            );
+            for e in entries {
+                let rel = self.relative(&e.url)?;
+                if rel.is_empty()
+                    || e.url.path().trim_end_matches('/') == folder.path().trim_end_matches('/')
+                {
+                    continue;
+                }
+                let parent = self.relative(&folder)?;
+                let child = if parent.is_empty() {
+                    rel.as_str()
+                } else {
+                    rel.strip_prefix(format!("{parent}/").as_str())
+                        .context("Depth 1 response returned an unrelated resource")?
+                };
+                ensure!(
+                    !child.contains('/'),
+                    "Depth 1 response returned a non-child resource"
+                );
+                if e.collection {
+                    let mut u = e.url;
+                    if !u.path().ends_with('/') {
+                        u = Url::parse(&format!("{}/", u.as_str()))?;
+                    }
+                    queue.push_back(u);
+                    continue;
+                }
+                if !is_video(&rel, &e.content_type) || !file_urls.insert(e.url.to_string()) {
+                    continue;
+                }
+                ensure!(
+                    relative_paths.insert(rel.clone()),
+                    "Multiple WebDAV URLs decode to the same relative file path"
+                );
+                let key = safety::hash_bytes(e.url.as_str().as_bytes());
+                let reliable =
+                    e.etag.starts_with('"') && e.etag.ends_with('"') && e.etag.len() >= 2;
+                let revision = safety::hash_bytes(
+                    serde_json::to_string(&(
+                        &e.etag,
+                        &e.modified,
+                        e.bytes,
+                        if reliable {
+                            String::new()
+                        } else {
+                            safety::id()
+                        },
+                    ))?
+                    .as_bytes(),
+                );
+                files.push(Media {
+                    url: e.url.to_string(),
+                    relative: rel,
+                    etag: e.etag,
+                    modified: e.modified,
+                    bytes: e.bytes,
+                    key,
+                    revision,
+                    reliable,
+                });
+            }
+            progress(files.len());
+        }
+        files.sort_by(|a, b| a.relative.cmp(&b.relative));
+        Ok(files)
+    }
+    pub fn download<F: FnMut(f32)>(
+        &self,
+        m: &Media,
+        dest: &Path,
+        root: &Path,
+        min: u64,
+        cancel: &AtomicBool,
+        mut progress: F,
+    ) -> Result<()> {
+        safety::validate_media(m)?;
+        let u = Url::parse(&m.url)?;
+        ensure!(
+            self.relative(&u)? == m.relative,
+            "Snapshot path does not match WebDAV URL"
+        );
+        safety::free(root, min, m.bytes.unwrap_or(0))?;
+        let mut req = self
+            .client
+            .get(u)
+            .basic_auth(&self.user, Some(&self.secret));
+        if m.reliable {
+            req = req.header("If-Match", &m.etag);
+        }
+        let mut r = req
+            .send()
+            .map_err(|_| anyhow::anyhow!("WebDAV GET failed"))?;
+        ensure!(
+            r.status().as_u16() == 200,
+            "GET failed: HTTP {}",
+            r.status()
+        );
+        if m.reliable {
+            let got = r
+                .headers()
+                .get("ETag")
+                .and_then(|v| v.to_str().ok())
+                .context("GET missing ETag; cannot verify source revision")?;
+            ensure!(got == m.etag, "Source revision changed; rescan");
+        }
+        let mut f = safety::create_new(dest)?;
+        let mut buf = vec![0; 1024 * 1024];
+        let mut total = 0u64;
+        loop {
+            safety::check_cancel(cancel)?;
+            let n = r.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            safety::free(root, min, n as u64)?;
+            f.write_all(&buf[..n])?;
+            total = total
+                .checked_add(n as u64)
+                .context("Download size overflow")?;
+            if let Some(size) = m.bytes {
+                ensure!(total <= size, "Download exceeds announced length");
+            }
+            if let Some(size) = m.bytes.filter(|x| *x > 0) {
+                progress((total as f32 / size as f32).min(1.));
+            }
+        }
+        f.sync_all()?;
+        ensure!(total > 0, "Empty media download");
+        if let Some(expected) = m.bytes {
+            ensure!(total == expected, "Download length mismatch");
+        }
+        Ok(())
+    }
+    pub fn verify(&self, m: &Media) -> Result<()> {
+        safety::validate_media(m)?;
+        let u = Url::parse(&m.url)?;
+        ensure!(
+            self.relative(&u)? == m.relative,
+            "Snapshot path does not match WebDAV URL"
+        );
+        let e = self
+            .list(&u, "0")?
+            .into_iter()
+            .find(|e| e.url.path() == u.path() && !e.collection)
+            .context("Media no longer present")?;
+        ensure!(
+            e.etag == m.etag && e.modified == m.modified && e.bytes == m.bytes,
+            "Source changed; rescan before processing"
+        );
+        Ok(())
+    }
+}
+pub fn is_video(p: &str, content: &str) -> bool {
+    content.starts_with("video/")
+        || Path::new(p)
+            .extension()
+            .and_then(|x| x.to_str())
+            .is_some_and(|e| {
+                matches!(
+                    e.to_lowercase().as_str(),
+                    "mp4"
+                        | "mov"
+                        | "m4v"
+                        | "mkv"
+                        | "avi"
+                        | "webm"
+                        | "mts"
+                        | "m2ts"
+                        | "mpg"
+                        | "mpeg"
+                        | "3gp"
+                        | "wmv"
+                        | "flv"
+                        | "ts"
+                )
+            })
+}
+pub fn mounted(c: &Config, m: &Media) -> Result<PathBuf> {
+    let base = Path::new(&c.mounted_source).canonicalize()?;
+    let rel = Path::new(&m.relative);
+    safety::safe_relative(rel)?;
+    let mut current = base.clone();
+    for part in rel.components() {
+        current.push(part.as_os_str());
+        ensure!(
+            !std::fs::symlink_metadata(&current)?
+                .file_type()
+                .is_symlink(),
+            "Mounted source contains symlink"
+        );
+    }
+    let p = current.canonicalize()?;
+    ensure!(
+        p.starts_with(&base) && p.is_file(),
+        "Mounted media escaped root or is missing"
+    );
+    if let Some(n) = m.bytes {
+        ensure!(
+            std::fs::metadata(&p)?.len() == n,
+            "Mounted file length mismatch"
+        );
+    }
+    Ok(p)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn video_types() {
+        assert!(is_video("test.MOV", ""));
+        assert!(!is_video("test.jpg", "image/jpeg"));
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct CacheReceipt {
+    key: String,
+    revision: String,
+    sha256: String,
+}
+pub fn cached_input(
+    c: &Config,
+    root: &Path,
+    dav: &Dav,
+    m: &Media,
+    cancel: &AtomicBool,
+    progress: impl FnMut(f32),
+) -> Result<PathBuf> {
+    safety::validate_media(m)?;
+    let parent = safety::dir(root, &Path::new("cache").join(&m.key))?;
+    if m.reliable {
+        for e in std::fs::read_dir(&parent)? {
+            safety::check_cancel(cancel)?;
+            let e = e?;
+            if !e.file_type()?.is_dir() {
+                continue;
+            }
+            let p = e.path();
+            if let Ok(receipt) = safety::read_json::<CacheReceipt>(&p.join("receipt.json")) {
+                if receipt.key == m.key && receipt.revision == m.revision {
+                    let input = p.join("source.video");
+                    if std::fs::symlink_metadata(&input)
+                        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                        && safety::hash_file(&input, cancel).is_ok_and(|h| h == receipt.sha256)
+                    {
+                        dav.verify(m)?;
+                        return Ok(input);
+                    }
+                }
+            }
+        }
+    }
+    let path = safety::new_run(root, "cache", &m.key)?;
+    let p = path.join("source.video");
+    dav.download(m, &p, root, c.min_free_gib, cancel, progress)?;
+    dav.verify(m)?;
+    let sha256 = safety::hash_file(&p, cancel)?;
+    safety::json_new(
+        &path.join("receipt.json"),
+        &CacheReceipt {
+            key: m.key.clone(),
+            revision: m.revision.clone(),
+            sha256,
+        },
+    )?;
+    Ok(p)
+}
+impl Dav {
+    pub(crate) fn range_get(
+        &self,
+        m: &Media,
+        range: Option<(u64, u64)>,
+        head: bool,
+    ) -> Result<reqwest::blocking::Response> {
+        safety::validate_media(m)?;
+        let url = Url::parse(&m.url)?;
+        ensure!(
+            self.relative(&url)? == m.relative && m.reliable,
+            "Invalid direct-stream identity"
+        );
+        let size = m.bytes.context("Direct stream requires known size")?;
+        let mut req = self
+            .client
+            .request(if head { Method::HEAD } else { Method::GET }, url)
+            .basic_auth(&self.user, Some(&self.secret))
+            .header("If-Match", &m.etag)
+            .header("Accept-Encoding", "identity")
+            .timeout(Duration::from_secs(90));
+        if let Some((a, b)) = range {
+            req = req.header("Range", format!("bytes={a}-{b}"));
+        }
+        let r = req
+            .send()
+            .map_err(|_| anyhow::anyhow!("Conditional WebDAV stream request failed"))?;
+        ensure!(
+            r.status().as_u16() == if range.is_some() { 206 } else { 200 },
+            "WebDAV did not honor conditional range request (HTTP {})",
+            r.status()
+        );
+        ensure!(
+            r.headers().get("ETag").and_then(|v| v.to_str().ok()) == Some(m.etag.as_str()),
+            "Stream source ETag changed or missing"
+        );
+        let expected = if let Some((a, b)) = range {
+            let expected = format!("bytes {a}-{b}/{size}");
+            ensure!(
+                r.headers()
+                    .get("Content-Range")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(expected.as_str()),
+                "Incorrect Content-Range"
+            );
+            b - a + 1
+        } else {
+            size
+        };
+        ensure!(
+            r.headers()
+                .get("Content-Length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                == Some(expected),
+            "Missing or incorrect stream Content-Length"
+        );
+        ensure!(
+            r.headers().get("Content-Encoding").is_none()
+                || r.headers()
+                    .get("Content-Encoding")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("identity"),
+            "Unexpected stream encoding"
+        );
+        Ok(r)
+    }
+}

@@ -1,0 +1,20 @@
+# Operating system files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+
+# Editor backup files
+*.swp
+*.swo
+*~
+
+# Generated Rust and native build outputs
+/target/
+/native/diagnostics
