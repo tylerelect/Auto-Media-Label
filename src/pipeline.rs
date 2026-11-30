@@ -36,6 +36,7 @@ pub enum Stage {
     Audio,
     Transcript,
     Classification,
+    Vision,
 }
 impl Stage {
     pub fn folder(self) -> &'static str {
@@ -43,6 +44,7 @@ impl Stage {
             Self::Audio => "audio",
             Self::Transcript => "transcripts",
             Self::Classification => "metadata",
+            Self::Vision => "vision",
         }
     }
 }
@@ -133,6 +135,7 @@ pub fn validate_saved(root: &Path, s: &Saved, cancel: &AtomicBool) -> Result<()>
         "audio" => vec!["audio.wav", "source.json"],
         "transcripts" => vec!["transcript.txt", "transcript.srt"],
         "metadata" => vec!["classification.json"],
+        "vision" => vec!["vision.json"],
         _ => bail!("Invalid artifact stage"),
     };
     ensure!(
@@ -141,7 +144,7 @@ pub fn validate_saved(root: &Path, s: &Saved, cancel: &AtomicBool) -> Result<()>
     );
     Ok(())
 }
-fn latest(
+pub(crate) fn latest(
     root: &Path,
     m: &Media,
     stage: Stage,
@@ -162,7 +165,7 @@ fn latest(
     }
     Ok(None)
 }
-fn commit(
+pub(crate) fn commit(
     root: &Path,
     path: PathBuf,
     m: &Media,

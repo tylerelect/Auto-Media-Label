@@ -880,3 +880,65 @@ fn review_exports_music_transcripts_from_existing_classifications() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires an Apple Vision capable native helper and FFmpeg"]
+fn real_vision_analyzes_silent_video_from_verified_cache() {
+    let directory = output();
+    let movie = directory.join("silent.mp4");
+    let config = Config {
+        min_free_gib: 0,
+        native_helper: std::env::var("ORGANIZER_NATIVE_HELPER").unwrap(),
+        ..Config::default()
+    };
+    let cancel = AtomicBool::new(false);
+    crate::process::short(
+        &config.ffmpeg,
+        &[
+            "-nostdin",
+            "-n",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:size=320x240:rate=20:duration=4",
+            "-an",
+            "-c:v",
+            "libx264",
+            movie.to_str().unwrap(),
+        ],
+        &cancel,
+    )
+    .unwrap();
+    let bytes = fs::read(&movie).unwrap();
+    let server = Server::new(bytes.clone(), "");
+    let dav = server.dav();
+    let media = dav.scan(&cancel, |_| {}).unwrap().remove(0);
+    let root = output();
+    let saved =
+        crate::vision::analyze(&config, &root, &dav, &media, &cancel, false, |_, _| {}).unwrap();
+    pipeline::validate_saved(&root, &saved, &cancel).unwrap();
+    assert_eq!(saved.artifact.detail["frames_examined"], 6);
+    let report: serde_json::Value = safety::read_json(&saved.path.join("vision.json")).unwrap();
+    assert_eq!(report["sf_status"], serde_json::Value::Null);
+    assert_eq!(report["classifier_available"], true);
+    assert_eq!(report["ocr_available"], true);
+    let frames = report["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 6);
+    for (frame, expected_ms) in frames.iter().zip([200, 920, 1640, 2360, 3080, 3800]) {
+        assert_eq!(frame["requested_ms"], expected_ms);
+        assert!(
+            frame["timestamp_ms"]
+                .as_u64()
+                .unwrap()
+                .abs_diff(expected_ms)
+                <= 60
+        );
+    }
+    assert!(!root.join("audio").exists());
+    assert_eq!(fs::read(movie).unwrap(), bytes);
+    let reused =
+        crate::vision::analyze(&config, &root, &dav, &media, &cancel, false, |_, _| {}).unwrap();
+    assert_eq!(saved.path, reused.path);
+}
