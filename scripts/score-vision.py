@@ -17,6 +17,7 @@ def stats(values, expected_clips):
     tags = defaultdict(Counter)
     sf = defaultdict(Counter)
     warm, startup, first, peaks = [], [], [], []
+    app_and_server_peaks = []
     clip_ids = set()
     unknown = 0
     for clip, expected, prediction, runs in values:
@@ -35,6 +36,7 @@ def stats(values, expected_clips):
             warm.extend(run["inference_ms"] for run in runs["warm"])
             startup.extend(run["startup_ms"] for run in cold)
             first.extend(run["inference_ms"] for run in cold)
+            app_and_server_peaks.extend(run.get("app_and_server_peak_bytes") for run in cold + runs["warm"])
             peaks.extend(run["peak_bytes"] for run in cold + runs["warm"])
     for counts in tags.values():
         correct = counts["true_positive"]
@@ -59,6 +61,12 @@ def stats(values, expected_clips):
         "warm_inference_median_ms": median(warm) if warm else None,
         "warm_inference_p95_ms": sorted(warm)[math.ceil(len(warm) * 0.95) - 1] if warm else None,
         "sampled_model_peak_bytes": peak,
+        "sampled_app_and_server_peak_bytes": (
+            max(app_and_server_peaks) if app_and_server_peaks and None not in app_and_server_peaks else None
+        ),
+        "model_peak_within_8_gb_target": peak <= 8_000_000_000 if peak is not None else None,
+        "model_peak_within_12_gb_limit": peak <= 12_000_000_000 if peak is not None else None,
+        # Preserve binary-unit fields for readers of older score reports.
         "model_peak_within_8_gib_target": peak <= 8 * 1024**3 if peak is not None else None,
         "model_peak_within_12_gib_limit": peak <= 12 * 1024**3 if peak is not None else None,
     }
@@ -68,6 +76,7 @@ def score(manifest_path):
     manifest = read(manifest_path)
     groups = defaultdict(list)
     clips = set()
+    fingerprints = {}
     for clip in manifest["clips"]:
         clip_id = clip["id"]
         if clip_id in clips:
@@ -92,6 +101,12 @@ def score(manifest_path):
             if identity is not None and identity != current:
                 raise ValueError(f"Reports for {clip_id} do not share source, frames and audio evidence")
             identity = current
+            fingerprint = report["model_fingerprint"]
+            if not fingerprint or fingerprints.setdefault(candidate, fingerprint) != fingerprint:
+                raise ValueError(f"Model fingerprint differs for {candidate}")
+            formats = sorted(result["format"] for result in report["results"])
+            if formats != ["contact-sheet", "individual"]:
+                raise ValueError(f"Missing or repeated image format for {clip_id}")
             group = (candidate, condition)
             for mode, field in (("speech-audio", "baseline"), ("apple-vision", "native_prediction"),
                                 ("conditional", "conditional_prediction")):

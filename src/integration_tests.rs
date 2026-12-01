@@ -803,6 +803,60 @@ fn photo_preview_reads_existing_labels_and_rejects_identity_changes() {
 
 #[cfg(target_os = "macos")]
 #[test]
+#[ignore = "requires FFmpeg and macOS media sandbox"]
+fn real_media_detects_output_directory_rotation() {
+    let root = output();
+    let active = root.join("active");
+    let archived = root.join("archived");
+    fs::create_dir(&active).unwrap();
+    let wav = active.join("output.wav");
+    let mut rotated = false;
+    let sandbox = crate::process::MediaSandbox {
+        outputs: &[&wav],
+        ..Default::default()
+    };
+    let args = [
+        "-nostdin",
+        "-n",
+        "-v",
+        "error",
+        "-re",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc",
+        "-t",
+        "2",
+        "-progress",
+        "pipe:1",
+        wav.to_str().unwrap(),
+    ]
+    .map(str::to_owned);
+    let result = sandbox.run_guarded(
+        "ffmpeg",
+        &args,
+        &AtomicBool::new(false),
+        Duration::from_secs(15),
+        |line| {
+            if !rotated && line == "progress=continue" {
+                fs::rename(&active, &archived).unwrap();
+                fs::create_dir(&active).unwrap();
+                rotated = true;
+            }
+        },
+        || Ok(()),
+    );
+    assert!(rotated);
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("Output directory changed"));
+    assert_eq!(fs::read_dir(&active).unwrap().count(), 0);
+    assert!(archived.join("output.wav").is_file());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn media_sandbox_limits_writes_and_network_to_this_job() {
     use crate::process::MediaSandbox;
     let root = output();
@@ -1251,6 +1305,12 @@ HTTPServer(('127.0.0.1', port), Handler).serve_forever()
     for format in benchmark["results"].as_array().unwrap() {
         assert_eq!(format["runs"]["cold"].as_array().unwrap().len(), 3);
         assert_eq!(format["runs"]["warm"].as_array().unwrap().len(), 3);
+        for sample in format["runs"]["warm"].as_array().unwrap() {
+            assert!(
+                sample["app_and_server_peak_bytes"].as_u64().unwrap()
+                    > sample["peak_bytes"].as_u64().unwrap()
+            );
+        }
         assert_eq!(
             format["predictions"][0]["primary_category"],
             "SF – strength training"

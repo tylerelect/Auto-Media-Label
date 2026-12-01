@@ -29,6 +29,7 @@ jobs:
         run: |
           python3 tests/external_smoke.py
           python3 tests/edge_cases.py
+          python3 tests/score_vision.py
       - name: Compile native helper
         run: swiftc -O native/diagnostics.swift -o "$RUNNER_TEMP/organizer-diagnostics" -framework Metal -framework SoundAnalysis -framework CoreMedia
       # Real Metal/Whisper inference needs local models and GPU hardware.

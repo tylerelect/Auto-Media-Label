@@ -15,7 +15,7 @@ use std::{
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
-const STOP_AT: u64 = 10 * GIB;
+const STOP_AT: u64 = 10_000_000_000;
 pub const SUBJECTS: &[&str] = &[
     "strength training",
     "health advice",
@@ -180,6 +180,7 @@ struct Server {
     url: String,
     key: String,
     peak_bytes: u64,
+    app_and_server_peak_bytes: u64,
     startup_ms: u128,
 }
 impl Drop for Server {
@@ -254,6 +255,7 @@ impl Server {
             url: format!("http://127.0.0.1:{port}"),
             key,
             peak_bytes: 0,
+            app_and_server_peak_bytes: 0,
             startup_ms: 0,
         };
         let mut pressure_check = Instant::now();
@@ -308,10 +310,15 @@ impl Server {
             self.child.try_wait()?.is_none(),
             "llama-server exited; verify the model, projector and runtime"
         );
-        self.peak_bytes = self.peak_bytes.max(footprint(self.child.id())?);
+        let server_bytes = footprint(self.child.id())?;
+        self.peak_bytes = self.peak_bytes.max(server_bytes);
+        let app_bytes = footprint(std::process::id())?;
+        self.app_and_server_peak_bytes = self
+            .app_and_server_peak_bytes
+            .max(app_bytes.saturating_add(server_bytes));
         ensure!(
             self.peak_bytes < STOP_AT,
-            "Local vision stopped at the 10 GiB watchdog threshold"
+            "Local vision stopped at the 10 GB watchdog threshold"
         );
         Ok(())
     }
@@ -375,6 +382,7 @@ pub struct Evaluation {
     pub startup_ms: u128,
     pub inference_ms: u128,
     pub peak_bytes: u64,
+    pub app_and_server_peak_bytes: u64,
 }
 
 fn request(images: &[PathBuf], timestamps: &[u64], contact_sheet: bool) -> Result<Value> {
@@ -427,6 +435,7 @@ fn measure(
         startup_ms: server.startup_ms,
         inference_ms: start.elapsed().as_millis(),
         peak_bytes: server.peak_bytes,
+        app_and_server_peak_bytes: server.app_and_server_peak_bytes,
     })
 }
 

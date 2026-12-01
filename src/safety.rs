@@ -225,7 +225,7 @@ fn create_run(parent: &Path) -> Result<PathBuf> {
 
 // Open each ancestor relative to the previous descriptor. A swapped symlink
 // cannot redirect the leaf operation after its parent has been opened.
-fn pinned_directory(path: &Path) -> Result<File> {
+pub(crate) fn pinned_directory(path: &Path) -> Result<File> {
     use std::os::unix::ffi::OsStrExt;
     let absolute = if path.as_os_str().is_empty() {
         std::env::current_dir()?
@@ -412,6 +412,35 @@ mod tests {
         write_new(&p, b"original").unwrap();
         assert!(write_new(&p, b"new").is_err());
         assert_eq!(fs::read(p).unwrap(), b"original");
+    }
+    #[test]
+    fn open_artifacts_keep_their_identity_during_folder_rotation() {
+        let root = std::env::temp_dir().join(id());
+        let active = root.join("active");
+        let archived = root.join("archived");
+        fs::create_dir_all(&active).unwrap();
+        write_new(&active.join("input"), b"first").unwrap();
+        let mut input = open_artifact(&active.join("input")).unwrap();
+        let mut output = create_new(&active.join("output")).unwrap();
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    fs::rename(&active, &archived).unwrap();
+                    fs::create_dir(&active).unwrap();
+                    write_new(&active.join("input"), b"second").unwrap();
+                    write_new(&active.join("output"), b"second output").unwrap();
+                })
+                .join()
+                .unwrap();
+            output.write_all(b"first output").unwrap();
+            output.sync_all().unwrap();
+        });
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"first");
+        assert_eq!(fs::read(archived.join("output")).unwrap(), b"first output");
+        assert_eq!(fs::read(active.join("output")).unwrap(), b"second output");
     }
     #[test]
     fn paths() {

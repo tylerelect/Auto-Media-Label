@@ -104,6 +104,7 @@ impl MediaSandbox<'_> {
         on_line: F,
         guard: G,
     ) -> Result<Output> {
+        let guard = self.guard_directories(guard)?;
         run_command(
             self.command(exe, args)?,
             exe,
@@ -124,6 +125,7 @@ impl MediaSandbox<'_> {
         sink: &mut dyn FnMut(&str) -> Result<()>,
         guard: impl FnMut() -> Result<()>,
     ) -> Result<Output> {
+        let guard = self.guard_directories(guard)?;
         run_command(
             self.command(exe, args)?,
             exe,
@@ -133,6 +135,34 @@ impl MediaSandbox<'_> {
             guard,
             Some(sink),
         )
+    }
+
+    fn guard_directories<G: FnMut() -> Result<()>>(
+        &self,
+        mut guard: G,
+    ) -> Result<impl FnMut() -> Result<()>> {
+        use std::os::unix::fs::MetadataExt;
+        let mut parents = std::collections::BTreeMap::new();
+        for output in self.outputs {
+            let path = output.parent().context("Missing output directory")?;
+            if !parents.contains_key(path) {
+                parents.insert(path.to_owned(), crate::safety::pinned_directory(path)?);
+            }
+        }
+        Ok(move || {
+            for (path, pinned) in &parents {
+                let named = crate::safety::pinned_directory(path)
+                    .with_context(|| format!("Output directory changed: {}", path.display()))?
+                    .metadata()?;
+                let original = pinned.metadata()?;
+                ensure!(
+                    original.dev() == named.dev() && original.ino() == named.ino(),
+                    "Output directory changed: {}",
+                    path.display()
+                );
+            }
+            guard()
+        })
     }
 
     pub(crate) fn command(&self, exe: &str, args: &[String]) -> Result<Command> {
