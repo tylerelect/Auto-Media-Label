@@ -1,6 +1,6 @@
 use eframe::egui;
 
-const MENUS: [(&str, &str, &[u8]); 7] = [
+const MENUS: [(&str, &str, &[u8]); 8] = [
     (
         "System Diagnostics",
         "Diagnostics",
@@ -35,6 +35,11 @@ const MENUS: [(&str, &str, &[u8]); 7] = [
         "PhotoPrism Integration",
         "PhotoPrism",
         include_bytes!("../assets/lucide/network.png"),
+    ),
+    (
+        "Stages",
+        "Stages",
+        include_bytes!("../assets/lucide/layers.png"),
     ),
 ];
 
@@ -71,7 +76,7 @@ pub fn navigation(ui: &mut egui::Ui, current: &mut usize) {
         for (index, ((name, caption, _), icon)) in MENUS.iter().zip(&icons).enumerate() {
             let selected = *current == index;
             let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(98.0, 58.0), egui::Sense::click());
+                ui.allocate_exact_size(egui::vec2(92.0, 58.0), egui::Sense::click());
             response.widget_info(|| {
                 egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, *name)
             });

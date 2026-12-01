@@ -47,9 +47,9 @@ macOS-first Rust/egui desktop application under development. Rust builds and syn
 
 ## Vision and classification
 
-1. Select a video and choose **Analyze frames**. Apple Vision samples up to six frames, including from direct WebDAV streams.
-2. Choose **Classify** to combine saved visual evidence with any available transcript and SoundAnalysis results. Silent videos can use visual evidence alone.
-3. Enable **Analyze frames during classification** in **Application settings** to include this step in future classification jobs.
+1. Open **Stages**, select your videos, check **Analyze frames**, and click **Run stages**. Apple Vision samples up to six frames, including from direct WebDAV streams.
+2. Check **Classify** to combine saved visual evidence with any available transcript and SoundAnalysis results. Silent videos can use visual evidence alone.
+3. Use **Run all** to run audio extraction, transcription, frame analysis, and classification in order. Enable **Analyze frames during automatic classification** to include vision in scheduled jobs.
 4. Use **Classification Review** to inspect the category, short-form status, suggested tags, and supporting evidence.
 
 Set **Short-form source folder** or **Non-short-form source folder** only for a verified collection. Paths are relative to the scanned WebDAV folder. Enter `.` to trust the entire scanned collection. Leave both blank for a mixed collection. Repeated platform branding and a creator handle can establish short form. Clip length and orientation do not determine it.
@@ -72,7 +72,7 @@ Run `python3 scripts/score-vision.py /absolute/path/to/manifest.json` to score a
 - Annotated exports add sustained music and instrument sounds. `transcript.timeline.json` preserves event times that overlap speech or fall at the end.
 - Choose **Pause after current videos** or cancel mid-batch. **Resume batch** loads the latest unfinished batch with matching settings and source revisions.
 - Set one to four audio workers for audio-only batches. Inference runs serially. Audio extraction uses the first audio stream.
-- Without a compatible persistent worker, **Transcribe** reuses one Whisper model load for up to four eligible WAVs when the CLI advertises multiple inputs and the profile uses one processor. Each WAV gets its own validated output version. Failed groups retry files separately with the same profile.
+- Without a compatible persistent worker, a transcription-only run reuses one Whisper model load for up to four eligible WAVs when the CLI advertises multiple inputs and the profile uses one processor. Each WAV gets its own validated output version. Failed groups retry files separately with the same profile.
 - Set an optional **Alternate Whisper benchmark profile** to compare two profiles on the same WAV prefix. Provide a TOML file containing the settings from `[whisper_settings]` without that table header.
 
 ## Output layout

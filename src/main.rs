@@ -109,18 +109,30 @@ enum ReviewAction {
     },
 }
 
+const RUNNABLE_STAGES: [(Stage, &str); 4] = [
+    (Stage::Audio, "Extract WAV"),
+    (Stage::Transcript, "Transcribe"),
+    (Stage::Vision, "Analyze frames"),
+    (Stage::Classification, "Classify"),
+];
+const STAGES_TAB: usize = 7;
+
+fn selected_stages(selected: [bool; 4]) -> Vec<Stage> {
+    RUNNABLE_STAGES
+        .into_iter()
+        .zip(selected)
+        .filter_map(|((stage, _), checked)| checked.then_some(stage))
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 enum Job {
     Diagnose,
     Load,
     Scan,
-    Audio,
-    Transcript,
-    Classify,
-    All,
+    Stages([bool; 4]),
     Benchmark,
     VisionBenchmark,
-    Vision,
     SyncPreview,
     RecoverScan,
     Resume,
@@ -511,38 +523,6 @@ fn worker(
             status(&tx, format!("Read-only API preview saved: {}", p.display()));
             return Ok(());
         }
-        if matches!(job, Job::Vision) {
-            ensure!(selected.len() == 1, "Select one video for vision analysis");
-            let media = media
-                .iter()
-                .find(|m| selected.contains(&m.key))
-                .context("Selection is stale; rescan and select again")?;
-            let saved = vision::analyze(&c, &root, &dav, media, &cancel, force, |p, label| {
-                let _ = tx.send(Msg::Progress(label.into(), p));
-            })?;
-            status(
-                &tx,
-                format!(
-                    "Vision: {} · {} frames · {} · {} · {}",
-                    media.relative,
-                    saved.artifact.detail["frames_examined"],
-                    if saved.artifact.detail["classifier_available"] == true {
-                        "Objects analyzed"
-                    } else {
-                        "Object analysis unavailable"
-                    },
-                    if saved.artifact.detail["ocr_available"] == true {
-                        "Text analyzed"
-                    } else {
-                        "Text recognition unavailable"
-                    },
-                    saved.path.join("vision.json").display()
-                ),
-            );
-            report_vision_fallback(&tx, media, &saved);
-            let _ = tx.send(Msg::MediaRow(Box::new(media_row(&root, media))));
-            return Ok(());
-        }
         if matches!(job, Job::VisionBenchmark) {
             ensure!(selected.len() == 1, "Select one analyzed video");
             let m = media
@@ -580,15 +560,13 @@ fn worker(
             Job::Scan => [
                 (c.auto_audio, Stage::Audio),
                 (c.auto_transcribe, Stage::Transcript),
+                (c.auto_classify && c.auto_vision, Stage::Vision),
                 (c.auto_classify, Stage::Classification),
             ]
             .into_iter()
             .filter_map(|(yes, s)| yes.then_some(s))
             .collect::<Vec<_>>(),
-            Job::Audio => vec![Stage::Audio],
-            Job::Transcript => vec![Stage::Transcript],
-            Job::Classify => vec![Stage::Classification],
-            Job::All => vec![Stage::Audio, Stage::Transcript, Stage::Classification],
+            Job::Stages(selected) => selected_stages(selected),
             Job::Resume => resumed.as_ref().unwrap().stages().to_vec(),
             _ => vec![],
         };
@@ -607,7 +585,7 @@ fn worker(
                     Stage::Audio => 0,
                     Stage::Transcript => 1,
                     Stage::Classification => 2,
-                    Stage::Vision => return false,
+                    Stage::Vision => 0,
                 };
                 if !available[n] {
                     status(
@@ -619,8 +597,8 @@ fn worker(
             })
             .collect::<Vec<_>>();
         ensure!(
-            resumed.is_none() || stages.len() == stage_count,
-            "Restore readiness for all queued stages before resuming"
+            !matches!(job, Job::Stages(_) | Job::Resume) || stages.len() == stage_count,
+            "Run diagnostics successfully for every requested stage"
         );
         if stages.is_empty() {
             return Ok(());
@@ -661,8 +639,9 @@ fn worker(
             let video_start = Instant::now();
             let mut retry_required = false;
             safety::check_cancel(&cancel)?;
-            let vision_only = stages.contains(&Stage::Classification)
-                && (c.auto_vision || !pipeline::artifacts(&root, m, Stage::Vision)?.is_empty());
+            let can_continue_without_audio = stages.contains(&Stage::Vision)
+                || (stages.contains(&Stage::Classification)
+                    && !pipeline::artifacts(&root, m, Stage::Vision)?.is_empty());
             let mut no_audio_for_file = false;
             if !force
                 && m.reliable
@@ -677,7 +656,7 @@ fn worker(
                         m.relative
                     ),
                 );
-                if !vision_only {
+                if !can_continue_without_audio {
                     queue.finish(m)?;
                     return Ok(false);
                 }
@@ -730,23 +709,14 @@ fn worker(
                             Stage::Transcript => {
                                 pipeline::transcript(&c, &root, m, force, &cancel, progress)
                             }
-                            Stage::Vision => anyhow::bail!("Vision runs as a selected-video job"),
+                            Stage::Vision => {
+                                let saved =
+                                    vision::analyze(&c, &root, &dav, m, &cancel, force, progress)?;
+                                report_vision_fallback(&tx, m, &saved);
+                                Ok(saved)
+                            }
                             Stage::Classification => {
-                                if c.auto_vision {
-                                    let saved = vision::analyze(
-                                        &c,
-                                        &root,
-                                        &dav,
-                                        m,
-                                        &cancel,
-                                        force,
-                                        |n, label| progress(n * 0.45, label),
-                                    )?;
-                                    report_vision_fallback(&tx, m, &saved);
-                                }
-                                pipeline::classify(&c, &root, m, force, &cancel, |n, label| {
-                                    progress(if c.auto_vision { 0.45 + n * 0.55 } else { n }, label)
-                                })
+                                pipeline::classify(&c, &root, m, force, &cancel, progress)
                             }
                         })
                     })
@@ -788,7 +758,7 @@ fn worker(
                 status(&tx, format!("{} · {} · {}", m.relative, s.folder(), detail));
                 let _ = tx.send(Msg::MediaRow(Box::new(media_row(&root, m))));
                 if !success {
-                    if no_audio && vision_only {
+                    if no_audio && can_continue_without_audio {
                         no_audio_for_file = true;
                         continue;
                     }
@@ -1000,6 +970,7 @@ struct App {
     last_scan: Instant,
     active_job: Job,
     stage_ready: [bool; 3],
+    stages_selected: [bool; 4],
     search: library::Search,
     library_page: usize,
     review_media: Option<Media>,
@@ -1088,6 +1059,7 @@ impl App {
             last_scan: Instant::now(),
             active_job: Job::Diagnose,
             stage_ready: [false; 3],
+            stages_selected: [true, true, false, true],
             search: library::Search::default(),
             library_page: 0,
             review_media: None,
@@ -2205,6 +2177,10 @@ impl App {
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ribbon::navigation(ui, &mut self.tab);
             ui.separator();
+            if self.tab == STAGES_TAB {
+                self.show_stage_controls(ui, busy);
+                ui.separator();
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.strong("AutoMediaLabel");
                 ui.label(if diagnosing {
@@ -2226,17 +2202,7 @@ impl App {
                 {
                     self.cancel.store(true, Ordering::Relaxed);
                 }
-                if busy
-                    && matches!(
-                        self.active_job,
-                        Job::Audio
-                            | Job::Transcript
-                            | Job::Classify
-                            | Job::All
-                            | Job::Resume
-                            | Job::Scan
-                    )
-                {
+                if busy && matches!(self.active_job, Job::Stages(_) | Job::Resume | Job::Scan) {
                     let paused = self.pause.load(Ordering::Relaxed);
                     if ui
                         .add_enabled(
@@ -2293,6 +2259,7 @@ impl App {
                 3 => self.show_settings(ui, busy),
                 4 => self.show_activity(ui),
                 5 => self.show_classification_review(ui, busy),
+                STAGES_TAB => self.show_library(ui, busy),
                 _ => self.show_photoprism(ui, busy),
             });
         });
@@ -2312,28 +2279,70 @@ impl App {
         }
     }
 
+    fn show_stage_controls(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let ready = [
+            self.stage_ready[0],
+            self.stage_ready[1],
+            self.stage_ready[0],
+            self.stage_ready[2],
+        ];
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for ((_, label), selected) in
+                        RUNNABLE_STAGES.iter().zip(&mut self.stages_selected)
+                    {
+                        ui.checkbox(selected, *label);
+                    }
+                });
+            });
+            ui.vertical(|ui| {
+                let can_run = |selected: [bool; 4]| {
+                    !busy
+                        && self.ready
+                        && selected.iter().any(|checked| *checked)
+                        && selected
+                            .into_iter()
+                            .zip(ready)
+                            .all(|(checked, ready)| !checked || ready)
+                };
+                let run = ui.add_enabled(
+                    can_run(self.stages_selected),
+                    egui::Button::new("Run stages").min_size(egui::vec2(112., 32.)),
+                );
+                let all = ui.add_enabled(can_run([true; 4]), egui::Button::new("Run all").small());
+                if run
+                    .on_disabled_hover_text(
+                        "Check at least one stage and verify readiness in Diagnostics.",
+                    )
+                    .clicked()
+                {
+                    self.start(Job::Stages(self.stages_selected));
+                } else if all
+                    .on_disabled_hover_text("Verify readiness for all stages in Diagnostics.")
+                    .clicked()
+                {
+                    self.start(Job::Stages([true; 4]));
+                }
+            });
+        });
+    }
     fn show_library(&mut self, ui: &mut egui::Ui, busy: bool) {
-        ui.heading("Media library");
+        ui.heading(if self.tab == STAGES_TAB {
+            "Stages"
+        } else {
+            "Media library"
+        });
         ui.horizontal_wrapped(|ui| {
             for (name, job) in [
                 ("Scan network", Job::Scan),
                 ("Recover scan", Job::RecoverScan),
-                ("Extract WAV", Job::Audio),
-                ("Transcribe", Job::Transcript),
-                ("Classify", Job::Classify),
-                ("Run all stages", Job::All),
                 ("Resume batch", Job::Resume),
-                ("Analyze frames", Job::Vision),
                 ("Benchmark Whisper", Job::Benchmark),
                 ("Benchmark vision", Job::VisionBenchmark),
             ] {
                 let ready = match job {
-                    Job::Audio => self.stage_ready[0],
-                    Job::Transcript => self.stage_ready[1],
-                    Job::Classify => self.stage_ready[2],
-                    Job::All => self.stage_ready.iter().any(|ready| *ready),
                     Job::Benchmark => self.stage_ready[1] && self.selected.len() == 1,
-                    Job::Vision => self.selected.len() == 1,
                     Job::VisionBenchmark => {
                         self.selected.len() == 1 && self.config.vision_model.configured()
                     }
@@ -2733,9 +2742,9 @@ fn vision_settings_ui(ui: &mut egui::Ui, c: &mut Config) {
     ui.label("Vision");
     toggle(
         ui,
-        "Analyze frames during classification",
+        "Analyze frames during automatic classification",
         &mut c.auto_vision,
-        "Samples video frames before classifying.",
+        "Adds frame analysis before scheduled classification.",
     );
     field(
         ui,
@@ -2791,6 +2800,60 @@ mod ui_tests {
     use super::*;
 
     #[test]
+    fn stage_buttons_dispatch_checked_stages_or_all_stages() {
+        use egui::accesskit::{Action, ActionRequest};
+        for (button, expected) in [
+            ("Run stages", vec![Stage::Audio, Stage::Vision]),
+            (
+                "Run all",
+                vec![
+                    Stage::Audio,
+                    Stage::Transcript,
+                    Stage::Vision,
+                    Stage::Classification,
+                ],
+            ),
+        ] {
+            let mut app = App::empty(
+                Config::default(),
+                "config.toml".into(),
+                "Fixture configuration".into(),
+            );
+            app.tab = STAGES_TAB;
+            app.ready = true;
+            app.stage_ready = [true; 3];
+            app.stages_selected = [true, false, true, false];
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let frame = ctx.run(egui::RawInput::default(), |ctx| app.render(ctx));
+            let tree = frame.platform_output.accesskit_update.unwrap();
+            let id = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.label() == Some(button) && node.supports_action(Action::Click)
+                })
+                .unwrap()
+                .0;
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                        action: Action::Click,
+                        target: id,
+                        data: None,
+                    })],
+                    ..Default::default()
+                },
+                |ctx| app.render(ctx),
+            );
+            let Job::Stages(checked) = app.active_job else {
+                panic!("{button} did not start stages")
+            };
+            assert_eq!(selected_stages(checked), expected);
+        }
+    }
+
+    #[test]
     fn navigates_each_screen_through_accessibility_actions() {
         use egui::accesskit::{Action, ActionRequest};
         let mut app = App::empty(
@@ -2819,6 +2882,7 @@ mod ui_tests {
             "Activity & Logs",
             "Classification Review",
             "PhotoPrism Integration",
+            "Stages",
         ]
         .iter()
         .enumerate()
@@ -2865,7 +2929,7 @@ mod ui_tests {
         for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
             context.set_visuals(visuals);
             for size in [egui::vec2(820., 600.), egui::vec2(1440., 900.)] {
-                for tab in 0..7 {
+                for tab in 0..8 {
                     app.tab = tab;
                     let frame = context.run(
                         egui::RawInput {

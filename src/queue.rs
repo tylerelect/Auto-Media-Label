@@ -11,6 +11,8 @@ struct Plan {
     config_hash: String,
     force: bool,
     stages: Vec<Stage>,
+    #[serde(default)]
+    explicit_vision: bool,
     items: Vec<Media>,
 }
 
@@ -36,6 +38,7 @@ impl Batch {
             config_hash: config_hash(config)?,
             force,
             stages: stages.to_vec(),
+            explicit_vision: true,
             items: media.iter().map(|m| (*m).clone()).collect(),
         };
         safety::json_new(&directory.join("batch.json"), &plan)?;
@@ -70,6 +73,16 @@ impl Batch {
                 continue;
             }
             let mut batch = Self { directory, plan };
+            if !batch.plan.explicit_vision && config.auto_vision {
+                if let Some(classify) = batch
+                    .plan
+                    .stages
+                    .iter()
+                    .position(|stage| *stage == Stage::Classification)
+                {
+                    batch.plan.stages.insert(classify, Stage::Vision);
+                }
+            }
             let remaining = batch
                 .plan
                 .items
