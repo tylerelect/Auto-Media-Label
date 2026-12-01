@@ -15,29 +15,33 @@ macOS-first Rust/egui desktop application under development. Rust builds and syn
 - Optional read-only PhotoPrism integration: separate Keychain bearer token, HTTPS same-origin API URL, full original streamed through SHA1/SHA256 hashing (no cache created), exact original-relative path and file-hash match, rejects ambiguity and checks audio source hash where available. Saves local proposed label preview; **no PhotoPrism mutation endpoint is implemented**. API server behavior/version must still be tested. The preview compares existing labels with proposed additions.
 - Retained cross-process lock sentinel, no explicit deletion/rename of media or output files, exclusive creation, output checksum manifests, bounded subprocess output, deadlines/cancellation, periodic disk-reserve checks. Job-level failures logged; no output automatically cleaned up. The lock is advisory. Media tools run with OS-enforced write restrictions, and artifact reads reject symlinks and hard links.
 
-## Build when ready (Mac)
+## Run Media Label on macOS
 
-1. macOS 12+ (Apple Silicon recommended), Xcode Command Line Tools, stable Rust from https://rustup.rs/, FFmpeg/FFprobe and a recent Whisper.cpp CLI. If using Homebrew, install tools if available and verify paths. Models are not bundled. Use official GGML models and provide trusted SHA-256 values where available. Missing expected hash means the app records a fingerprint but cannot authenticate the model.
-2. Copy `config.example.toml` to a new filename. Set the WebDAV URL, account, local output directory, and model paths. The output directory must already exist and be separate from the originals. Use a read-only credential from Keychain. Enable `use_internet_keychain` to match an existing Internet password by host, port, protocol, WebDAV path, and account. HTTP requires explicit opt-in and sends credentials in plaintext.
-3. From the repository root, build and launch the debug app:
+The app requires macOS 12 or newer, FFmpeg, FFprobe, Whisper.cpp and its model files. Building also requires Xcode Command Line Tools and Rust. Apple Silicon is recommended.
 
-   ```sh
-   ./scripts/launch-dev.sh config.toml
-   ```
+For a Finder launch, use an existing configuration at `~/Library/Application Support/PhotoPrism Organizer/config.toml`. If you need a new configuration, copy `config.example.toml` there. Set the WebDAV URL, account and an existing local output directory. Select your cached Keychain credential in the configuration. HTTP requires `allow_http = true` and sends credentials in plaintext.
 
-   The launcher builds the Swift helper when needed and uses `cargo run --locked`. It defaults to the repository's `config.toml` when no path is given.
-4. Build optimized macOS binaries:
+From the repository root, build the production app:
 
-   ```sh
-   ./scripts/build-prod.sh
-   cd target/prod
-   ./photoprism-organizer /absolute/path/to/config.toml
-   ```
+```sh
+./scripts/build-prod.sh
+```
 
-   The output directory contains the app executable, native helper, diagnostic fixture, and example config. Run from that directory so the default relative helper and fixture paths resolve. The build defaults to the current architecture. Set `ORGANIZER_ARCH=x86_64` for an Intel bundle under `target/prod-x86_64` on Apple Silicon. Install the corresponding Rust target first. Both scripts expect Cargo and Swift on `PATH`. Set `CARGO` to use a different Cargo executable.
+Open `target/prod/Media Label.app`, or run:
 
-5. Start with disposable synthetic read-only media. Diagnostics run on launch and after settings changes when explicitly requested. Scan, select one video, extract, transcribe, classify. All automation off by default; enable only after integration tests. Save settings to a new filename and launch with that filename.
-6. Optional API preview: configure HTTPS base ending `/api/v1/` on same origin as WebDAV, separate read-scoped bearer token in Keychain (same account, configured separate service), and originals prefix if WebDAV scans a subfolder. Run diagnostics; select one current classified recording, save local review in Classification Review, then run preview. API preview reads current labels and records which approved labels are missing in the local report. For direct-streamed audio the original hash was not retained; the preview verifies current ETag and computes hashes then. Server must support GET/ETag, exact file search, and the photo detail endpoint; API is fail-closed. Preview may fail for large originals because full conditional GET has a 90-second deadline.
+```sh
+open "target/prod/Media Label.app"
+```
+
+For development, pass the same configuration to the launcher:
+
+```sh
+./scripts/launch-dev.sh "$HOME/Library/Application Support/PhotoPrism Organizer/config.toml"
+```
+
+Without an argument, the development launcher looks for `config.toml` in the repository. An explicit path overrides the Finder configuration. The launcher builds the Swift helper as needed.
+
+In the app, run diagnostics and scan the network. Select recordings in **Stages**, check the desired stages, and click **Run**. With no recordings selected, the app processes all discovered recordings. Use **Options** to adjust settings.
 
 ## Search, progress, and music
 
