@@ -47,6 +47,28 @@ fn texture(ui: &egui::Ui, name: &str, bytes: &[u8]) -> egui::TextureHandle {
     icon
 }
 
+pub fn appearance_toggle(ui: &mut egui::Ui) {
+    let icon = texture(
+        ui,
+        "Appearance",
+        include_bytes!("../assets/lucide/moon.png"),
+    );
+    let image =
+        egui::Image::new((icon.id(), egui::Vec2::splat(16.))).tint(ui.visuals().text_color());
+    let dark = ui.visuals().dark_mode;
+    let label = if dark { "Dark mode" } else { "Light mode" };
+    if ui
+        .add(egui::Button::image_and_text(image, label).selected(dark))
+        .clicked()
+    {
+        ui.ctx().set_visuals(if dark {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        });
+    }
+}
+
 pub fn stages_tab(ui: &mut egui::Ui, selected: bool) -> egui::Response {
     let icon = texture(
         ui,

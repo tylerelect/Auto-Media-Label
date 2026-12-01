@@ -2186,7 +2186,11 @@ impl App {
             });
             ui.separator();
             if self.options_open {
-                ribbon::navigation(ui, &mut self.tab);
+                ui.horizontal_wrapped(|ui| {
+                    ribbon::navigation(ui, &mut self.tab);
+                    ui.separator();
+                    ribbon::appearance_toggle(ui);
+                });
             } else {
                 self.show_stage_controls(ui, busy);
             }
