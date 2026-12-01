@@ -2177,10 +2177,8 @@ impl App {
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ribbon::navigation(ui, &mut self.tab);
             ui.separator();
-            if self.tab == STAGES_TAB {
-                self.show_stage_controls(ui, busy);
-                ui.separator();
-            }
+            self.show_stage_controls(ui, busy);
+            ui.separator();
             ui.horizontal_wrapped(|ui| {
                 ui.strong("AutoMediaLabel");
                 ui.label(if diagnosing {
@@ -2287,15 +2285,12 @@ impl App {
             self.stage_ready[2],
         ];
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!busy, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for ((_, label), selected) in
-                        RUNNABLE_STAGES.iter().zip(&mut self.stages_selected)
-                    {
-                        ui.checkbox(selected, *label);
-                    }
+            for ((stage, label), selected) in RUNNABLE_STAGES.iter().zip(&mut self.stages_selected)
+            {
+                ui.add_enabled_ui(!busy, |ui| {
+                    ribbon::stage_checkbox(ui, *stage, label, selected)
                 });
-            });
+            }
             ui.vertical(|ui| {
                 let can_run = |selected: [bool; 4]| {
                     !busy
@@ -2308,7 +2303,7 @@ impl App {
                 };
                 let run = ui.add_enabled(
                     can_run(self.stages_selected),
-                    egui::Button::new("Run stages").min_size(egui::vec2(112., 32.)),
+                    egui::Button::new("Run").min_size(egui::vec2(112., 32.)),
                 );
                 let all = ui.add_enabled(can_run([true; 4]), egui::Button::new("Run all").small());
                 if run
@@ -2803,7 +2798,7 @@ mod ui_tests {
     fn stage_buttons_dispatch_checked_stages_or_all_stages() {
         use egui::accesskit::{Action, ActionRequest};
         for (button, expected) in [
-            ("Run stages", vec![Stage::Audio, Stage::Vision]),
+            ("Run", vec![Stage::Audio, Stage::Vision]),
             (
                 "Run all",
                 vec![
@@ -2819,14 +2814,35 @@ mod ui_tests {
                 "config.toml".into(),
                 "Fixture configuration".into(),
             );
-            app.tab = STAGES_TAB;
+            app.tab = 1; // The header is usable directly from the media library.
             app.ready = true;
             app.stage_ready = [true; 3];
-            app.stages_selected = [true, false, true, false];
+            app.stages_selected = [true, false, false, false];
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
             let frame = ctx.run(egui::RawInput::default(), |ctx| app.render(ctx));
             let tree = frame.platform_output.accesskit_update.unwrap();
+            let frame_checkbox = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.label() == Some("Analyze frames")
+                        && node.role() == egui::accesskit::Role::CheckBox
+                })
+                .unwrap()
+                .0;
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                        action: Action::Click,
+                        target: frame_checkbox,
+                        data: None,
+                    })],
+                    ..Default::default()
+                },
+                |ctx| app.render(ctx),
+            );
+            assert!(app.stages_selected[2]);
             let id = tree
                 .nodes
                 .iter()

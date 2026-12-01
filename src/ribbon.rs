@@ -43,37 +43,102 @@ const MENUS: [(&str, &str, &[u8]); 8] = [
     ),
 ];
 
-pub fn navigation(ui: &mut egui::Ui, current: &mut usize) {
-    let cache_key = egui::Id::new("lucide-ribbon-icons");
-    let icons = ui
+fn texture(ui: &egui::Ui, name: &str, bytes: &[u8]) -> egui::TextureHandle {
+    let key = egui::Id::new(("lucide", name));
+    if let Some(icon) = ui.ctx().data(|data| data.get_temp(key)) {
+        return icon;
+    }
+    let pixels = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .expect("embedded Lucide icon must decode")
+        .into_rgba8();
+    let mask: Vec<_> = pixels
+        .pixels()
+        .flat_map(|pixel| [255, 255, 255, pixel.0[3]])
+        .collect();
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [pixels.width() as usize, pixels.height() as usize],
+        &mask,
+    );
+    let icon = ui
         .ctx()
-        .data(|data| data.get_temp::<Vec<egui::TextureHandle>>(cache_key))
-        .unwrap_or_else(|| {
-            let icons: Vec<_> = MENUS
-                .iter()
-                .map(|(name, _, bytes)| {
-                    let pixels =
-                        image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-                            .expect("embedded Lucide icon must decode")
-                            .into_rgba8();
-                    let white_mask: Vec<_> = pixels
-                        .pixels()
-                        .flat_map(|pixel| [255, 255, 255, pixel.0[3]])
-                        .collect();
-                    let icon = egui::ColorImage::from_rgba_unmultiplied(
-                        [pixels.width() as usize, pixels.height() as usize],
-                        &white_mask,
-                    );
-                    ui.ctx()
-                        .load_texture(*name, icon, egui::TextureOptions::LINEAR)
-                })
-                .collect();
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(cache_key, icons.clone()));
-            icons
-        });
+        .load_texture(name, image, egui::TextureOptions::LINEAR);
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(key, icon.clone()));
+    icon
+}
+
+pub fn stage_checkbox(
+    ui: &mut egui::Ui,
+    stage: crate::pipeline::Stage,
+    label: &str,
+    checked: &mut bool,
+) {
+    use crate::pipeline::Stage;
+    let bytes: &[u8] = match stage {
+        Stage::Audio => include_bytes!("../assets/lucide/audio-lines.png"),
+        Stage::Transcript => include_bytes!("../assets/lucide/captions.png"),
+        Stage::Vision => include_bytes!("../assets/lucide/scan-eye.png"),
+        Stage::Classification => include_bytes!("../assets/lucide/tags.png"),
+    };
+    let icon = texture(ui, label, bytes);
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(106., 56.), egui::Sense::click());
+    if response.clicked() {
+        *checked = !*checked;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *checked, label)
+    });
+    let style = ui.style().interact_selectable(&response, *checked);
+    ui.painter().rect(
+        rect,
+        style.corner_radius,
+        style.weak_bg_fill,
+        style.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let center = rect.center_top() + egui::vec2(0., 17.);
+    ui.painter().image(
+        icon.id(),
+        egui::Rect::from_center_size(center, egui::Vec2::splat(22.)),
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+        style.text_color(),
+    );
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let caption = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, style.text_color());
+    let start = rect.center().x - (caption.size().x + 18.) / 2.;
+    let line_y = rect.bottom() - 13.;
+    let check =
+        egui::Rect::from_center_size(egui::pos2(start + 7., line_y), egui::Vec2::splat(13.));
+    ui.painter().rect_stroke(
+        check,
+        2.,
+        egui::Stroke::new(1.0_f32, style.text_color()),
+        egui::StrokeKind::Inside,
+    );
+    if *checked {
+        ui.painter().add(egui::Shape::line(
+            vec![
+                check.center() + egui::vec2(-4., 0.),
+                check.center() + egui::vec2(-1., 3.),
+                check.center() + egui::vec2(4., -3.),
+            ],
+            egui::Stroke::new(1.6_f32, style.text_color()),
+        ));
+    }
+    ui.painter().galley(
+        egui::pos2(start + 18., line_y - caption.size().y / 2.),
+        caption,
+        style.text_color(),
+    );
+}
+
+pub fn navigation(ui: &mut egui::Ui, current: &mut usize) {
     ui.horizontal_wrapped(|ui| {
-        for (index, ((name, caption, _), icon)) in MENUS.iter().zip(&icons).enumerate() {
+        for (index, (name, caption, bytes)) in MENUS.iter().enumerate() {
+            let icon = texture(ui, name, bytes);
             let selected = *current == index;
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(92.0, 58.0), egui::Sense::click());
