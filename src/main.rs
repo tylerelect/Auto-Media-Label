@@ -115,7 +115,6 @@ const RUNNABLE_STAGES: [(Stage, &str); 4] = [
     (Stage::Vision, "Analyze frames"),
     (Stage::Classification, "Classify"),
 ];
-const STAGES_TAB: usize = 7;
 
 fn selected_stages(selected: [bool; 4]) -> Vec<Stage> {
     RUNNABLE_STAGES
@@ -950,6 +949,7 @@ struct App {
     config: Config,
     config_path: String,
     save_path: String,
+    options_open: bool,
     tab: usize,
     whisper_tab: usize,
     checks: Vec<Check>,
@@ -1039,6 +1039,7 @@ impl App {
                 .join(format!("config-{}.toml", safety::id()))
                 .to_string_lossy()
                 .into_owned(),
+            options_open: false,
             tab: 0,
             whisper_tab: 0,
             checks: vec![],
@@ -2175,9 +2176,16 @@ impl App {
         let busy = self.rx.is_some();
         let diagnosing = busy && matches!(self.active_job, Job::Diagnose);
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ribbon::navigation(ui, &mut self.tab);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.options_open, false, "Stages");
+                ui.selectable_value(&mut self.options_open, true, "Options");
+            });
             ui.separator();
-            self.show_stage_controls(ui, busy);
+            if self.options_open {
+                ribbon::navigation(ui, &mut self.tab);
+            } else {
+                self.show_stage_controls(ui, busy);
+            }
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 ui.strong("AutoMediaLabel");
@@ -2243,22 +2251,27 @@ impl App {
             }
         });
         egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                0 => self.show_diagnostics(ui, diagnosing),
-                1 => self.show_library(ui, busy),
-                2 => {
-                    ui.heading("Whisper configuration");
-                    let old = serde_json::to_vec(&self.config).ok();
-                    ui.add_enabled_ui(!busy, |ui| {
-                        whisper_ui(ui, &mut self.config, &mut self.whisper_tab)
-                    });
-                    self.invalidate_after_config_edit(old);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                if !self.options_open {
+                    self.show_library(ui, busy);
+                    return;
                 }
-                3 => self.show_settings(ui, busy),
-                4 => self.show_activity(ui),
-                5 => self.show_classification_review(ui, busy),
-                STAGES_TAB => self.show_library(ui, busy),
-                _ => self.show_photoprism(ui, busy),
+                match self.tab {
+                    0 => self.show_diagnostics(ui, diagnosing),
+                    1 => self.show_library(ui, busy),
+                    2 => {
+                        ui.heading("Whisper configuration");
+                        let old = serde_json::to_vec(&self.config).ok();
+                        ui.add_enabled_ui(!busy, |ui| {
+                            whisper_ui(ui, &mut self.config, &mut self.whisper_tab)
+                        });
+                        self.invalidate_after_config_edit(old);
+                    }
+                    3 => self.show_settings(ui, busy),
+                    4 => self.show_activity(ui),
+                    5 => self.show_classification_review(ui, busy),
+                    _ => self.show_photoprism(ui, busy),
+                }
             });
         });
     }
@@ -2323,11 +2336,7 @@ impl App {
         });
     }
     fn show_library(&mut self, ui: &mut egui::Ui, busy: bool) {
-        ui.heading(if self.tab == STAGES_TAB {
-            "Stages"
-        } else {
-            "Media library"
-        });
+        ui.heading("Media library");
         ui.horizontal_wrapped(|ui| {
             for (name, job) in [
                 ("Scan network", Job::Scan),
@@ -2814,7 +2823,6 @@ mod ui_tests {
                 "config.toml".into(),
                 "Fixture configuration".into(),
             );
-            app.tab = 1; // The header is usable directly from the media library.
             app.ready = true;
             app.stage_ready = [true; 3];
             app.stages_selected = [true, false, false, false];
@@ -2889,7 +2897,18 @@ mod ui_tests {
             );
             (result.platform_output.accesskit_update.unwrap(), app.tab)
         };
-        let (mut tree, _) = render(vec![]);
+        let (initial_tree, _) = render(vec![]);
+        let options = initial_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Options"))
+            .unwrap()
+            .0;
+        let (mut tree, _) = render(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target: options,
+            data: None,
+        })]);
         for (index, name) in [
             "System Diagnostics",
             "Media Library",
@@ -2898,7 +2917,6 @@ mod ui_tests {
             "Activity & Logs",
             "Classification Review",
             "PhotoPrism Integration",
-            "Stages",
         ]
         .iter()
         .enumerate()
@@ -2945,8 +2963,9 @@ mod ui_tests {
         for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
             context.set_visuals(visuals);
             for size in [egui::vec2(820., 600.), egui::vec2(1440., 900.)] {
-                for tab in 0..8 {
-                    app.tab = tab;
+                for screen in 0_usize..8 {
+                    app.options_open = screen > 0;
+                    app.tab = screen.saturating_sub(1);
                     let frame = context.run(
                         egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -2954,7 +2973,7 @@ mod ui_tests {
                         },
                         |context| app.render(context),
                     );
-                    assert!(!frame.shapes.is_empty(), "screen {tab} at {size:?}");
+                    assert!(!frame.shapes.is_empty(), "screen {screen} at {size:?}");
                 }
             }
         }

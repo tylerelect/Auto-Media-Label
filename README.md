@@ -47,7 +47,7 @@ macOS-first Rust/egui desktop application under development. Rust builds and syn
 
 ## Vision and classification
 
-1. Select your videos, check **Analyze frames** in the header, and click **Run**. Apple Vision samples up to six frames, including from direct WebDAV streams.
+1. Under **Stages**, select your videos, check **Analyze frames**, and click **Run**. Apple Vision samples up to six frames, including from direct WebDAV streams.
 2. Check **Classify** to combine saved visual evidence with any available transcript and SoundAnalysis results. Silent videos can use visual evidence alone.
 3. Use **Run all** to run audio extraction, transcription, frame analysis, and classification in order. Enable **Analyze frames during automatic classification** to include vision in scheduled jobs.
 4. Use **Classification Review** to inspect the category, short-form status, suggested tags, and supporting evidence.

@@ -1,6 +1,6 @@
 use eframe::egui;
 
-const MENUS: [(&str, &str, &[u8]); 8] = [
+const MENUS: [(&str, &str, &[u8]); 7] = [
     (
         "System Diagnostics",
         "Diagnostics",
@@ -35,11 +35,6 @@ const MENUS: [(&str, &str, &[u8]); 8] = [
         "PhotoPrism Integration",
         "PhotoPrism",
         include_bytes!("../assets/lucide/network.png"),
-    ),
-    (
-        "Stages",
-        "Stages",
-        include_bytes!("../assets/lucide/layers.png"),
     ),
 ];
 
