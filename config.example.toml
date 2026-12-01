@@ -20,11 +20,21 @@ auto_audio = false
 auto_transcribe = false
 auto_classify = false
 sound = true
+auto_vision = false
+sf_source_folder = ""
+non_sf_source_folder = ""
 ollama_model = ""
 benchmark_seconds = 60
 api_base = ""
 api_keychain_service = "PhotoPrism Organizer API Read Token"
 api_originals_prefix = ""
+
+[vision_model]
+# Optional. Supply all three paths for local multimodal review.
+server = ""
+weights = ""
+projector = ""
+contact_sheet = false
 
 [whisper_settings]
 # model defaults to $HOME/whisper.cpp/models/ggml-large-v3.bin.

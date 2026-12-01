@@ -1,3 +1,10 @@
+# v0.3 vision and classification
+
+- Sample timestamped video frames through direct WebDAV or verified local inputs.
+- Run Apple Vision first and optionally review up to three selected frames with a local multimodal model.
+- Combine visual, transcript, and SoundAnalysis evidence for the journal and short-form taxonomy.
+- Benchmark individual frames and contact sheets and score predictions against an approved clip manifest.
+
 # v0.3 read-only deployment follow-up
 
 - Constrained FFmpeg, FFprobe, Whisper, and the Swift helper with macOS sandbox rules.

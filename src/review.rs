@@ -23,26 +23,39 @@ pub struct Review {
     pub note: String,
 }
 fn current_classification(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Saved> {
-    let audio = pipeline::artifacts(root, m, Stage::Audio)?
-        .pop()
-        .context("No current audio artifact")?;
-    pipeline::validate_saved(root, &audio, cancel)?;
-    let transcript = pipeline::artifacts(root, m, Stage::Transcript)?
-        .into_iter()
-        .rev()
-        .find(|t| t.artifact.parent == audio.artifact.id);
+    let audio = pipeline::artifacts(root, m, Stage::Audio)?.pop();
+    let vision = pipeline::artifacts(root, m, Stage::Vision)?.pop();
+    if let Some(audio) = &audio {
+        pipeline::validate_saved(root, audio, cancel)?;
+    }
+    if let Some(vision) = &vision {
+        pipeline::validate_saved(root, vision, cancel)?;
+    }
+    let transcript = if let Some(audio) = &audio {
+        pipeline::artifacts(root, m, Stage::Transcript)?
+            .into_iter()
+            .rev()
+            .find(|t| t.artifact.parent == audio.artifact.id)
+    } else {
+        None
+    };
     if let Some(t) = &transcript {
         pipeline::validate_saved(root, t, cancel)?;
     }
     let parent = transcript
         .as_ref()
-        .map(|t| t.artifact.id.as_str())
-        .unwrap_or(audio.artifact.id.as_str());
+        .or(audio.as_ref())
+        .or(vision.as_ref())
+        .context("Extract audio or analyze frames first")?;
     let s = pipeline::artifacts(root, m, Stage::Classification)?
         .into_iter()
         .rev()
-        .find(|k| k.artifact.parent == parent)
-        .context("No current classification to review; classify current audio/transcript first")?;
+        .find(|k| {
+            k.artifact.parent == parent.artifact.id
+                && k.artifact.detail["vision_id"].as_str()
+                    == vision.as_ref().map(|v| v.artifact.id.as_str())
+        })
+        .context("Classify the latest audio, transcript or frames before review")?;
     pipeline::validate_saved(root, &s, cancel)?;
     Ok(s)
 }
@@ -64,6 +77,8 @@ pub struct ClassificationReview {
     pub music: Option<Vec<MusicWindow>>,
     pub category: String,
     pub semantic_status: String,
+    pub sf_status: Option<bool>,
+    pub sf_basis: Option<String>,
 }
 
 fn detected_music(saved: &Saved, cancel: &AtomicBool) -> Result<Option<Vec<MusicWindow>>> {
@@ -89,7 +104,13 @@ pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Classifica
     let saved = current_classification(root, m, cancel)?;
     let tags = classification_tags(&saved)?;
     let music = detected_music(&saved, cancel)?;
+    let classification: serde_json::Value =
+        safety::read_json(&saved.path.join("classification.json"))?;
     Ok(ClassificationReview {
+        sf_status: classification["sf_status"].as_bool(),
+        sf_basis: classification["visual"]["sf_basis"]
+            .as_str()
+            .map(str::to_owned),
         category: saved.artifact.detail["primary_category"]
             .as_str()
             .unwrap_or("Unknown")
@@ -172,7 +193,8 @@ pub fn save_category(
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
     ensure!(
-        category.is_none_or(|c| crate::classification::CATEGORIES.contains(&c)),
+        category.is_none_or(|c| crate::classification::CATEGORIES.contains(&c)
+            || crate::classification::LEGACY_CATEGORIES.contains(&c)),
         "Invalid review category"
     );
     let _lock = safety::lock_root(root)?;

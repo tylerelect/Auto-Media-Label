@@ -201,7 +201,9 @@ pub(crate) fn commit(
 pub fn probe(c: &Config, p: &Path, cancel: &AtomicBool) -> Result<Value> {
     probe_input(c, &string(p)?, None, cancel)
 }
-fn probe_input(
+pub(crate) const STREAM_FORMATS: &str =
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,asf";
+pub(crate) fn probe_input(
     c: &Config,
     p: &str,
     bridge_port: Option<u16>,
@@ -215,10 +217,7 @@ fn probe_input(
         if stream { "http,tcp" } else { "file,pipe" },
     ]);
     if stream {
-        a.extend(args(&[
-            "-format_whitelist",
-            "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,asf",
-        ]));
+        a.extend(args(&["-format_whitelist", STREAM_FORMATS]));
     }
     a.extend(args(&["-show_format", "-show_streams", "-of", "json", p]));
     let result = MediaSandbox {
@@ -419,10 +418,7 @@ pub fn audio(
         },
     ]);
     if bridge.is_some() {
-        a.extend(args(&[
-            "-format_whitelist",
-            "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,asf",
-        ]));
+        a.extend(args(&["-format_whitelist", STREAM_FORMATS]));
     }
     a.extend(args(&[
         "-i",
@@ -835,39 +831,70 @@ pub fn classify(
     cancel: &AtomicBool,
     mut progress: impl FnMut(f32, &str),
 ) -> Result<Saved> {
+    let audio = latest(root, m, Stage::Audio, None, None, cancel)?;
+    let vision = latest(root, m, Stage::Vision, None, None, cancel)?;
     ensure!(
-        c.sound || !c.ollama_model.is_empty(),
-        "Enable at least one classification engine"
+        audio.is_some() || vision.is_some(),
+        "Extract audio or analyze frames first"
     );
-    let audio = latest(root, m, Stage::Audio, None, None, cancel)?.context("No validated audio")?;
-    let tr = latest(
-        root,
-        m,
-        Stage::Transcript,
-        Some(&audio.artifact.id),
-        None,
-        cancel,
-    )?;
+    let duration = audio
+        .as_ref()
+        .or(vision.as_ref())
+        .unwrap()
+        .artifact
+        .duration;
+    let sound_enabled = c.sound && audio.is_some();
+    let tr = match &audio {
+        Some(audio) => latest(
+            root,
+            m,
+            Stage::Transcript,
+            Some(&audio.artifact.id),
+            None,
+            cancel,
+        )?,
+        None => None,
+    };
+    let use_ollama = !c.ollama_model.is_empty() && tr.is_some();
+    ensure!(
+        sound_enabled || use_ollama || vision.is_some(),
+        "Enable a classification engine or analyze frames first"
+    );
     let parent = tr
         .as_ref()
-        .map(|s| s.artifact.id.clone())
-        .unwrap_or_else(|| audio.artifact.id.clone());
-    let helper_hash = if c.sound {
+        .or(audio.as_ref())
+        .or(vision.as_ref())
+        .unwrap()
+        .artifact
+        .id
+        .clone();
+    let visual = if let Some(vision) = &vision {
+        let report: Value = safety::read_json(&vision.path.join("vision.json"))?;
+        report
+            .get("evidence")
+            .map(|evidence| serde_json::from_value(evidence.clone()))
+            .transpose()?
+            .unwrap_or_default()
+    } else {
+        crate::vision::VisualEvidence::default()
+    };
+    let helper_hash = if sound_enabled {
         safety::hash_file(Path::new(&c.native_helper), cancel)?
     } else {
         String::new()
     };
-    let model_digest = if c.ollama_model.is_empty() {
-        String::new()
-    } else {
+    let model_digest = if use_ollama {
         ollama_digest(c)?
+    } else {
+        String::new()
     };
     let fp = safety::hash_bytes(&serde_json::to_vec(&(
-        c.sound,
+        sound_enabled,
         &c.ollama_model,
         &helper_hash,
         &model_digest,
-        "classification-v3",
+        vision.as_ref().map(|v| &v.artifact.id),
+        "classification-v4",
     ))?);
     if !force {
         if let Some(s) = latest(
@@ -883,23 +910,27 @@ pub fn classify(
     }
     let p = safety::new_run(root, "metadata", &m.key)?;
     let mut events: Vec<SoundEvent> = vec![];
-    if c.sound {
+    if sound_enabled {
         progress(0.15, "Running SoundAnalysis");
         let mut last_progress = 0.15;
-        let sound_progress_span = if c.ollama_model.is_empty() {
-            0.75
-        } else {
-            0.49
-        };
+        let sound_progress_span = if !use_ollama { 0.75 } else { 0.49 };
         let out = MediaSandbox::default().run_guarded(
             &c.native_helper,
-            &args(&["analyze", &string(&audio.path.join("audio.wav"))?]),
+            &args(&[
+                "analyze",
+                &string(
+                    &audio
+                        .as_ref()
+                        .context("No validated audio")?
+                        .path
+                        .join("audio.wav"),
+                )?,
+            ]),
             cancel,
             Duration::from_secs(86400),
             |line| {
                 if let Ok(event) = serde_json::from_str::<SoundEvent>(line) {
-                    let fraction =
-                        ((event.start + event.duration) / audio.artifact.duration).clamp(0., 1.);
+                    let fraction = ((event.start + event.duration) / duration).clamp(0., 1.);
                     let next = 0.15 + sound_progress_span * fraction as f32;
                     if next - last_progress >= 0.01 {
                         last_progress = next;
@@ -923,7 +954,7 @@ pub fn classify(
                     && e.start >= 0.
                     && e.duration.is_finite()
                     && e.duration > 0.
-                    && e.start + e.duration <= audio.artifact.duration + 3.
+                    && e.start + e.duration <= duration + 3.
                     && (0.0..=1.0).contains(&e.confidence)
                     && !e.label.is_empty(),
                 "Invalid SoundAnalysis event"
@@ -932,7 +963,7 @@ pub fn classify(
         }
         ensure!(completed, "SoundAnalysis completion marker missing");
     }
-    let sounds = crate::classification::aggregate(&events, audio.artifact.duration);
+    let sounds = crate::classification::aggregate(&events, duration);
     let mut tags: Vec<Tag> = sounds
         .iter()
         .filter(|sound| !sound.sustained.is_empty())
@@ -946,7 +977,7 @@ pub fn classify(
             ),
         })
         .collect();
-    let srt = if !c.ollama_model.is_empty() {
+    let srt = if use_ollama {
         tr.as_ref()
             .map(|t| fs::read_to_string(t.path.join("transcript.srt")))
             .transpose()?
@@ -955,12 +986,14 @@ pub fn classify(
     };
     let semantic = crate::classification::classify(
         srt.as_deref(),
-        audio.artifact.duration,
-        &c.ollama_model,
+        duration,
+        if use_ollama { &c.ollama_model } else { "" },
         &sounds,
         cancel,
         |fraction| progress(0.65 + 0.25 * fraction, "Classifying recording"),
     )?;
+    let primary_category = crate::classification::fuse_topic(&semantic, &visual);
+    tags.extend(crate::classification::signal_tags(&sounds, &visual));
     for evidence in &semantic.evidence {
         for label in &evidence.tags {
             if !tags.iter().any(|tag| tag.label.eq_ignore_ascii_case(label)) {
@@ -975,38 +1008,42 @@ pub fn classify(
             }
         }
     }
-    if c.sound {
+    if sound_enabled {
         safety::json_new(
             &p.join("sound-summary.json"),
-            &json!({"schema_version":1,"source":m,"engine":"Apple SoundAnalysis","helper_sha256":helper_hash,"duration":audio.artifact.duration,"sounds":sounds}),
+            &json!({"schema_version":1,"source":m,"engine":"Apple SoundAnalysis","helper_sha256":helper_hash,"duration":duration,"sounds":sounds}),
         )?;
     }
     safety::check_cancel(cancel)?;
-    let music = c
-        .sound
-        .then(|| music_windows(&events, audio.artifact.duration));
+    let music = sound_enabled.then(|| music_windows(&events, duration));
+    let assessment = crate::classification::assessment(&tags, &visual, sound_enabled);
     safety::json_new(
         &p.join("classification.json"),
-        &json!({"media":m,"tags":tags,"event_count":events.len(),"music_windows":music,"schema_version":1,"primary_category":semantic.category,"semantic":semantic,"audio_engine":if c.sound {"complete"} else {"disabled"},"vision_engine":"disabled","model_digest":model_digest,"audio_id":audio.artifact.id,"transcript_id":tr.as_ref().map(|t| &t.artifact.id),"review_required":true}),
+        &json!({"media":m,"tags":tags,"event_count":events.len(),"music_windows":music,"schema_version":2,"primary_category":primary_category,"semantic":semantic,"audio_engine":if sound_enabled {"complete"} else {"disabled"},"tag_assessment":assessment,"vision_engine":if vision.is_some() {"complete"} else {"not_assessed"},"visual":visual,"sf_status":visual.sf_status,"vision_id":vision.as_ref().map(|v| &v.artifact.id),"model_digest":model_digest,"audio_id":audio.as_ref().map(|a| &a.artifact.id),"transcript_id":tr.as_ref().map(|t| &t.artifact.id),"review_required":true}),
     )?;
-    validate_saved(root, &audio, cancel)?;
+    if let Some(audio) = &audio {
+        validate_saved(root, audio, cancel)?;
+    }
+    if let Some(vision) = &vision {
+        validate_saved(root, vision, cancel)?;
+    }
     if let Some(t) = &tr {
         validate_saved(root, t, cancel)?;
     }
-    if c.sound {
+    if sound_enabled {
         ensure!(
             safety::hash_file(Path::new(&c.native_helper), cancel)? == helper_hash,
             "SoundAnalysis helper changed"
         );
     }
-    if !c.ollama_model.is_empty() {
+    if use_ollama {
         ensure!(
             ollama_digest(c)? == model_digest,
             "Ollama model changed during classification"
         );
     }
     let mut names = vec!["classification.json"];
-    if c.sound {
+    if sound_enabled {
         names.extend(["sound-events.jsonl", "sound-summary.json"]);
     }
     if let (Some(transcript), Some(windows)) = (&tr, &music) {
@@ -1021,9 +1058,9 @@ pub fn classify(
         Stage::Classification,
         fp,
         parent,
-        audio.artifact.duration,
+        duration,
         &names,
-        json!({"review_required":true,"primary_category":semantic.category,"semantic_status":semantic.status,"tags":tags.iter().map(|t| &t.label).collect::<Vec<_>>()}),
+        json!({"review_required":true,"primary_category":primary_category,"semantic_status":semantic.status,"vision_id":vision.as_ref().map(|v| &v.artifact.id),"sf_status":visual.sf_status,"tags":tags.iter().map(|t| &t.label).collect::<Vec<_>>()}),
         cancel,
     )
 }

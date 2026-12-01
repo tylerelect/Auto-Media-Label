@@ -45,6 +45,25 @@ macOS-first Rust/egui desktop application under development. Rust builds and syn
 - Scans show the number of videos found while WebDAV enumerates the library. Processing shows separate batch and current-stage bars.
 - With Apple SoundAnalysis enabled, **Classification Review → Load selected classification** shows when music was first detected and the approximate intervals. It can read earlier runs that saved sound events. The reported start is the beginning of a classifier window, and confidence is the peak within an interval. Sustained music in two or more distinct detection windows adds `[music]` to a separate TXT/SRT pair during classification. For an older run, use **Save / show transcript with [music]** in the review panel. The generated Whisper files remain available.
 
+## Vision and classification
+
+1. Select a video and choose **Analyze frames**. Apple Vision samples up to six frames, including from direct WebDAV streams.
+2. Choose **Classify** to combine saved visual evidence with any available transcript and SoundAnalysis results. Silent videos can use visual evidence alone.
+3. Enable **Analyze frames during classification** in **Application settings** to include this step in future classification jobs.
+4. Use **Classification Review** to inspect the category, short-form status, suggested tags, and supporting evidence.
+
+Set **Short-form source folder** or **Non-short-form source folder** only for a verified collection. Paths are relative to the scanned WebDAV folder. Enter `.` to trust the entire scanned collection. Leave both blank for a mixed collection. Repeated platform branding and a creator handle can establish short form. Clip length and orientation do not determine it.
+
+For optional multimodal review, use a compatible local Metal build of `llama-server`, the Qwen3.5-4B Q4_K_M GGUF, and its Q8_0 projector. Configure the three paths in **Application settings → Vision**. LFM3-VL-2B and its matching projector can use the same fields for comparison. The app only opens local model files. Apple Vision runs first, and optional inference uses at most three images per clip. The Apple Vision fallback samples four frames when available memory is low. The supervised local process stops after each clip or when its sampled physical footprint reaches 10 GiB. The watchdog measures process memory at intervals.
+
+A visual tag identifies observed content. A piano or organ playing tag also requires visible key interaction that overlaps sustained SoundAnalysis evidence for that instrument. Classifications and evidence remain local.
+
+### Benchmark vision
+
+Analyze and classify each approved video first. Choose **Benchmark vision** with one video selected and a candidate configured. Repeat with the same retained frames and classification for each candidate. The report compares individual images with a contact sheet. Each variant records three process-cold runs, one warm-up, and three warm measurements. The report includes speech/audio, native vision, conditional, and candidate predictions. It records sampled process footprint and startup and inference times.
+
+Run `python3 scripts/score-vision.py /absolute/path/to/manifest.json` to score an approved set. The manifest has a `clips` array. Each clip includes `id`, `expected` with `primary_category`, `sf_status`, and `tags`, and a `reports` array. Each report includes `candidate`, `condition` (`W0`, `W1`, or `W2`), and `path` to the saved benchmark JSON. Supply ground truth and arrange the Whisper workload separately for each condition. Reports describe process-cold runs with uncontrolled disk cache. Combined Apple Vision, Metal, and Whisper memory still requires platform measurement.
+
 ## Output layout
 
 ```

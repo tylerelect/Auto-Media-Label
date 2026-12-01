@@ -36,6 +36,10 @@ pub struct Config {
     pub auto_transcribe: bool,
     pub auto_classify: bool,
     pub sound: bool,
+    pub auto_vision: bool,
+    pub vision_model: VisionModel,
+    pub sf_source_folder: String,
+    pub non_sf_source_folder: String,
     pub ollama_model: String,
     pub benchmark_seconds: u32,
     pub api_base: String,
@@ -66,6 +70,10 @@ impl Default for Config {
             auto_transcribe: false,
             auto_classify: false,
             sound: true,
+            auto_vision: false,
+            vision_model: VisionModel::default(),
+            sf_source_folder: String::new(),
+            non_sf_source_folder: String::new(),
             ollama_model: String::new(),
             benchmark_seconds: 60,
             api_base: String::new(),
@@ -75,6 +83,20 @@ impl Default for Config {
         }
     }
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VisionModel {
+    pub server: String,
+    pub weights: String,
+    pub projector: String,
+    pub contact_sheet: bool,
+}
+impl VisionModel {
+    pub fn configured(&self) -> bool {
+        !self.server.is_empty() || !self.weights.is_empty() || !self.projector.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Whisper {

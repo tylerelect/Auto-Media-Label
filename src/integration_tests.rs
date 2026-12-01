@@ -37,6 +37,7 @@ impl Server {
                     }
                     Err(e) => panic!("{e}"),
                 };
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
@@ -883,7 +884,7 @@ fn review_exports_music_transcripts_from_existing_classifications() {
 
 #[test]
 #[ignore = "requires an Apple Vision capable native helper and FFmpeg"]
-fn real_vision_analyzes_silent_video_from_verified_cache() {
+fn real_vision_analyzes_silent_video_from_cache_and_direct_stream() {
     let directory = output();
     let movie = directory.join("silent.mp4");
     let config = Config {
@@ -891,7 +892,7 @@ fn real_vision_analyzes_silent_video_from_verified_cache() {
         native_helper: std::env::var("ORGANIZER_NATIVE_HELPER").unwrap(),
         ..Config::default()
     };
-    let cancel = AtomicBool::new(false);
+    let cancel = Arc::new(AtomicBool::new(false));
     crate::process::short(
         &config.ffmpeg,
         &[
@@ -941,4 +942,153 @@ fn real_vision_analyzes_silent_video_from_verified_cache() {
     let reused =
         crate::vision::analyze(&config, &root, &dav, &media, &cancel, false, |_, _| {}).unwrap();
     assert_eq!(saved.path, reused.path);
+    let stream_root = output();
+    let stream_config = Config {
+        direct_stream: true,
+        ..config
+    };
+    let streamed = crate::vision::analyze(
+        &stream_config,
+        &stream_root,
+        &dav,
+        &media,
+        &cancel,
+        false,
+        |_, _| {},
+    )
+    .unwrap();
+    let streamed_report: serde_json::Value =
+        safety::read_json(&streamed.path.join("vision.json")).unwrap();
+    assert_eq!(
+        streamed_report["source_verification"],
+        "strong-etag-conditional-range"
+    );
+    assert_eq!(streamed_report["frames"], report["frames"]);
+    assert!(!stream_root.join("cache").exists());
+    let mock = directory.join("mock-llama");
+    let python = safety::resolve_executable("python3").unwrap();
+    fs::write(&mock, format!("#!{}\n{}", python.display(), r#"
+from http.server import HTTPServer, BaseHTTPRequestHandler
+import json
+import sys
+
+key = sys.argv[sys.argv.index('--api-key') + 1]
+port = int(sys.argv[sys.argv.index('--port') + 1])
+assert '--offline' in sys.argv and sys.argv[sys.argv.index('--reasoning') + 1] == 'off'
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, code, body):
+        self.send_response(code)
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def do_GET(self):
+        if self.path == '/health' or self.headers.get('Authorization') == 'Bearer ' + key:
+            self.reply(200, {})
+        else:
+            self.reply(401, {})
+
+    def do_POST(self):
+        assert self.headers.get('Authorization') == 'Bearer ' + key
+        request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        assert request['chat_template_kwargs'] == {'enable_thinking': False}
+        content = request['messages'][0]['content']
+        images = [item for item in content if item['type'] == 'image_url']
+        assert 1 <= len(images) <= 3
+        assert all(item['image_url']['url'].startswith('data:image/png;base64,') for item in images)
+        schema = request['response_format']['schema']['properties']
+        time = schema['subject_timestamp_ms']['anyOf'][0]['enum'][0]
+        answer = {'observations':[{'label':'strength_training_activity','timestamp_ms':time}],
+                  'subject':'strength training','subject_timestamp_ms':time}
+        self.reply(200, {'choices':[{'finish_reason':'stop','message':{'content':json.dumps(answer)}}]})
+
+HTTPServer(('127.0.0.1', port), Handler).serve_forever()
+"#)).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
+    let weights = directory.join("model.gguf");
+    let projector = directory.join("proj.gguf");
+    fs::write(&weights, b"GGUF test weights").unwrap();
+    fs::write(&projector, b"GGUF test projector").unwrap();
+    let model_config = Config {
+        sf_source_folder: ".".into(),
+        vision_model: crate::config::VisionModel {
+            server: mock.to_str().unwrap().into(),
+            weights: weights.to_str().unwrap().into(),
+            projector: projector.to_str().unwrap().into(),
+            contact_sheet: false,
+        },
+        ..stream_config
+    };
+    let visual = crate::vision::analyze(
+        &model_config,
+        &stream_root,
+        &dav,
+        &media,
+        &cancel,
+        false,
+        |_, _| {},
+    )
+    .unwrap();
+    let report: serde_json::Value = safety::read_json(&visual.path.join("vision.json")).unwrap();
+    assert_eq!(report["local_model_status"], "complete", "{report}");
+    assert_eq!(
+        report["local_model"]["result"]["timestamps_ms"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let classification = pipeline::classify(
+        &model_config,
+        &stream_root,
+        &media,
+        false,
+        &cancel,
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(
+        classification.artifact.detail["primary_category"],
+        "SF – strength training"
+    );
+    assert_eq!(classification.artifact.detail["sf_status"], true);
+    assert!(
+        crate::review::inspect(&stream_root, &media, &cancel)
+            .unwrap()
+            .sf_status
+            == Some(true)
+    );
+    assert!(!stream_root.join("audio").exists());
+    let benchmark =
+        crate::vision::benchmark(&model_config, &stream_root, &media, &cancel, |_, _| {}).unwrap();
+    let benchmark: serde_json::Value = safety::read_json(&benchmark).unwrap();
+    for format in benchmark["results"].as_array().unwrap() {
+        assert_eq!(format["runs"]["cold"].as_array().unwrap().len(), 3);
+        assert_eq!(format["runs"]["warm"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            format["predictions"][0]["primary_category"],
+            "SF – strength training"
+        );
+    }
+    let unavailable = Config {
+        vision_model: crate::config::VisionModel {
+            weights: directory.join("missing.gguf").to_string_lossy().into(),
+            ..model_config.vision_model.clone()
+        },
+        ..model_config
+    };
+    let fallback = crate::vision::analyze(
+        &unavailable,
+        &stream_root,
+        &dav,
+        &media,
+        &cancel,
+        false,
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(fallback.artifact.detail["local_model_status"], "failed");
+    assert_eq!(fallback.artifact.detail["frames_examined"], 6);
+    pipeline::validate_saved(&stream_root, &fallback, &cancel).unwrap();
 }

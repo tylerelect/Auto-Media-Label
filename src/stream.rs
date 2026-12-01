@@ -137,6 +137,7 @@ fn serve(
     stop: &AtomicBool,
     cancel: &AtomicBool,
 ) -> Result<()> {
+    socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(Duration::from_secs(10)))?;
     socket.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut reader = BufReader::new(socket.try_clone()?);
