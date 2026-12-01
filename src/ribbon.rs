@@ -1,15 +1,10 @@
 use eframe::egui;
 
-const MENUS: [(&str, &str, &[u8]); 7] = [
+const MENUS: [(&str, &str, &[u8]); 4] = [
     (
         "System Diagnostics",
         "Diagnostics",
         include_bytes!("../assets/lucide/activity.png"),
-    ),
-    (
-        "Media Library",
-        "Media Library",
-        include_bytes!("../assets/lucide/layout-grid.png"),
     ),
     (
         "Whisper Configuration",
@@ -20,16 +15,6 @@ const MENUS: [(&str, &str, &[u8]); 7] = [
         "Application Settings",
         "Settings",
         include_bytes!("../assets/lucide/sliders-vertical.png"),
-    ),
-    (
-        "Activity & Logs",
-        "Activity & Logs",
-        include_bytes!("../assets/lucide/list-filter.png"),
-    ),
-    (
-        "Classification Review",
-        "Review",
-        include_bytes!("../assets/lucide/list-checks.png"),
     ),
     (
         "PhotoPrism Integration",
@@ -60,6 +45,17 @@ fn texture(ui: &egui::Ui, name: &str, bytes: &[u8]) -> egui::TextureHandle {
     ui.ctx()
         .data_mut(|data| data.insert_temp(key, icon.clone()));
     icon
+}
+
+pub fn stages_tab(ui: &mut egui::Ui, selected: bool) -> egui::Response {
+    let icon = texture(
+        ui,
+        "Media Library",
+        include_bytes!("../assets/lucide/layout-grid.png"),
+    );
+    let image =
+        egui::Image::new((icon.id(), egui::Vec2::splat(16.))).tint(ui.visuals().text_color());
+    ui.add(egui::Button::image_and_text(image, "Stages").selected(selected))
 }
 
 pub fn stage_checkbox(

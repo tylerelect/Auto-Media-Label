@@ -950,6 +950,7 @@ struct App {
     config_path: String,
     save_path: String,
     options_open: bool,
+    stage_page: usize,
     tab: usize,
     whisper_tab: usize,
     checks: Vec<Check>,
@@ -1040,6 +1041,7 @@ impl App {
                 .to_string_lossy()
                 .into_owned(),
             options_open: false,
+            stage_page: 0,
             tab: 0,
             whisper_tab: 0,
             checks: vec![],
@@ -2177,7 +2179,9 @@ impl App {
         let diagnosing = busy && matches!(self.active_job, Job::Diagnose);
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.options_open, false, "Stages");
+                if ribbon::stages_tab(ui, !self.options_open).clicked() {
+                    self.options_open = false;
+                }
                 ui.selectable_value(&mut self.options_open, true, "Options");
             });
             ui.separator();
@@ -2253,13 +2257,21 @@ impl App {
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 if !self.options_open {
-                    self.show_library(ui, busy);
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.stage_page, 0, "Media Library");
+                        ui.selectable_value(&mut self.stage_page, 1, "Activity & Logs");
+                        ui.selectable_value(&mut self.stage_page, 2, "Classification Review");
+                    });
+                    match self.stage_page {
+                        0 => self.show_library(ui, busy),
+                        1 => self.show_activity(ui),
+                        _ => self.show_classification_review(ui, busy),
+                    }
                     return;
                 }
                 match self.tab {
                     0 => self.show_diagnostics(ui, diagnosing),
-                    1 => self.show_library(ui, busy),
-                    2 => {
+                    1 => {
                         ui.heading("Whisper configuration");
                         let old = serde_json::to_vec(&self.config).ok();
                         ui.add_enabled_ui(!busy, |ui| {
@@ -2267,9 +2279,7 @@ impl App {
                         });
                         self.invalidate_after_config_edit(old);
                     }
-                    3 => self.show_settings(ui, busy),
-                    4 => self.show_activity(ui),
-                    5 => self.show_classification_review(ui, busy),
+                    2 => self.show_settings(ui, busy),
                     _ => self.show_photoprism(ui, busy),
                 }
             });
@@ -2336,7 +2346,6 @@ impl App {
         });
     }
     fn show_library(&mut self, ui: &mut egui::Ui, busy: bool) {
-        ui.heading("Media library");
         ui.horizontal_wrapped(|ui| {
             for (name, job) in [
                 ("Scan network", Job::Scan),
@@ -2909,13 +2918,14 @@ mod ui_tests {
             target: options,
             data: None,
         })]);
+        assert!(!tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Media Library")));
         for (index, name) in [
             "System Diagnostics",
-            "Media Library",
             "Whisper Configuration",
             "Application Settings",
-            "Activity & Logs",
-            "Classification Review",
             "PhotoPrism Integration",
         ]
         .iter()
@@ -2963,9 +2973,10 @@ mod ui_tests {
         for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
             context.set_visuals(visuals);
             for size in [egui::vec2(820., 600.), egui::vec2(1440., 900.)] {
-                for screen in 0_usize..8 {
-                    app.options_open = screen > 0;
-                    app.tab = screen.saturating_sub(1);
+                for screen in 0_usize..7 {
+                    app.options_open = screen >= 3;
+                    app.stage_page = screen.min(2);
+                    app.tab = screen.saturating_sub(3);
                     let frame = context.run(
                         egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
