@@ -18,6 +18,7 @@ mod vision;
 mod vlm;
 mod wav;
 mod webdav;
+mod whisper_worker;
 use anyhow::{ensure, Context, Result};
 use config::Config;
 use eframe::egui;
@@ -2804,6 +2805,70 @@ fn main() -> eframe::Result<()> {
 mod ui_tests {
     use super::*;
 
+    #[test]
+    fn navigates_each_screen_through_accessibility_actions() {
+        use egui::accesskit::{Action, ActionRequest};
+        let mut app = App::empty(
+            Config::default(),
+            "config.toml".into(),
+            "Fixture configuration".into(),
+        );
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        let mut render = |events| {
+            let result = context.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |context| app.render(context),
+            );
+            (result.platform_output.accesskit_update.unwrap(), app.tab)
+        };
+        let (mut tree, _) = render(vec![]);
+        for (index, name) in [
+            "System Diagnostics",
+            "Media Library",
+            "Whisper Configuration",
+            "Application Settings",
+            "Activity & Logs",
+            "Classification Review",
+            "PhotoPrism Integration",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let target = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.label() == Some(*name) && node.supports_action(Action::Click)
+                })
+                .unwrap_or_else(|| panic!("Missing accessible navigation control {name}"))
+                .0;
+            let action = |action| {
+                egui::Event::AccessKitActionRequest(ActionRequest {
+                    action,
+                    target,
+                    data: None,
+                })
+            };
+            let (next, tab) = if index % 2 == 0 {
+                render(vec![action(Action::Click)])
+            } else {
+                render(vec![action(Action::Focus)]);
+                render(vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }])
+            };
+            assert_eq!(tab, index, "{name}");
+            tree = next;
+        }
+    }
     #[test]
     fn renders_all_desktop_screens_without_network() {
         let mut app = App::empty(

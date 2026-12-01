@@ -471,6 +471,9 @@ pub fn classify(
 ) -> Result<Semantic> {
     let client = local_client()?;
     let model = &config.ollama_model;
+    if !model.is_empty() {
+        crate::whisper_worker::release()?;
+    }
     classify_with(srt, duration, model, sounds, cancel, progress, |prompt| {
         let tone_prompt;
         let prompt = if config.estimate_tone {

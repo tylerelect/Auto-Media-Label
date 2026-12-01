@@ -190,6 +190,7 @@ impl Drop for Server {
 }
 impl Server {
     fn start(model: &LocalModel, cancel: &AtomicBool) -> Result<Self> {
+        crate::whisper_worker::release()?;
         safety::check_cancel(cancel)?;
         ensure!(
             memory_available(cancel)?,

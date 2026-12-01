@@ -569,7 +569,15 @@ pub fn whisper_profile(c: &Config, cancel: &AtomicBool) -> Result<(Vec<String>, 
         safety::executable_hash(&c.whisper, cancel)? == executable,
         "Whisper executable changed during capability checks"
     );
-    let fp = safety::hash_bytes(&serde_json::to_vec(&(&a, &model, &vad, &v, &h))?);
+    let mut fp = safety::hash_bytes(&serde_json::to_vec(&(&a, &model, &vad, &v, &h))?);
+    if c.whisper_settings.processors == 1 {
+        if let Some(worker) = crate::whisper_worker::executable(&executable) {
+            fp = safety::hash_bytes(&serde_json::to_vec(&(
+                fp,
+                safety::hash_file(&worker, cancel)?,
+            ))?);
+        }
+    }
     Ok((a, fp, v))
 }
 pub fn gpu_confirmed(log: &str) -> bool {
@@ -682,6 +690,12 @@ pub fn transcripts(
         "Whisper multi-input mode requires a compatible single-processor profile"
     );
     let (mut args_out, fingerprint, version) = whisper_profile(c, cancel)?;
+    let worker_args = args_out.clone();
+    let worker = if c.whisper_settings.processors == 1 {
+        crate::whisper_worker::executable(&safety::executable_hash(&c.whisper, cancel)?)
+    } else {
+        None
+    };
     let mut results: Vec<_> = media.iter().map(|_| None).collect();
     let mut pending = Vec::new();
     for (index, &item) in media.iter().enumerate() {
@@ -726,42 +740,86 @@ pub fn transcripts(
         let mut observed = Vec::new();
         let mut active = (pending.len() == 1).then_some(0);
         progress(pending[0].index, 0., "Loading Whisper model");
-        let output = MediaSandbox {
-            outputs: &allowed.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
-            ..Default::default()
-        }
-        .run_guarded(
-            &c.whisper,
-            &args_out,
-            cancel,
-            Duration::from_secs(86400 * pending.len() as u64),
-            |line| {
-                if let Some(index) = markers.iter().position(|marker| line.contains(marker)) {
-                    observed.push(index);
-                    active = Some(index);
-                    progress(pending[index].index, 0., "Transcribing");
+        let mut retained = vec![false; media.len()];
+        let output = if let Some(exe) = worker {
+            let mut session = crate::whisper_worker::SESSION
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Whisper worker lock failed"))?;
+            let mut combined = String::new();
+            for (index, item) in pending.iter().enumerate() {
+                progress(item.index, 0., "Transcribing");
+                let (txt, srt, log, reused) = session.transcribe(
+                    crate::whisper_worker::Profile {
+                        exe: &exe,
+                        args: &worker_args,
+                        key: &fingerprint,
+                    },
+                    &item.wav,
+                    cancel,
+                    |fraction| progress(item.index, fraction, "Transcribing"),
+                    || safety::free(root, c.min_free_gib, 0).map(|_| ()),
+                )?;
+                ensure!(
+                    log.contains("whisper_print_timings")
+                        && !log.to_lowercase().contains("error:")
+                        && !log.to_lowercase().contains("failed to")
+                        && (!c.whisper_settings.gpu || gpu_confirmed(&log)),
+                    "Whisper backend or timing verification failed"
+                );
+                safety::write_new(&item.output.join("transcript.txt"), &txt)?;
+                safety::write_new(&item.output.join("transcript.srt"), &srt)?;
+                safety::write_new(&item.output.join("whisper.log"), log.as_bytes())?;
+                retained[item.index] = reused;
+                observed.push(index);
+                if combined.is_empty() {
+                    combined = log;
                 }
-                if let (Some(index), Some(fraction)) = (
-                    active,
-                    line.split("progress =")
-                        .nth(1)
-                        .and_then(|part| {
-                            part.trim().trim_end_matches('%').trim().parse::<f32>().ok()
-                        })
-                        .filter(|progress| progress.is_finite()),
-                ) {
-                    progress(
-                        pending[index].index,
-                        (fraction / 100.).clamp(0., 0.99),
-                        "Transcribing",
-                    );
-                }
-            },
-            || safety::free(root, c.min_free_gib, 0).map(|_| ()),
-        )?;
-        for item in &pending {
-            safety::write_new(&item.output.join("whisper.log"), output.stderr.as_bytes())?;
-        }
+            }
+            crate::process::Output {
+                stdout: String::new(),
+                stderr: combined,
+                truncated: false,
+            }
+        } else {
+            crate::whisper_worker::release()?;
+            let result = MediaSandbox {
+                outputs: &allowed.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+                ..Default::default()
+            }
+            .run_guarded(
+                &c.whisper,
+                &args_out,
+                cancel,
+                Duration::from_secs(86400 * pending.len() as u64),
+                |line| {
+                    if let Some(index) = markers.iter().position(|marker| line.contains(marker)) {
+                        observed.push(index);
+                        active = Some(index);
+                        progress(pending[index].index, 0., "Transcribing");
+                    }
+                    if let (Some(index), Some(fraction)) = (
+                        active,
+                        line.split("progress =")
+                            .nth(1)
+                            .and_then(|part| {
+                                part.trim().trim_end_matches('%').trim().parse::<f32>().ok()
+                            })
+                            .filter(|progress| progress.is_finite()),
+                    ) {
+                        progress(
+                            pending[index].index,
+                            (fraction / 100.).clamp(0., 0.99),
+                            "Transcribing",
+                        );
+                    }
+                },
+                || safety::free(root, c.min_free_gib, 0).map(|_| ()),
+            )?;
+            for item in &pending {
+                safety::write_new(&item.output.join("whisper.log"), result.stderr.as_bytes())?;
+            }
+            result
+        };
         let log = output.stderr.to_lowercase();
         ensure!(
             !log.contains("failed to") && !log.contains("error:"),
@@ -811,7 +869,7 @@ pub fn transcripts(
                     item.audio.artifact.duration,
                     &["transcript.txt", "transcript.srt", "whisper.log"],
                     json!({"version":version,"settings":c.whisper_settings,"cue_count":cues,
-                        "empty_requires_review":cues==0,"model_load_group_size":group_size}),
+                        "empty_requires_review":cues==0,"model_load_group_size":group_size,"retained_context":retained[item.index]}),
                     cancel,
                 )
             })();
@@ -1252,6 +1310,7 @@ pub fn benchmark(
         (1..=600).contains(&c.benchmark_seconds),
         "Benchmark length must be 1–600 seconds"
     );
+    crate::whisper_worker::release()?;
     let audio = latest(root, m, Stage::Audio, None, None, cancel)?
         .context("Benchmark requires a validated WAV")?;
     let seconds = audio.artifact.duration.min(c.benchmark_seconds as f64);

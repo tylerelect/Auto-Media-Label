@@ -2,7 +2,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -119,15 +119,9 @@ fn directory_at(parent: &File, component: &std::ffi::CStr) -> Result<File> {
 #[cfg(unix)]
 pub fn dir(root: &Path, rel: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::MetadataExt;
-    use std::os::{
-        fd::AsRawFd,
-        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
-    };
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
     safe_relative(rel)?;
-    let mut parent = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(root)?;
+    let mut parent = pinned_directory(root)?;
     let mut path = root.to_path_buf();
     for component in rel.components() {
         path.push(component.as_os_str());
@@ -220,21 +214,74 @@ pub fn new_media_run(root: &Path, kind: &str, media: &crate::webdav::Media) -> R
 }
 
 fn create_run(parent: &Path) -> Result<PathBuf> {
-    let p = parent.join(id());
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+    let name = id();
+    let (directory, leaf) = artifact_parent(&parent.join(&name))?;
+    use std::os::fd::AsRawFd;
+    if unsafe { libc::mkdirat(directory.as_raw_fd(), leaf.as_ptr(), 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
-    builder.create(&p)?;
-    Ok(p)
+    Ok(parent.join(name))
 }
+
+// Open each ancestor relative to the previous descriptor. A swapped symlink
+// cannot redirect the leaf operation after its parent has been opened.
+fn pinned_directory(path: &Path) -> Result<File> {
+    use std::os::unix::ffi::OsStrExt;
+    let absolute = if path.as_os_str().is_empty() {
+        std::env::current_dir()?
+    } else {
+        std::path::absolute(path)?
+    };
+    #[cfg(target_os = "macos")]
+    let absolute = ["tmp", "var", "etc"]
+        .iter()
+        .find_map(|alias| {
+            absolute
+                .strip_prefix(Path::new("/").join(alias))
+                .ok()
+                .map(|rest| Path::new("/private").join(alias).join(rest))
+        })
+        .unwrap_or(absolute);
+    let mut parent = File::open("/")?;
+    for component in absolute.components() {
+        match component {
+            Component::RootDir => continue,
+            Component::Normal(part) => {
+                let name = std::ffi::CString::new(part.as_bytes())?;
+                parent = directory_at(&parent, &name)?;
+            }
+            _ => bail!("Unsafe artifact path"),
+        }
+    }
+    Ok(parent)
+}
+
+fn artifact_parent(path: &Path) -> Result<(File, std::ffi::CString)> {
+    use std::os::unix::ffi::OsStrExt;
+    let parent = pinned_directory(path.parent().context("Missing artifact directory")?)?;
+    let leaf = path.file_name().context("Missing artifact filename")?;
+    Ok((parent, std::ffi::CString::new(leaf.as_bytes())?))
+}
+
+fn artifact_fd(path: &Path, flags: libc::c_int) -> Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let (parent, leaf) = artifact_parent(path)?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            leaf.as_ptr(),
+            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0o600 as libc::c_int,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
 pub fn create_new(p: &Path) -> Result<File> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(p)
+    artifact_fd(p, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
         .with_context(|| format!("Exclusive create {}", p.display()))
 }
 pub fn write_new(p: &Path, b: &[u8]) -> Result<()> {
@@ -247,14 +294,7 @@ pub fn json_new<T: Serialize>(p: &Path, v: &T) -> Result<()> {
     write_new(p, &serde_json::to_vec_pretty(v)?)
 }
 pub fn open_artifact(path: &Path) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
+    let file = artifact_fd(path, libc::O_RDONLY | libc::O_NONBLOCK)?;
     validate_artifact_file(&file)?;
     Ok(file)
 }
@@ -340,16 +380,7 @@ pub fn lock_root(root: &Path) -> Result<File> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .mode(0o600);
-    }
-    let f = options.open(&p)?;
+    let f = artifact_fd(&p, libc::O_RDWR | libc::O_CREAT | libc::O_NONBLOCK)?;
     validate_artifact_file(&f)?;
     f.try_lock_exclusive()
         .context("Another organizer job holds this output root; retry after it finishes")?;
@@ -359,6 +390,22 @@ pub fn lock_root(root: &Path) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refuses_linked_artifact_ancestors() {
+        let root = std::env::temp_dir().join(id());
+        fs::create_dir(&root).unwrap();
+        let real = root.join("real");
+        fs::create_dir(&real).unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        write_new(&real.join("existing"), b"original").unwrap();
+        assert!(open_artifact(&alias.join("existing")).is_err());
+        assert!(write_new(&alias.join("new"), b"new").is_err());
+        assert!(create_run(&alias).is_err());
+        assert!(lock_root(&alias).is_err());
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 1);
+    }
+
     #[test]
     fn no_clobber() {
         let p = std::env::temp_dir().join(id());

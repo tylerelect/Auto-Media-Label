@@ -135,7 +135,7 @@ impl MediaSandbox<'_> {
         )
     }
 
-    fn command(&self, exe: &str, args: &[String]) -> Result<Command> {
+    pub(crate) fn command(&self, exe: &str, args: &[String]) -> Result<Command> {
         ensure!(
             cfg!(target_os = "macos"),
             "Media tool sandbox requires macOS"

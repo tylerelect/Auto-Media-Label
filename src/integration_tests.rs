@@ -569,11 +569,14 @@ fn real_whisper_batch_matches_isolated_speech_followed_by_silence() {
     );
     assert!(pipeline::whisper_batch_supported(&config, &cancel).unwrap());
     let started = std::time::Instant::now();
+    crate::whisper_worker::FORCE_CLI.set(true);
     let mut isolated = Vec::new();
     for file in [&speech, &silence] {
         isolated
             .push(pipeline::transcript(&config, &root, file, true, &cancel, |_, _| {}).unwrap());
     }
+    crate::whisper_worker::FORCE_CLI.set(false);
+    *crate::whisper_worker::SESSION.lock().unwrap() = Default::default();
     let isolated_time = started.elapsed();
     let started = std::time::Instant::now();
     let pooled = pipeline::transcripts(
@@ -605,7 +608,13 @@ fn real_whisper_batch_matches_isolated_speech_followed_by_silence() {
     for (single, grouped) in isolated.iter().zip(&pooled) {
         pipeline::validate_saved(&root, grouped, &cancel).unwrap();
         assert_eq!(grouped.artifact.detail["model_load_group_size"], 2);
-        assert_eq!(single.artifact.fingerprint, grouped.artifact.fingerprint);
+        if crate::whisper_worker::executable(
+            &safety::executable_hash(&config.whisper, &cancel).unwrap(),
+        )
+        .is_none()
+        {
+            assert_eq!(single.artifact.fingerprint, grouped.artifact.fingerprint);
+        }
         assert_eq!(
             single.artifact.files["transcript.txt"],
             grouped.artifact.files["transcript.txt"]
@@ -628,6 +637,21 @@ fn real_whisper_batch_matches_isolated_speech_followed_by_silence() {
     .collect::<anyhow::Result<Vec<_>>>()
     .unwrap();
     assert!(reused.iter().zip(pooled).all(|(a, b)| a.path == b.path));
+    if crate::whisper_worker::executable(
+        &safety::executable_hash(&config.whisper, &cancel).unwrap(),
+    )
+    .is_some()
+    {
+        let next = pipeline::transcript(&config, &root, &speech, true, &cancel, |_, _| {}).unwrap();
+        assert_eq!(next.artifact.detail["retained_context"], true);
+        assert_eq!(
+            next.artifact.files["transcript.srt"],
+            isolated[0].artifact.files["transcript.srt"]
+        );
+        assert!(!fs::read_to_string(next.path.join("whisper.log"))
+            .unwrap()
+            .contains("loading model from"));
+    }
 }
 
 #[test]
