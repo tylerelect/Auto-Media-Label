@@ -1,4 +1,4 @@
-# PhotoPrism Organizer 0.3 — reliability and feature expansion
+# Media Label 0.3 — reliability and feature expansion
 
 macOS-first Rust/egui desktop application under development. Rust builds and synthetic integration tests now run on Apple Silicon. Production deployment still requires the safety and live-server checks listed below. This repository does not provide a signed installer.
 
@@ -99,7 +99,7 @@ output/
 
 ## macOS app bundle
 
-`./scripts/build-prod.sh` builds the standalone executable and `target/prod/PhotoPrism Organizer.app`. The bundle contains the native helper and the diagnostic WAV. For Finder launches, place a configured copy of `config.example.toml` at `~/Library/Application Support/PhotoPrism Organizer/config.toml`. An explicit config path overrides it.
+`./scripts/build-prod.sh` builds the standalone executable and `target/prod/Media Label.app`. The bundle contains the native helper and the diagnostic WAV. For Finder launches, place a configured copy of `config.example.toml` at `~/Library/Application Support/PhotoPrism Organizer/config.toml`. An explicit config path overrides it.
 
 ## Verification and next work
 
@@ -156,6 +156,6 @@ The development and production scripts build a persistent worker when the suppor
 
 The worker keeps one model for the active profile across files and jobs. It exits after 120 seconds without another request. Changing profiles replaces the worker on the next transcription. A benchmark or competing model inference releases the worker. Each recording gets separate TXT, SRT and log artifacts. The sandbox denies worker filesystem writes and network access. The Organizer validates and saves its outputs.
 
-For a release configured with your Apple credentials, run `scripts/sign-release.sh "target/prod/PhotoPrism Organizer.app"` with `DEVELOPER_ID_APPLICATION` and `NOTARY_PROFILE` set. This signs the bundle, submits it to Apple, staples the ticket and checks Gatekeeper. Local builds require no submission.
+For a release configured with your Apple credentials, run `scripts/sign-release.sh "target/prod/Media Label.app"` with `DEVELOPER_ID_APPLICATION` and `NOTARY_PROFILE` set. This signs the bundle, submits it to Apple, staples the ticket and checks Gatekeeper. Local builds require no submission.
 
 References: https://github.com/ggml-org/whisper.cpp/blob/master/examples/cli/README.md ; https://developer.apple.com/documentation/soundanalysis/ ; https://docs.photoprism.app/user-guide/sync/webdav/ ; https://docs.photoprism.app/developer-guide/api/search/ ; https://docs.photoprism.app/user-guide/search/filters/

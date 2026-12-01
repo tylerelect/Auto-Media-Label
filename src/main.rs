@@ -2203,6 +2203,7 @@ impl App {
         let diagnosing = busy && matches!(self.active_job, Job::Diagnose);
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
+                ui.strong("AutoMediaLabel");
                 ui.label(if diagnosing {
                     "Checking readiness"
                 } else if self.ready {
@@ -2792,7 +2793,7 @@ fn vision_settings_ui(ui: &mut egui::Ui, c: &mut Config) {
 
 fn main() -> eframe::Result<()> {
     eframe::run_native(
-        "PhotoPrism Organizer",
+        "Media Label",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default().with_inner_size([1250., 850.]),
             ..Default::default()

@@ -41,7 +41,7 @@ install -m 755 "$build_dir/diagnostics" "$dist/native/diagnostics"
 install -m 644 fixtures/silence.wav "$dist/fixtures/silence.wav"
 install -m 644 config.example.toml "$dist/config.example.toml"
 
-app="$dist/PhotoPrism Organizer.app"
+app="$dist/Media Label.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/native" "$app/Contents/Resources/fixtures"
 install -m 644 native/Info.plist "$app/Contents/Info.plist"
 install -m 755 "$dist/photoprism-organizer" "$app/Contents/MacOS/photoprism-organizer"
