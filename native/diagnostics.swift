@@ -13,7 +13,7 @@ final class Observer: NSObject, SNResultsObserving {
     var complete = false
     func request(_ request: SNRequest, didProduce result: SNResult) {
         guard let result = result as? SNClassificationResult else { return }
-        for label in result.classifications.prefix(5) {
+        for label in result.classifications.prefix(12) {
             let value: [String: Any] = ["start": CMTimeGetSeconds(result.timeRange.start), "duration": CMTimeGetSeconds(result.timeRange.duration), "label": label.identifier, "confidence": label.confidence]
             do { let data = try JSONSerialization.data(withJSONObject: value); FileHandle.standardOutput.write(data); FileHandle.standardOutput.write(Data([10])) }
             catch { self.error = error }
@@ -98,7 +98,12 @@ case "sound", "analyze":
         else {
             guard args.count == 2 else { fail("analyze requires WAV path") }
             let analyzer = try SNAudioFileAnalyzer(url: URL(fileURLWithPath: args[1])); let observer = Observer()
-            try analyzer.add(request, withObserver: observer); analyzer.analyze()
+            try analyzer.add(request, withObserver: observer)
+            let profile: [String: Any] = ["classifier": "version1", "window_seconds": CMTimeGetSeconds(request.windowDuration), "overlap_factor": request.overlapFactor, "labels": request.knownClassifications.sorted()]
+            let data = try JSONSerialization.data(withJSONObject: profile)
+            FileHandle.standardOutput.write(data)
+            FileHandle.standardOutput.write(Data([10]))
+            analyzer.analyze()
             if let error = observer.error { fail("SoundAnalysis: \(error)") }
             guard observer.complete else { fail("SoundAnalysis did not complete") }
             print("{\"completed\":true}")

@@ -65,7 +65,7 @@ pub fn run<F: FnMut(&str)>(
 ) -> Result<Output> {
     let mut cmd = Command::new(exe);
     cmd.args(args);
-    run_command(cmd, exe, cancel, timeout, on_line, || Ok(()))
+    run_command(cmd, exe, cancel, timeout, on_line, || Ok(()), None)
 }
 
 /// Media tools may only create or write the explicitly named new outputs.
@@ -104,6 +104,38 @@ impl MediaSandbox<'_> {
         on_line: F,
         guard: G,
     ) -> Result<Output> {
+        run_command(
+            self.command(exe, args)?,
+            exe,
+            cancel,
+            timeout,
+            on_line,
+            guard,
+            None,
+        )
+    }
+
+    pub fn stream_stdout(
+        &self,
+        exe: &str,
+        args: &[String],
+        cancel: &AtomicBool,
+        timeout: Duration,
+        sink: &mut dyn FnMut(&str) -> Result<()>,
+        guard: impl FnMut() -> Result<()>,
+    ) -> Result<Output> {
+        run_command(
+            self.command(exe, args)?,
+            exe,
+            cancel,
+            timeout,
+            |_| {},
+            guard,
+            Some(sink),
+        )
+    }
+
+    fn command(&self, exe: &str, args: &[String]) -> Result<Command> {
         ensure!(
             cfg!(target_os = "macos"),
             "Media tool sandbox requires macOS"
@@ -143,9 +175,11 @@ impl MediaSandbox<'_> {
             cmd.args(["-D", &definition]);
         }
         cmd.arg(crate::safety::resolve_executable(exe)?).args(args);
-        run_command(cmd, exe, cancel, timeout, on_line, guard)
+        Ok(cmd)
     }
 }
+type LineSink<'a> = &'a mut dyn FnMut(&str) -> Result<()>;
+
 fn run_command<F: FnMut(&str), G: FnMut() -> Result<()>>(
     mut cmd: Command,
     exe: &str,
@@ -153,6 +187,7 @@ fn run_command<F: FnMut(&str), G: FnMut() -> Result<()>>(
     timeout: Duration,
     mut on_line: F,
     mut guard: G,
+    mut stdout_sink: Option<LineSink<'_>>,
 ) -> Result<Output> {
     check_cancel(cancel)?;
     guard()?;
@@ -193,6 +228,11 @@ fn run_command<F: FnMut(&str), G: FnMut() -> Result<()>>(
     };
     let mut record = |line: Line, out: &mut Output| -> Result<()> {
         let (is_stdout, line) = line.map_err(anyhow::Error::msg)?;
+        if is_stdout {
+            if let Some(sink) = &mut stdout_sink {
+                return sink(&line);
+            }
+        }
         on_line(&line);
         let s = if is_stdout {
             &mut out.stdout

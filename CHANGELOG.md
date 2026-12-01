@@ -1,3 +1,11 @@
+# v0.3 review, batch recovery, and packaging
+
+- Stream validated sound detections and preserve the native classifier inventory, coverage, and configurable thresholds.
+- Keep timestamped annotation timelines and separate original and annotated subtitles. Add local review history and rejection.
+- Save new media runs in mirrored output folders and read existing hash-based versions.
+- Pause and resume durable batches, retry transient HTTP failures, and bound audio-only extraction concurrency.
+- Compare Whisper profiles on the same WAV prefix and package a macOS app bundle.
+
 # v0.3 vision and classification
 
 - Sample timestamped video frames through direct WebDAV or verified local inputs.

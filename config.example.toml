@@ -17,6 +17,7 @@ min_free_gib = 5
 auto_scan = false
 scan_minutes = 15
 auto_audio = false
+audio_workers = 1
 auto_transcribe = false
 auto_classify = false
 sound = true
@@ -24,10 +25,19 @@ auto_vision = false
 sf_source_folder = ""
 non_sf_source_folder = ""
 ollama_model = ""
+estimate_tone = false
 benchmark_seconds = 60
+benchmark_profile = ""
 api_base = ""
 api_keychain_service = "PhotoPrism Organizer API Read Token"
 api_originals_prefix = ""
+
+[sound_settings]
+onset = 0.65
+continuation = 0.50
+minimum_windows = 2
+minimum_seconds = 3.0
+merge_gap_seconds = 0.0
 
 [vision_model]
 # Optional. Supply all three paths for local multimodal review.

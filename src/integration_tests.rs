@@ -477,6 +477,23 @@ printf 'whisper_print_timings\n' >&2
             .path,
         saved.path
     );
+    let mut alternate = c.whisper_settings.clone();
+    alternate.beam = 3;
+    let profile = root.join("alternate.toml");
+    safety::write_new(&profile, toml::to_string(&alternate).unwrap().as_bytes()).unwrap();
+    c.benchmark_profile = profile.to_str().unwrap().into();
+    let benchmark = pipeline::benchmark(&c, &root, &media, &cancel, |_, _| {}).unwrap();
+    let comparison: serde_json::Value =
+        safety::read_json(&benchmark.join("comparison.json")).unwrap();
+    assert_eq!(
+        comparison["profiles"][0]["audio_id"],
+        comparison["profiles"][1]["audio_id"]
+    );
+    assert_eq!(comparison["profiles"][1]["settings"]["beam"], 3);
+    assert!(
+        benchmark.join("current/sample.srt").is_file()
+            && benchmark.join("alternate/sample.srt").is_file()
+    );
     // Only the synthetic executable is changed; committed output remains intact.
     std::fs::OpenOptions::new()
         .append(true)
@@ -874,6 +891,27 @@ fn review_exports_music_transcripts_from_existing_classifications() {
             fs::read(fresh.path.join("transcript-with-music.txt")).unwrap(),
             fs::read(exported.join("transcript-with-music.txt")).unwrap()
         );
+        let annotated = fs::read_to_string(fresh.path.join("transcript.annotated.srt")).unwrap();
+        assert!(annotated.contains("Mostly speech"));
+        assert!(annotated.contains("[music ends]"));
+        let timeline: serde_json::Value =
+            safety::read_json(&fresh.path.join("transcript.timeline.json")).unwrap();
+        assert_eq!(timeline["markers"][0]["at_ms"], 500);
+        assert_eq!(timeline["markers"][1]["at_ms"], 1500);
+        assert!(fresh.path.starts_with(root.join("metadata/by-source")));
+        crate::review::save(&root, &media, &fresh.artifact.id, "music", "", &cancel).unwrap();
+        crate::review::reject(
+            &root,
+            &media,
+            &fresh.artifact.id,
+            "needs listening",
+            &cancel,
+        )
+        .unwrap();
+        assert!(crate::review::latest(&root, &media, &cancel).is_err());
+        let evidence = crate::review::inspect(&root, &media, &cancel).unwrap();
+        assert_eq!(evidence.history.len(), 2);
+        assert!(!evidence.history[0].approved);
         assert_eq!(
             crate::review::export_music_transcript(&root, &media, &fresh.artifact.id, &cancel)
                 .unwrap(),
@@ -1091,4 +1129,29 @@ HTTPServer(('127.0.0.1', port), Handler).serve_forever()
     assert_eq!(fallback.artifact.detail["local_model_status"], "failed");
     assert_eq!(fallback.artifact.detail["frames_examined"], 6);
     pipeline::validate_saved(&stream_root, &fallback, &cancel).unwrap();
+}
+
+#[test]
+fn durable_batch_keeps_checkpoints_and_rejects_changed_sources() {
+    let root = output();
+    let config = Config::default();
+    let server = Server::new(vec![0; 16], "");
+    let mut media = server
+        .dav()
+        .scan(&AtomicBool::new(false), |_| {})
+        .unwrap()
+        .remove(0);
+    let batch =
+        crate::queue::Batch::schedule(&root, &config, true, &[pipeline::Stage::Audio], &[&media])
+            .unwrap();
+    let resumed = crate::queue::Batch::resume(&root, &config, &[media.clone()]).unwrap();
+    assert!(resumed.force());
+    assert_eq!(resumed.items().len(), 1);
+    assert_eq!(resumed.stages(), [pipeline::Stage::Audio]);
+    let old_revision = media.revision.clone();
+    media.revision = safety::hash_bytes(b"new revision");
+    assert!(crate::queue::Batch::resume(&root, &config, &[media.clone()]).is_err());
+    media.revision = old_revision;
+    batch.finish(&media).unwrap();
+    assert!(crate::queue::Batch::resume(&root, &config, &[media]).is_err());
 }

@@ -64,6 +64,16 @@ Analyze and classify each approved video first. Choose **Benchmark vision** with
 
 Run `python3 scripts/score-vision.py /absolute/path/to/manifest.json` to score an approved set. The manifest has a `clips` array. Each clip includes `id`, `expected` with `primary_category`, `sf_status`, and `tags`, and a `reports` array. Each report includes `candidate`, `condition` (`W0`, `W1`, or `W2`), and `path` to the saved benchmark JSON. Supply ground truth and arrange the Whisper workload separately for each condition. Reports describe process-cold runs with uncontrolled disk cache. Combined Apple Vision, Metal, and Whisper memory still requires platform measurement.
 
+## Review and recovery
+
+- Open **Classification Review** for suggested tags, structured sound intervals, raw observations, and searchable original or annotated subtitles.
+- Approve or reject locally. The library shows the latest decision for the current classification. Earlier records remain in review history. Optional apparent transcript tone uses cited words and stays local.
+- Sound profiles configure onset, continuation, sustained coverage, window count, and merge gaps. Very short recordings cap minimum coverage at half their duration. Confidence measures the classifier's evidence for a sound.
+- Annotated exports add sustained music and instrument sounds. `transcript.timeline.json` preserves event times that overlap speech or fall at the end.
+- Choose **Pause after current videos** or cancel mid-batch. **Resume batch** loads the latest unfinished batch with matching settings and source revisions.
+- Set one to four audio workers for audio-only batches. Inference runs serially. Audio extraction uses the first audio stream.
+- Set an optional **Alternate Whisper benchmark profile** to compare two profiles on the same WAV prefix. Provide a TOML file containing the settings from `[whisper_settings]` without that table header.
+
 ## Output layout
 
 ```
@@ -82,9 +92,13 @@ output/
   logs/<uuid>.json
 ```
 
-`source-key` is SHA-256 of source URL; original relative path remains in metadata. Physical human-readable mirrored folder layout is still pending. Unique run directories prevent collisions across names/revisions/settings. Invalid/partial outputs are retained. An artifact is only eligible for reuse when manifest identity and file hashes validate. Existing files are not intentionally overwritten, renamed or deleted. Lock files are opened without truncation. No cleanup action. A corrupt v0.2 snapshot is not silently migrated; use recovery scan to create a new v0.3 snapshot if needed. User has not deployed earlier versions.
+`source-key` is SHA-256 of source URL; original relative path remains in metadata. New media artifacts live under `<stage>/by-source/` with readable path components, collision suffixes, and unique run directories. Legacy hash-only artifacts remain readable. Unique run directories prevent collisions across names/revisions/settings. Invalid/partial outputs are retained. An artifact is only eligible for reuse when manifest identity and file hashes validate. Existing files are not intentionally overwritten, renamed or deleted. Lock files are opened without truncation. No cleanup action. A corrupt v0.2 snapshot is not silently migrated; use recovery scan to create a new v0.3 snapshot if needed. User has not deployed earlier versions.
 
 **Safety limits:** The macOS media sandbox uses the deprecated `/usr/bin/sandbox-exec`. If macOS removes it, media jobs fail until the launcher is replaced. FFmpeg, FFprobe, Whisper, and the native helper may write only their named new artifacts and cannot fork. Direct FFmpeg streaming permits outbound connections only to its loopback port. This is a child-process policy with filesystem write restrictions. Keep the app and credentials on a trusted Mac and use a dedicated output directory. Concurrent path replacement by a process running as the same user remains a risk. Free-space monitoring does not reserve storage. Network reads can delay cancellation.
+
+## macOS app bundle
+
+`./scripts/build-prod.sh` builds the standalone executable and `target/prod/PhotoPrism Organizer.app`. The bundle contains the native helper and the diagnostic WAV. For Finder launches, place a configured copy of `config.example.toml` at `~/Library/Application Support/PhotoPrism Organizer/config.toml`. An explicit config path overrides it.
 
 ## Verification and next work
 

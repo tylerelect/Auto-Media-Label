@@ -154,6 +154,83 @@ pub fn annotate(
     Ok(Some((txt, srt)))
 }
 
+#[derive(serde::Serialize)]
+pub struct Marker {
+    pub at_ms: u64,
+    pub label: &'static str,
+}
+
+pub fn annotate_events(
+    txt: &str,
+    srt: &str,
+    seconds: f64,
+    mut markers: Vec<Marker>,
+) -> Result<(String, String, Vec<Marker>)> {
+    let mut speech = cues(srt, seconds)?;
+    validate_text(txt, &speech)?;
+    let end_ms = (seconds * 1000.).round() as u64;
+    ensure!(
+        markers.iter().all(|marker| marker.at_ms <= end_ms),
+        "Sound marker outside audio"
+    );
+    markers.sort_by_key(|marker| (marker.at_ms, marker.label));
+    markers.dedup_by_key(|marker| (marker.at_ms, marker.label));
+    let mut standalone = Vec::new();
+    let mut in_speech = vec![Vec::new(); speech.len()];
+    let mut index = 0;
+    while index < markers.len() {
+        let at = markers[index].at_ms;
+        let next = index + markers[index..].partition_point(|marker| marker.at_ms == at);
+        let text = markers[index..next]
+            .iter()
+            .map(|marker| marker.label)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let speech_index = speech.partition_point(|cue| cue.end <= at);
+        if let Some(cue) = speech.get(speech_index).filter(|cue| cue.start <= at) {
+            in_speech[speech_index].push((at == cue.start, text));
+        } else {
+            let next_speech = speech
+                .get(speech_index)
+                .map_or(end_ms, |cue| cue.start.min(end_ms));
+            let next_marker = markers.get(next).map_or(end_ms, |marker| marker.at_ms);
+            let end = next_speech.min(next_marker).min(at.saturating_add(1_000));
+            if at < end {
+                standalone.push(Cue {
+                    start: at,
+                    end,
+                    text,
+                });
+            }
+        }
+        index = next;
+    }
+    for (cue, entries) in speech.iter_mut().zip(in_speech) {
+        let (head, tail): (Vec<_>, Vec<_>) = entries.into_iter().partition(|(first, _)| *first);
+        let mut lines: Vec<_> = head.into_iter().map(|(_, text)| text).collect();
+        lines.push(std::mem::take(&mut cue.text));
+        lines.extend(tail.into_iter().map(|(_, text)| text));
+        cue.text = lines.join("\n");
+    }
+    speech.extend(standalone);
+    speech.sort_by_key(|cue| (cue.start, cue.end));
+    let mut text = String::new();
+    let mut subtitles = String::new();
+    for (index, cue) in speech.iter().enumerate() {
+        writeln!(text, "{}", cue.text)?;
+        writeln!(
+            subtitles,
+            "{}\n{} --> {}\n{}\n",
+            index + 1,
+            render_time(cue.start),
+            render_time(cue.end),
+            cue.text
+        )?;
+    }
+    validate(&text, &subtitles, seconds)?;
+    Ok((text, subtitles, markers))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

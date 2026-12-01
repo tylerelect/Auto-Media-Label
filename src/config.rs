@@ -33,15 +33,19 @@ pub struct Config {
     pub auto_scan: bool,
     pub scan_minutes: u64,
     pub auto_audio: bool,
+    pub audio_workers: usize,
     pub auto_transcribe: bool,
     pub auto_classify: bool,
     pub sound: bool,
+    pub sound_settings: SoundSettings,
     pub auto_vision: bool,
     pub vision_model: VisionModel,
     pub sf_source_folder: String,
     pub non_sf_source_folder: String,
     pub ollama_model: String,
+    pub estimate_tone: bool,
     pub benchmark_seconds: u32,
+    pub benchmark_profile: String,
     pub api_base: String,
     pub api_keychain_service: String,
     pub api_originals_prefix: String,
@@ -67,15 +71,19 @@ impl Default for Config {
             auto_scan: false,
             scan_minutes: 15,
             auto_audio: false,
+            audio_workers: 1,
             auto_transcribe: false,
             auto_classify: false,
             sound: true,
+            sound_settings: SoundSettings::default(),
             auto_vision: false,
             vision_model: VisionModel::default(),
             sf_source_folder: String::new(),
             non_sf_source_folder: String::new(),
             ollama_model: String::new(),
+            estimate_tone: false,
             benchmark_seconds: 60,
+            benchmark_profile: String::new(),
             api_base: String::new(),
             api_keychain_service: "PhotoPrism Organizer API Read Token".into(),
             api_originals_prefix: String::new(),
@@ -83,6 +91,40 @@ impl Default for Config {
         }
     }
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundSettings {
+    pub onset: f64,
+    pub continuation: f64,
+    pub minimum_windows: usize,
+    pub minimum_seconds: f64,
+    pub merge_gap_seconds: f64,
+}
+impl Default for SoundSettings {
+    fn default() -> Self {
+        Self {
+            onset: 0.65,
+            continuation: 0.50,
+            minimum_windows: 2,
+            minimum_seconds: 3.,
+            merge_gap_seconds: 0.,
+        }
+    }
+}
+impl SoundSettings {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&self.onset) && (0.0..=self.onset).contains(&self.continuation),
+            "Sound confidence must satisfy 0 ≤ continuation ≤ onset ≤ 1"
+        );
+        anyhow::ensure!((2..=50).contains(&self.minimum_windows)
+            && (0.1..=120.).contains(&self.minimum_seconds)
+            && (0.0..=5.0).contains(&self.merge_gap_seconds),
+            "Sound analysis requires 2–50 windows, 0.1–120 seconds of coverage, and a gap of 0–5 seconds");
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VisionModel {

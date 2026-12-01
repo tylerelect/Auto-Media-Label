@@ -50,6 +50,10 @@ pub fn resolve_executable(exe: &str) -> Result<PathBuf> {
         path.to_path_buf()
     } else {
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .chain([
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ])
             .map(|dir| dir.join(exe))
             .find(|p| {
                 let Ok(meta) = fs::metadata(p) else {
@@ -95,28 +99,127 @@ pub fn safe_relative(p: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub fn dir(root: &Path, rel: &Path) -> Result<PathBuf> {
-    safe_relative(rel)?;
-    let mut p = root.to_path_buf();
-    for c in rel.components() {
-        p.push(c.as_os_str());
-        match fs::create_dir(&p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        };
-        let m = fs::symlink_metadata(&p)?;
-        ensure!(
-            m.is_dir() && !m.file_type().is_symlink(),
-            "Unsafe output directory: {}",
-            p.display()
-        );
+#[cfg(unix)]
+fn directory_at(parent: &File, component: &std::ffi::CStr) -> Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // The parent descriptor stays pinned even if somebody replaces its name.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            component.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
-    ensure!(p.canonicalize()?.starts_with(root), "Output escaped root");
-    Ok(p)
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
+
+#[cfg(unix)]
+pub fn dir(root: &Path, rel: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    };
+    safe_relative(rel)?;
+    let mut parent = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)?;
+    let mut path = root.to_path_buf();
+    for component in rel.components() {
+        path.push(component.as_os_str());
+        let name = std::ffi::CString::new(component.as_os_str().as_bytes())?;
+        let result = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error).with_context(|| format!("Create {}", path.display()));
+            }
+        }
+        parent = directory_at(&parent, &name)
+            .with_context(|| format!("Unsafe output directory: {}", path.display()))?;
+    }
+    let pinned = parent.metadata()?;
+    let named = fs::symlink_metadata(&path)?;
+    ensure!(
+        named.dev() == pinned.dev()
+            && named.ino() == pinned.ino()
+            && path.canonicalize()?.starts_with(root),
+        "Output directory changed"
+    );
+    Ok(path)
+}
+
+#[cfg(not(unix))]
+pub fn dir(_root: &Path, _rel: &Path) -> Result<PathBuf> {
+    bail!("Safe output creation requires Unix directory descriptors")
+}
+
 pub fn new_run(root: &Path, kind: &str, key: &str) -> Result<PathBuf> {
     let parent = dir(root, &PathBuf::from(kind).join(key))?;
+    create_run(&parent)
+}
+
+pub fn mirrored_parent(kind: &str, media: &crate::webdav::Media) -> Result<PathBuf> {
+    validate_media(media)?;
+    let mut path = PathBuf::from(kind).join("by-source");
+    for component in media.relative.split('/') {
+        let readable: String = component
+            .chars()
+            .take(64)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let readable = readable.trim_matches(['.', ' ']);
+        path.push(format!(
+            "{}~{}",
+            if readable.is_empty() {
+                "media"
+            } else {
+                readable
+            },
+            &hash_bytes(component.as_bytes())[..12]
+        ));
+    }
+    path.push(&media.key);
+    Ok(path)
+}
+
+pub fn existing_dir(root: &Path, relative: &Path) -> Result<Option<PathBuf>> {
+    safe_relative(relative)?;
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        path.push(component.as_os_str());
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => ensure!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "Unsafe directory: {}",
+                path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    ensure!(
+        path.canonicalize()?.starts_with(root),
+        "Directory escaped output root"
+    );
+    Ok(Some(path))
+}
+
+pub fn new_media_run(root: &Path, kind: &str, media: &crate::webdav::Media) -> Result<PathBuf> {
+    create_run(&dir(root, &mirrored_parent(kind, media)?)?)
+}
+
+fn create_run(parent: &Path) -> Result<PathBuf> {
     let p = parent.join(id());
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]

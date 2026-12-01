@@ -25,5 +25,15 @@ install -m 755 "$build_dir/diagnostics" "$dist/native/diagnostics"
 install -m 644 fixtures/silence.wav "$dist/fixtures/silence.wav"
 install -m 644 config.example.toml "$dist/config.example.toml"
 
+app="$dist/PhotoPrism Organizer.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/native" "$app/Contents/Resources/fixtures"
+install -m 644 native/Info.plist "$app/Contents/Info.plist"
+install -m 755 "$dist/photoprism-organizer" "$app/Contents/MacOS/photoprism-organizer"
+install -m 755 "$dist/native/diagnostics" "$app/Contents/Resources/native/diagnostics"
+install -m 644 "$dist/fixtures/silence.wav" "$app/Contents/Resources/fixtures/silence.wav"
+install -m 644 config.example.toml "$app/Contents/Resources/config.example.toml"
+plutil -lint "$app/Contents/Info.plist"
+
+printf 'macOS bundle: %s\n' "$app"
 printf 'Production build: %s\n' "$dist"
 printf 'Run from that directory: ./photoprism-organizer /absolute/path/to/config.toml\n'

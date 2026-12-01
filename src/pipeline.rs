@@ -31,7 +31,8 @@ pub struct Saved {
     pub path: PathBuf,
     pub artifact: Artifact,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Stage {
     Audio,
     Transcript,
@@ -56,41 +57,34 @@ fn args(items: &[&str]) -> Vec<String> {
 }
 pub fn artifacts(root: &Path, m: &Media, stage: Stage) -> Result<Vec<Saved>> {
     safety::validate_media(m)?;
-    let stage_dir = root.join(stage.folder());
-    if stage_dir.exists() {
-        ensure!(
-            !fs::symlink_metadata(&stage_dir)?.file_type().is_symlink(),
-            "Unsafe artifact stage directory"
-        );
-    }
-    let p = stage_dir.join(&m.key);
-    if !p.exists() {
-        return Ok(vec![]);
-    }
-    ensure!(
-        !fs::symlink_metadata(&p)?.file_type().is_symlink() && p.canonicalize()?.starts_with(root),
-        "Unsafe artifact directory"
-    );
-    let mut out = vec![];
-    for e in fs::read_dir(p)? {
-        let e = e?;
-        if !e.file_type()?.is_dir() {
+    let mut out = Vec::new();
+    for relative in [
+        Path::new(stage.folder()).join(&m.key),
+        safety::mirrored_parent(stage.folder(), m)?,
+    ] {
+        let Some(p) = safety::existing_dir(root, &relative)? else {
             continue;
-        }
-        let f = e.path().join("manifest.json");
-        if !f.is_file() {
-            continue;
-        }
-        if let Ok(a) = safety::read_json::<Artifact>(&f) {
-            if a.key == m.key
-                && a.revision == m.revision
-                && a.stage == stage.folder()
-                && e.file_name().to_string_lossy() == a.id
-            {
-                out.push(Saved {
-                    path: e.path(),
-                    artifact: a,
-                });
+        };
+        for e in fs::read_dir(p)? {
+            let e = e?;
+            if !e.file_type()?.is_dir() {
+                continue;
+            }
+            let f = e.path().join("manifest.json");
+            if !f.is_file() {
+                continue;
+            }
+            if let Ok(a) = safety::read_json::<Artifact>(&f) {
+                if a.key == m.key
+                    && a.revision == m.revision
+                    && a.stage == stage.folder()
+                    && e.file_name().to_string_lossy() == a.id
+                {
+                    out.push(Saved {
+                        path: e.path(),
+                        artifact: a,
+                    });
+                }
             }
         }
     }
@@ -354,7 +348,7 @@ pub fn audio(
             }
         }
     }
-    let path = safety::new_run(root, "audio", &m.key)?;
+    let path = safety::new_media_run(root, "audio", m)?;
     let bridge = if c.direct_stream {
         Some(crate::stream::Bridge::start(dav, m, cancel.clone())?)
     } else {
@@ -636,7 +630,7 @@ pub fn transcript(
         }
     }
     safety::free(root, c.min_free_gib, 0)?;
-    let p = safety::new_run(root, "transcripts", &m.key)?;
+    let p = safety::new_media_run(root, "transcripts", m)?;
     let wav = string(&audio.path.join("audio.wav"))?;
     let base = string(&p.join("transcript"))?;
     for n in ["transcript.txt", "transcript.srt"] {
@@ -720,6 +714,7 @@ pub fn transcript(
     )
 }
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SoundEvent {
     pub start: f64,
     pub duration: f64,
@@ -799,7 +794,7 @@ pub struct Tag {
     pub confidence: Option<f64>,
     pub evidence: String,
 }
-fn ollama_digest(c: &Config) -> Result<String> {
+pub(crate) fn ollama_digest(c: &Config) -> Result<String> {
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -823,6 +818,31 @@ fn ollama_digest(c: &Config) -> Result<String> {
     ensure!(!digest.is_empty(), "Empty model digest");
     Ok(digest.into())
 }
+fn sound_markers(sounds: &[crate::classification::Sound]) -> Vec<crate::subtitles::Marker> {
+    let mut markers = Vec::new();
+    for sound in sounds {
+        let (onset, end) = match sound.label.as_str() {
+            "music" => ("[music]", "[music ends]"),
+            "piano" => ("[piano sound]", "[piano sound ends]"),
+            "electric_piano" => ("[electric piano sound]", "[electric piano sound ends]"),
+            "organ" => ("[organ sound]", "[organ sound ends]"),
+            "electronic_organ" => ("[electronic organ sound]", "[electronic organ sound ends]"),
+            _ => continue,
+        };
+        for interval in &sound.sustained {
+            markers.push(crate::subtitles::Marker {
+                at_ms: (interval.start * 1000.).round() as u64,
+                label: onset,
+            });
+            markers.push(crate::subtitles::Marker {
+                at_ms: (interval.end * 1000.).round() as u64,
+                label: end,
+            });
+        }
+    }
+    markers
+}
+
 pub fn classify(
     c: &Config,
     root: &Path,
@@ -844,6 +864,9 @@ pub fn classify(
         .artifact
         .duration;
     let sound_enabled = c.sound && audio.is_some();
+    if sound_enabled {
+        c.sound_settings.validate()?;
+    }
     let tr = match &audio {
         Some(audio) => latest(
             root,
@@ -883,20 +906,23 @@ pub fn classify(
     } else {
         String::new()
     };
-    let model_digest = if use_ollama {
-        ollama_digest(c)?
-    } else {
-        String::new()
-    };
+    let model_lookup = use_ollama.then(|| ollama_digest(c)).transpose();
+    let model_digest = model_lookup
+        .as_ref()
+        .ok()
+        .and_then(|result| result.as_deref())
+        .unwrap_or("");
     let fp = safety::hash_bytes(&serde_json::to_vec(&(
         sound_enabled,
         &c.ollama_model,
         &helper_hash,
         &model_digest,
         vision.as_ref().map(|v| &v.artifact.id),
-        "classification-v4",
+        &c.sound_settings,
+        c.estimate_tone,
+        "classification-v7",
     ))?);
-    if !force {
+    if !force && model_lookup.is_ok() {
         if let Some(s) = latest(
             root,
             m,
@@ -905,65 +931,33 @@ pub fn classify(
             Some(&fp),
             cancel,
         )? {
-            return Ok(s);
+            if s.artifact.detail["semantic_status"] != "unavailable" {
+                return Ok(s);
+            }
         }
     }
-    let p = safety::new_run(root, "metadata", &m.key)?;
-    let mut events: Vec<SoundEvent> = vec![];
-    if sound_enabled {
+    let p = safety::new_media_run(root, "metadata", m)?;
+    let (coverage, sounds) = if sound_enabled {
         progress(0.15, "Running SoundAnalysis");
         let mut last_progress = 0.15;
         let sound_progress_span = if !use_ollama { 0.75 } else { 0.49 };
-        let out = MediaSandbox::default().run_guarded(
-            &c.native_helper,
-            &args(&[
-                "analyze",
-                &string(
-                    &audio
-                        .as_ref()
-                        .context("No validated audio")?
-                        .path
-                        .join("audio.wav"),
-                )?,
-            ]),
-            cancel,
-            Duration::from_secs(86400),
-            |line| {
-                if let Ok(event) = serde_json::from_str::<SoundEvent>(line) {
-                    let fraction = ((event.start + event.duration) / duration).clamp(0., 1.);
-                    let next = 0.15 + sound_progress_span * fraction as f32;
-                    if next - last_progress >= 0.01 {
-                        last_progress = next;
-                        progress(next, "Analyzing sound and music");
-                    }
+        let wav = audio
+            .as_ref()
+            .context("No validated audio")?
+            .path
+            .join("audio.wav");
+        let (coverage, sounds) =
+            crate::sound::analyze(c, root, &p, &wav, duration, cancel, |fraction| {
+                let next = 0.15 + sound_progress_span * fraction;
+                if next - last_progress >= 0.01 {
+                    last_progress = next;
+                    progress(next, "Analyzing sound and music");
                 }
-            },
-            || Ok(()),
-        )?;
-        safety::write_new(&p.join("sound-events.jsonl"), out.stdout.as_bytes())?;
-        let mut completed = false;
-        for l in out.stdout.lines() {
-            if l == "{\"completed\":true}" {
-                completed = true;
-                continue;
-            }
-            ensure!(!completed, "SoundAnalysis data after completion");
-            let e: SoundEvent = serde_json::from_str(l)?;
-            ensure!(
-                e.start.is_finite()
-                    && e.start >= 0.
-                    && e.duration.is_finite()
-                    && e.duration > 0.
-                    && e.start + e.duration <= duration + 3.
-                    && (0.0..=1.0).contains(&e.confidence)
-                    && !e.label.is_empty(),
-                "Invalid SoundAnalysis event"
-            );
-            events.push(e);
-        }
-        ensure!(completed, "SoundAnalysis completion marker missing");
-    }
-    let sounds = crate::classification::aggregate(&events, duration);
+            })?;
+        (Some(coverage), sounds)
+    } else {
+        (None, Vec::new())
+    };
     let mut tags: Vec<Tag> = sounds
         .iter()
         .filter(|sound| !sound.sustained.is_empty())
@@ -984,15 +978,33 @@ pub fn classify(
     } else {
         None
     };
-    let semantic = crate::classification::classify(
-        srt.as_deref(),
-        duration,
-        if use_ollama { &c.ollama_model } else { "" },
-        &sounds,
-        cancel,
-        |fraction| progress(0.65 + 0.25 * fraction, "Classifying recording"),
-    )?;
+    let semantic = match model_lookup.as_ref() {
+        Ok(_) => crate::classification::classify(
+            srt.as_deref(),
+            duration,
+            c,
+            &sounds,
+            cancel,
+            |fraction| progress(0.65 + 0.25 * fraction, "Classifying recording"),
+        ),
+        Err(error) => Err(anyhow::anyhow!("{error:#}")),
+    };
+    safety::check_cancel(cancel)?;
+    let semantic = match semantic {
+        Ok(result) => result,
+        Err(error) if sound_enabled || vision.is_some() => crate::classification::Semantic {
+            status: "unavailable".into(),
+            category: "Unknown".into(),
+            chunks_completed: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            issue: Some(format!("{error:#}")),
+            evidence: Vec::new(),
+        },
+        Err(error) => return Err(error),
+    };
     let primary_category = crate::classification::fuse_topic(&semantic, &visual);
+    let apparent_tone = crate::classification::apparent_tone(&semantic);
     tags.extend(crate::classification::signal_tags(&sounds, &visual));
     for evidence in &semantic.evidence {
         for label in &evidence.tags {
@@ -1011,15 +1023,31 @@ pub fn classify(
     if sound_enabled {
         safety::json_new(
             &p.join("sound-summary.json"),
-            &json!({"schema_version":1,"source":m,"engine":"Apple SoundAnalysis","helper_sha256":helper_hash,"duration":duration,"sounds":sounds}),
+            &json!({"schema_version":2,"settings":c.sound_settings,"coverage":coverage,"source":m,"engine":"Apple SoundAnalysis","helper_sha256":helper_hash,"duration":duration,"sounds":sounds}),
         )?;
     }
     safety::check_cancel(cancel)?;
-    let music = sound_enabled.then(|| music_windows(&events, duration));
-    let assessment = crate::classification::assessment(&tags, &visual, sound_enabled);
+    let music = sound_enabled.then(|| {
+        sounds
+            .iter()
+            .filter(|sound| sound.label == "music")
+            .flat_map(|sound| &sound.sustained)
+            .map(|interval| MusicWindow {
+                start: interval.start,
+                end: interval.end,
+                peak_confidence: interval.peak_confidence,
+                evidence_count: interval.distinct_windows,
+            })
+            .collect::<Vec<_>>()
+    });
+    let event_count = coverage.as_ref().map_or(0, |coverage| coverage.event_count);
+    let audio_assessed = coverage
+        .as_ref()
+        .is_some_and(|coverage| coverage.analyzed_seconds > 0.);
+    let assessment = crate::classification::assessment(&tags, &visual, audio_assessed);
     safety::json_new(
         &p.join("classification.json"),
-        &json!({"media":m,"tags":tags,"event_count":events.len(),"music_windows":music,"schema_version":2,"primary_category":primary_category,"semantic":semantic,"audio_engine":if sound_enabled {"complete"} else {"disabled"},"tag_assessment":assessment,"vision_engine":if vision.is_some() {"complete"} else {"not_assessed"},"visual":visual,"sf_status":visual.sf_status,"vision_id":vision.as_ref().map(|v| &v.artifact.id),"model_digest":model_digest,"audio_id":audio.as_ref().map(|a| &a.artifact.id),"transcript_id":tr.as_ref().map(|t| &t.artifact.id),"review_required":true}),
+        &json!({"media":m,"tags":tags,"event_count":event_count,"music_windows":music,"schema_version":2,"primary_category":primary_category,"apparent_transcript_tone":apparent_tone,"semantic":semantic,"audio_engine":if audio_assessed {"complete"} else if sound_enabled {"no_windows"} else {"disabled"},"tag_assessment":assessment,"vision_engine":if vision.is_some() {"complete"} else {"not_assessed"},"visual":visual,"sf_status":visual.sf_status,"vision_id":vision.as_ref().map(|v| &v.artifact.id),"model_digest":model_digest,"audio_id":audio.as_ref().map(|a| &a.artifact.id),"transcript_id":tr.as_ref().map(|t| &t.artifact.id),"review_required":true}),
     )?;
     if let Some(audio) = &audio {
         validate_saved(root, audio, cancel)?;
@@ -1036,7 +1064,7 @@ pub fn classify(
             "SoundAnalysis helper changed"
         );
     }
-    if use_ollama {
+    if use_ollama && semantic.issue.is_none() {
         ensure!(
             ollama_digest(c)? == model_digest,
             "Ollama model changed during classification"
@@ -1046,9 +1074,33 @@ pub fn classify(
     if sound_enabled {
         names.extend(["sound-events.jsonl", "sound-summary.json"]);
     }
-    if let (Some(transcript), Some(windows)) = (&tr, &music) {
-        if write_music_transcript(&p, transcript, windows)? {
-            names.extend(MUSIC_TRANSCRIPT_FILES);
+    if let Some(transcript) = &tr {
+        if let Some(windows) = &music {
+            if write_music_transcript(&p, transcript, windows)? {
+                names.extend(MUSIC_TRANSCRIPT_FILES);
+            }
+        }
+        let markers = sound_markers(&sounds);
+        if !markers.is_empty() {
+            let txt = std::io::read_to_string(safety::open_artifact(
+                &transcript.path.join("transcript.txt"),
+            )?)?;
+            let srt = std::io::read_to_string(safety::open_artifact(
+                &transcript.path.join("transcript.srt"),
+            )?)?;
+            let (text, subtitles, timeline) =
+                crate::subtitles::annotate_events(&txt, &srt, duration, markers)?;
+            safety::write_new(&p.join("transcript.annotated.txt"), text.as_bytes())?;
+            safety::write_new(&p.join("transcript.annotated.srt"), subtitles.as_bytes())?;
+            safety::json_new(
+                &p.join("transcript.timeline.json"),
+                &json!({"transcript_id":transcript.artifact.id,"timestamps":"sound window boundaries","markers":timeline}),
+            )?;
+            names.extend([
+                "transcript.annotated.txt",
+                "transcript.annotated.srt",
+                "transcript.timeline.json",
+            ]);
         }
     }
     commit(
@@ -1092,11 +1144,69 @@ pub fn benchmark(
     );
     let audio = latest(root, m, Stage::Audio, None, None, cancel)?
         .context("Benchmark requires a validated WAV")?;
-    let (mut a, fp, version) = whisper_profile(c, cancel)?;
     let seconds = audio.artifact.duration.min(c.benchmark_seconds as f64);
-    let ms = (seconds * 1000.).ceil() as u64;
     safety::free(root, c.min_free_gib, 0)?;
-    let p = safety::new_run(root, "benchmarks", &m.key)?;
+    let directory = safety::new_media_run(root, "benchmarks", m)?;
+    let mut profiles = vec![("current", c.clone())];
+    if !c.benchmark_profile.is_empty() {
+        let path = Path::new(&c.benchmark_profile);
+        ensure!(
+            path.is_absolute(),
+            "Benchmark profile path must be absolute"
+        );
+        let mut alternate = c.clone();
+        let content = fs::read_to_string(path)?;
+        let settings: toml::Table = toml::from_str(&content)?;
+        ensure!(
+            settings
+                .get("model")
+                .and_then(toml::Value::as_str)
+                .is_some(),
+            "Alternate Whisper profile requires an explicit model path"
+        );
+        alternate.whisper_settings = toml::from_str(&content)
+            .context("Benchmark profile must be a TOML file with Whisper settings")?;
+        profiles.push(("alternate", alternate));
+    }
+    let count = profiles.len();
+    let mut reports = Vec::new();
+    for (index, (name, config)) in profiles.into_iter().enumerate() {
+        let folder = if count == 1 {
+            directory.clone()
+        } else {
+            safety::dir(&directory, Path::new(name))?
+        };
+        let report = benchmark_profile(
+            &config,
+            root,
+            &folder,
+            &audio,
+            seconds,
+            cancel,
+            |n, label| {
+                progress((index as f32 + n) / count as f32, label);
+            },
+        )?;
+        reports.push(report);
+    }
+    safety::json_new(
+        &directory.join("comparison.json"),
+        &json!({"media":m,"audio_id":audio.artifact.id,"audio_seconds":seconds,"profiles":reports}),
+    )?;
+    Ok(directory)
+}
+
+fn benchmark_profile(
+    c: &Config,
+    root: &Path,
+    p: &Path,
+    audio: &Saved,
+    seconds: f64,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(f32, &str),
+) -> Result<Value> {
+    let (mut a, fp, version) = whisper_profile(c, cancel)?;
+    let ms = (seconds * 1000.).ceil() as u64;
     let base = string(&p.join("sample"))?;
     let wav = string(&audio.path.join("audio.wav"))?;
     a.extend(args(&[
@@ -1161,7 +1271,7 @@ pub fn benchmark(
     let txt = fs::read_to_string(p.join("sample.txt"))?;
     let srt = fs::read_to_string(p.join("sample.srt"))?;
     let cues = validate_srt(&txt, &srt, seconds)?;
-    validate_saved(root, &audio, cancel)?;
+    validate_saved(root, audio, cancel)?;
     ensure!(
         whisper_profile(c, cancel)?.1 == fp,
         "Model or settings changed during benchmark"
@@ -1180,12 +1290,14 @@ pub fn benchmark(
             safety::hash_file(&p.join("whisper.log"), cancel)?,
         ),
     ];
-    safety::json_new(
-        &p.join("benchmark.json"),
-        &json!({"media":m,"audio_id":audio.artifact.id,"profile":fp,"version":version,"settings":c.whisper_settings,"audio_seconds":seconds,"wall_seconds_including_model_load":elapsed,"real_time_factor":elapsed/seconds,"cue_count":cues,"empty_requires_review":cues==0,"files":hashes,"not_full_transcript":true}),
-    )?;
+    let report = json!({
+        "audio_id":audio.artifact.id,"profile":fp,"version":version,"settings":c.whisper_settings,
+        "audio_seconds":seconds,"wall_seconds_including_model_load":elapsed,"real_time_factor":elapsed/seconds,
+        "cue_count":cues,"empty_requires_review":cues==0,"files":hashes,"not_full_transcript":true
+    });
+    safety::json_new(&p.join("benchmark.json"), &report)?;
     progress(1., "Benchmark validated");
-    Ok(p)
+    Ok(report)
 }
 #[cfg(test)]
 mod edge_tests {

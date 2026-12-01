@@ -8,7 +8,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
@@ -21,7 +21,13 @@ pub struct Review {
     pub category: Option<String>,
     pub labels: Vec<String>,
     pub note: String,
+    #[serde(default = "default_approval")]
+    pub approved: bool,
 }
+fn default_approval() -> bool {
+    true
+}
+
 fn current_classification(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Saved> {
     let audio = pipeline::artifacts(root, m, Stage::Audio)?.pop();
     let vision = pipeline::artifacts(root, m, Stage::Vision)?.pop();
@@ -77,11 +83,28 @@ pub struct ClassificationReview {
     pub music: Option<Vec<MusicWindow>>,
     pub category: String,
     pub semantic_status: String,
+    pub semantic_issue: Option<String>,
+    pub apparent_tone: Option<String>,
     pub sf_status: Option<bool>,
     pub sf_basis: Option<String>,
+    pub folder: PathBuf,
+    pub raw_preview: String,
+    pub summary: Vec<crate::classification::Sound>,
+    pub analyzed_seconds: Option<f64>,
+    pub duration: f64,
+    pub original_srt: Option<String>,
+    pub annotated_srt: Option<String>,
+    pub transcript_folder: Option<PathBuf>,
+    pub history: Vec<Review>,
 }
 
 fn detected_music(saved: &Saved, cancel: &AtomicBool) -> Result<Option<Vec<MusicWindow>>> {
+    let record: serde_json::Value = safety::read_json(&saved.path.join("classification.json"))?;
+    if record["schema_version"].as_u64().unwrap_or_default() >= 2
+        && record.get("music_windows").is_some()
+    {
+        return Ok(serde_json::from_value(record["music_windows"].clone())?);
+    }
     let music = if saved.artifact.files.contains_key("sound-events.jsonl") {
         // Derive it from the validated events so older classifications work too.
         let file = safety::open_artifact(&saved.path.join("sound-events.jsonl"))?;
@@ -106,7 +129,64 @@ pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Classifica
     let music = detected_music(&saved, cancel)?;
     let classification: serde_json::Value =
         safety::read_json(&saved.path.join("classification.json"))?;
+    let raw_preview = if saved.artifact.files.contains_key("sound-events.jsonl") {
+        let file = safety::open_artifact(&saved.path.join("sound-events.jsonl"))?;
+        BufReader::new(file)
+            .lines()
+            .take(201)
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .enumerate()
+            .map(|(index, line)| {
+                if index == 200 {
+                    "Additional detections are in sound-events.jsonl.".into()
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        String::new()
+    };
+    let summary = if saved.artifact.files.contains_key("sound-summary.json") {
+        safety::read_json::<serde_json::Value>(&saved.path.join("sound-summary.json"))?
+    } else {
+        serde_json::Value::Null
+    };
+    let transcript = pipeline::artifacts(root, m, Stage::Transcript)?
+        .into_iter()
+        .find(|item| item.artifact.id == saved.artifact.parent);
+    let original_srt = transcript
+        .as_ref()
+        .map(|item| preview(&item.path.join("transcript.srt")))
+        .transpose()?;
+    let annotated_srt = ["transcript.annotated.srt", "transcript-with-music.srt"]
+        .into_iter()
+        .find(|name| saved.artifact.files.contains_key(*name))
+        .map(|name| preview(&saved.path.join(name)))
+        .transpose()?;
     Ok(ClassificationReview {
+        semantic_issue: classification["semantic"]["issue"]
+            .as_str()
+            .map(str::to_owned),
+        apparent_tone: classification["apparent_transcript_tone"]
+            .as_str()
+            .map(str::to_owned),
+        folder: saved.path,
+        raw_preview,
+        summary: summary
+            .get("sounds")
+            .map(|sounds| serde_json::from_value(sounds.clone()))
+            .transpose()?
+            .unwrap_or_default(),
+        analyzed_seconds: summary["coverage"]["analyzed_seconds"].as_f64(),
+        duration: saved.artifact.duration,
+        original_srt,
+        annotated_srt,
+        transcript_folder: transcript.map(|item| item.path),
+        history: history(root, m)?,
+
         sf_status: classification["sf_status"].as_bool(),
         sf_basis: classification["visual"]["sf_basis"]
             .as_str()
@@ -123,6 +203,21 @@ pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Classifica
         tags,
         music,
     })
+}
+
+fn preview(path: &Path) -> Result<String> {
+    let mut buffer = Vec::new();
+    safety::open_artifact(path)?
+        .take(2 * 1024 * 1024 + 1)
+        .read_to_end(&mut buffer)?;
+    if buffer.len() > 2 * 1024 * 1024 {
+        buffer.truncate(2 * 1024 * 1024);
+        return Ok(format!(
+            "{}\n\nPreview limited to 2 MiB. Open the output folder for the full transcript.",
+            String::from_utf8_lossy(&buffer)
+        ));
+    }
+    Ok(String::from_utf8(buffer)?)
 }
 
 pub fn export_music_transcript(
@@ -153,7 +248,7 @@ pub fn export_music_transcript(
         .find(|t| t.artifact.id == saved.artifact.parent)
         .context("Transcribe this recording and classify it again first")?;
     pipeline::validate_saved(root, &transcript, cancel)?;
-    let dir = safety::new_run(root, "transcript-exports", &m.key)?;
+    let dir = safety::new_media_run(root, "transcript-exports", m)?;
     ensure!(
         pipeline::write_music_transcript(&dir, &transcript, &windows)?,
         "No new music markers to export"
@@ -197,12 +292,6 @@ pub fn save_category(
             || crate::classification::LEGACY_CATEGORIES.contains(&c)),
         "Invalid review category"
     );
-    let _lock = safety::lock_root(root)?;
-    let (current, _) = suggestions(root, m, cancel)?;
-    ensure!(
-        current == id,
-        "Classification changed; reload review before saving"
-    );
     let mut seen = BTreeSet::new();
     let mut clean = vec![];
     for label in labels.lines().map(str::trim).filter(|s| !s.is_empty()) {
@@ -225,32 +314,77 @@ pub fn save_category(
         category: category.map(str::to_owned),
         labels: clean,
         note: note.into(),
+        approved: true,
     };
+    save_record(root, m, &record, cancel)
+}
+
+pub fn reject(
+    root: &Path,
+    m: &Media,
+    id: &str,
+    note: &str,
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
+    ensure!(note.len() <= 16000, "Review exceeds limits");
+    save_record(
+        root,
+        m,
+        &Review {
+            key: m.key.clone(),
+            revision: m.revision.clone(),
+            classification_id: id.into(),
+            category: None,
+            labels: Vec::new(),
+            note: note.into(),
+            approved: false,
+        },
+        cancel,
+    )
+}
+
+fn save_record(root: &Path, m: &Media, record: &Review, cancel: &AtomicBool) -> Result<PathBuf> {
+    let _lock = safety::lock_root(root)?;
+    let current = current_classification(root, m, cancel)?;
+    ensure!(
+        current.artifact.id == record.classification_id,
+        "Classification changed; reload review before saving"
+    );
     let p = safety::new_run(root, "reviews", &m.key)?.join("review.json");
-    safety::json_new(&p, &record)?;
+    safety::json_new(&p, record)?;
     Ok(p)
 }
 pub fn latest(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Review> {
     let (current, _) = suggestions(root, m, cancel)?;
-    let parent = root.join("reviews").join(&m.key);
+    let record = history(root, m)?
+        .into_iter()
+        .find(|r| r.revision == m.revision && r.classification_id == current)
+        .context("No current approved review; load and save classification review first")?;
     ensure!(
-        !std::fs::symlink_metadata(&parent)?.file_type().is_symlink(),
-        "Unsafe review history"
+        record.approved,
+        "Latest review rejected this classification"
     );
+    Ok(record)
+}
+
+pub fn history(root: &Path, m: &Media) -> Result<Vec<Review>> {
+    safety::validate_media(m)?;
+    let Some(parent) = safety::existing_dir(root, &Path::new("reviews").join(&m.key))? else {
+        return Ok(Vec::new());
+    };
     let mut entries = std::fs::read_dir(parent)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| (e.metadata().and_then(|m| m.modified()).ok(), e.file_name()));
+    let mut history = Vec::new();
     for e in entries.into_iter().rev() {
         if !e.file_type()?.is_dir() {
             continue;
         }
         let p = e.path().join("review.json");
-        if !p.exists() {
-            continue;
-        }
-        let r: Review = safety::read_json(&p)?;
-        if r.key == m.key && r.revision == m.revision && r.classification_id == current {
-            return Ok(r);
+        if let Ok(record) = safety::read_json::<Review>(&p) {
+            if record.key == m.key {
+                history.push(record);
+            }
         }
     }
-    anyhow::bail!("No current approved review; load and save classification review first")
+    Ok(history)
 }

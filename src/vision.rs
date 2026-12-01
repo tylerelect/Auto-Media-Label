@@ -153,7 +153,7 @@ pub fn analyze(
         }
     }
     let decoding = Instant::now();
-    let run = safety::new_run(root, Stage::Vision.folder(), &media.key)?;
+    let run = safety::new_media_run(root, Stage::Vision.folder(), media)?;
     let bridge = if c.direct_stream {
         Some(crate::stream::Bridge::start(dav, media, cancel.clone())?)
     } else {
@@ -701,6 +701,9 @@ pub fn benchmark(
         status: "unavailable".into(),
         category: "Unknown".into(),
         chunks_completed: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        issue: None,
         evidence: vec![],
     });
     let sounds: Vec<crate::classification::Sound> = if let Some(classification) = classification
@@ -724,7 +727,7 @@ pub fn benchmark(
     native.objects_assessed = report["classifier_available"] == true;
     progress(0., "Verifying local vision model");
     let model = vlm::LocalModel::read(&c.vision_model, cancel)?;
-    let directory = safety::new_run(root, "vision-benchmarks", &media.key)?;
+    let directory = safety::new_media_run(root, "vision-benchmarks", media)?;
     let mut results = Vec::new();
     let mut completed = 0;
     let mut config = c.clone();
