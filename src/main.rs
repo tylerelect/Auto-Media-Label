@@ -652,7 +652,10 @@ fn worker(
         );
         let positions = Mutex::new((vec![0.; total], 0.));
         let finished = AtomicUsize::new(0);
-        let process_video = |i: usize, m: &Media| -> Result<bool> {
+        let process_video = |i: usize,
+                             m: &Media,
+                             mut prepared: Option<(pipeline::Saved, journal::Attempt)>|
+         -> Result<bool> {
             let video_start = Instant::now();
             let mut retry_required = false;
             safety::check_cancel(&cancel)?;
@@ -683,7 +686,10 @@ fn worker(
                 if no_audio_for_file && matches!(s, Stage::Audio | Stage::Transcript) {
                     continue;
                 }
-                let attempt = journal::Attempt::begin(&root, m, s.folder(), force)?;
+                let (saved, attempt) = match prepared.take() {
+                    Some((saved, attempt)) => (Some(saved), attempt),
+                    None => (None, journal::Attempt::begin(&root, m, s.folder(), force)?),
+                };
                 let progress = |n: f32, desc: &str| {
                     let within_file = (phase as f32 + n.clamp(0., 1.)) / stages.len() as f32;
                     let overall = update_batch_progress(&positions, i, within_file);
@@ -711,34 +717,38 @@ fn worker(
                     });
                 };
                 progress(0., s.folder());
-                let result = retry_transient(&cancel, || {
-                    dav.verify(m).and_then(|_| match s {
-                        Stage::Audio => {
-                            pipeline::audio(&c, &root, &dav, m, force, &cancel, progress)
-                        }
-                        Stage::Transcript => {
-                            pipeline::transcript(&c, &root, m, force, &cancel, progress)
-                        }
-                        Stage::Vision => anyhow::bail!("Vision runs as a selected-video job"),
-                        Stage::Classification => {
-                            if c.auto_vision {
-                                let saved = vision::analyze(
-                                    &c,
-                                    &root,
-                                    &dav,
-                                    m,
-                                    &cancel,
-                                    force,
-                                    |n, label| progress(n * 0.45, label),
-                                )?;
-                                report_vision_fallback(&tx, m, &saved);
+                let result = if let Some(saved) = saved {
+                    retry_transient(&cancel, || dav.verify(m)).map(|_| saved)
+                } else {
+                    retry_transient(&cancel, || {
+                        dav.verify(m).and_then(|_| match s {
+                            Stage::Audio => {
+                                pipeline::audio(&c, &root, &dav, m, force, &cancel, progress)
                             }
-                            pipeline::classify(&c, &root, m, force, &cancel, |n, label| {
-                                progress(if c.auto_vision { 0.45 + n * 0.55 } else { n }, label)
-                            })
-                        }
+                            Stage::Transcript => {
+                                pipeline::transcript(&c, &root, m, force, &cancel, progress)
+                            }
+                            Stage::Vision => anyhow::bail!("Vision runs as a selected-video job"),
+                            Stage::Classification => {
+                                if c.auto_vision {
+                                    let saved = vision::analyze(
+                                        &c,
+                                        &root,
+                                        &dav,
+                                        m,
+                                        &cancel,
+                                        force,
+                                        |n, label| progress(n * 0.45, label),
+                                    )?;
+                                    report_vision_fallback(&tx, m, &saved);
+                                }
+                                pipeline::classify(&c, &root, m, force, &cancel, |n, label| {
+                                    progress(if c.auto_vision { 0.45 + n * 0.55 } else { n }, label)
+                                })
+                            }
+                        })
                     })
-                });
+                };
                 let (success, detail) = match result {
                     Ok(a) => (true, format!("Validated {}", a.path.display())),
                     Err(e) => (false, format!("{e:#}")),
@@ -800,49 +810,144 @@ fn worker(
         } else {
             1
         };
-        thread::scope(|scope| {
-            for _ in 0..workers.min(total) {
-                scope.spawn(|| {
-                    while !pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(media) = queue.items().get(i) else {
-                            break;
-                        };
-                        match process_video(i, media) {
-                            Ok(false) => {
-                                let _ = tx.send(Msg::FileOutcome {
-                                    index: i,
-                                    status: "Completed".into(),
-                                    detail: String::new(),
-                                });
-                            }
-                            Ok(true) => {
-                                errors.fetch_add(1, Ordering::Relaxed);
-                            }
-                            Err(error) => {
-                                let cancelled = cancel.load(Ordering::Relaxed);
-                                let _ = tx.send(Msg::FileOutcome {
-                                    index: i,
-                                    status: if cancelled { "Cancelled" } else { "Failed" }.into(),
-                                    detail: format!("{error:#}"),
-                                });
-                                if cancelled {
-                                    break;
+        let run =
+            |i: usize, media: &Media, prepared: Option<(pipeline::Saved, journal::Attempt)>| {
+                match process_video(i, media, prepared) {
+                    Ok(false) => {
+                        let _ = tx.send(Msg::FileOutcome {
+                            index: i,
+                            status: "Completed".into(),
+                            detail: String::new(),
+                        });
+                    }
+                    Ok(true) => {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        let cancelled = cancel.load(Ordering::Relaxed);
+                        let _ = tx.send(Msg::FileOutcome {
+                            index: i,
+                            status: if cancelled { "Cancelled" } else { "Failed" }.into(),
+                            detail: format!("{error:#}"),
+                        });
+                        if cancelled {
+                            return;
+                        }
+                        errors.fetch_add(1, Ordering::Relaxed);
+                        status(&tx, format!("{} · {error:#}", media.relative));
+                    }
+                }
+                finished.fetch_add(1, Ordering::Relaxed);
+                let fraction = update_batch_progress(&positions, i, 1.);
+                let _ = tx.send(Msg::Progress(
+                    format!("{} · Finished attempt", media.relative),
+                    fraction,
+                ));
+            };
+        if stages == [Stage::Transcript]
+            && total > 1
+            && pipeline::whisper_batch_supported(&c, &cancel)?
+        {
+            for (group, videos) in queue
+                .items()
+                .chunks(pipeline::WHISPER_BATCH_LIMIT)
+                .enumerate()
+            {
+                if pause.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let start = group * pipeline::WHISPER_BATCH_LIMIT;
+                let started = Instant::now();
+                let verified: Vec<_> = videos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| retry_transient(&cancel, || dav.verify(m)).is_ok())
+                    .collect();
+                let mut prepared = std::collections::BTreeMap::new();
+                if verified.len() > 1 {
+                    let attempts = verified
+                        .iter()
+                        .map(|&(_, video)| {
+                            journal::Attempt::begin(&root, video, Stage::Transcript.folder(), force)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let media: Vec<_> = verified.iter().map(|&(_, media)| media).collect();
+                    let outcomes = pipeline::transcripts(
+                        &c,
+                        &root,
+                        &media,
+                        force,
+                        &cancel,
+                        |i, progress, phase| {
+                            let index = start + verified[i].0;
+                            let _ = tx.send(Msg::BatchProgress {
+                                index,
+                                phase: phase.into(),
+                                elapsed: started.elapsed().as_secs(),
+                                label: format!("{} · {phase}", media[i].relative),
+                                overall: update_batch_progress(&positions, index, progress),
+                                stage: progress,
+                            });
+                        },
+                    );
+                    match outcomes {
+                        Ok(results) => {
+                            for (((position, video), result), attempt) in
+                                verified.into_iter().zip(results).zip(attempts)
+                            {
+                                match result {
+                                    Ok(saved) => {
+                                        prepared.insert(position, (saved, attempt));
+                                    }
+                                    Err(error) => {
+                                        let detail = format!("{error:#}");
+                                        attempt.finish("failed", &detail)?;
+                                        status(&tx, format!("{} · Retrying separately after Whisper batch: {detail}", video.relative));
+                                    }
                                 }
-                                errors.fetch_add(1, Ordering::Relaxed);
-                                status(&tx, format!("{} · {error:#}", media.relative));
                             }
                         }
-                        finished.fetch_add(1, Ordering::Relaxed);
-                        let fraction = update_batch_progress(&positions, i, 1.);
-                        let _ = tx.send(Msg::Progress(
-                            format!("{} · Finished attempt", media.relative),
-                            fraction,
-                        ));
+                        Err(error) => {
+                            let cancelled = cancel.load(Ordering::Relaxed);
+                            let detail = format!("{error:#}");
+                            for attempt in attempts {
+                                attempt.finish(
+                                    if cancelled { "cancelled" } else { "failed" },
+                                    &detail,
+                                )?;
+                            }
+                            if cancelled {
+                                return Err(error);
+                            }
+                            status(&tx, format!("Whisper batch failed: {detail}. Retrying videos separately with the same profile."));
+                        }
                     }
-                });
+                }
+                for (index, media) in videos.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if pause.load(Ordering::Relaxed) && !prepared.contains_key(&index) {
+                        continue;
+                    }
+                    run(start + index, media, prepared.remove(&index));
+                }
             }
-        });
+        } else {
+            thread::scope(|scope| {
+                for _ in 0..workers.min(total) {
+                    scope.spawn(|| {
+                        while !pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(media) = queue.items().get(i) else {
+                                break;
+                            };
+                            run(i, media, None);
+                        }
+                    });
+                }
+            });
+        }
         safety::check_cancel(&cancel)?;
         let errors = errors.load(Ordering::Relaxed);
         if pause.load(Ordering::Relaxed) && finished.load(Ordering::Relaxed) < total {

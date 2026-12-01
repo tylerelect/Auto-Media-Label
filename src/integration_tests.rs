@@ -384,12 +384,17 @@ fn seed_audio(root: &std::path::Path) -> crate::webdav::Media {
     seed_audio_for(root, m)
 }
 fn seed_audio_for(root: &std::path::Path, m: crate::webdav::Media) -> crate::webdav::Media {
+    seed_audio_bytes(root, m, include_bytes!("../fixtures/silence.wav"))
+}
+
+fn seed_audio_bytes(
+    root: &std::path::Path,
+    m: crate::webdav::Media,
+    wav: &[u8],
+) -> crate::webdav::Media {
     let path = safety::new_run(root, "audio", &m.key).unwrap();
-    safety::write_new(
-        &path.join("audio.wav"),
-        include_bytes!("../fixtures/silence.wav"),
-    )
-    .unwrap();
+    safety::write_new(&path.join("audio.wav"), wav).unwrap();
+    let duration = crate::wav::samples(&path.join("audio.wav")).unwrap() as f64 / 16000.;
     safety::write_new(&path.join("source.json"), b"{\"synthetic\":true}").unwrap();
     let files = ["audio.wav", "source.json"]
         .into_iter()
@@ -407,7 +412,7 @@ fn seed_audio_for(root: &std::path::Path, m: crate::webdav::Media) -> crate::web
         fingerprint: "synthetic".into(),
         parent: String::new(),
         id: path.file_name().unwrap().to_str().unwrap().into(),
-        duration: 2.,
+        duration,
         files,
         detail: serde_json::json!({}),
     };
@@ -455,6 +460,7 @@ printf 'whisper_print_timings\n' >&2
     // Startup should succeed without running inference or hashing the model.
     // This fixture only writes output when an explicit output path is supplied.
     assert!(pipeline::whisper_preflight(&c, &cancel).is_ok());
+    assert!(!pipeline::whisper_batch_supported(&c, &cancel).unwrap());
     let mut wrong_checksum = c.clone();
     wrong_checksum.whisper_settings.expected_sha256 = "0".repeat(64);
     assert!(pipeline::whisper_preflight(&wrong_checksum, &cancel).is_ok());
@@ -505,6 +511,123 @@ printf 'whisper_print_timings\n' >&2
     let changed = pipeline::transcript(&c, &root, &media, false, &cancel, |_, _| {}).unwrap();
     assert_ne!(changed.path, saved.path);
     pipeline::validate_saved(&root, &saved, &cancel).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires local Whisper large-v3 and Silero models, Metal, FFmpeg, and macOS speech synthesis"]
+fn real_whisper_batch_matches_isolated_speech_followed_by_silence() {
+    let root = output();
+    let config = Config {
+        min_free_gib: 0,
+        ..Config::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let voice = root.join("spoken.aiff");
+    let wav = root.join("spoken.wav");
+    crate::process::short(
+        "/usr/bin/say",
+        &[
+            "-o",
+            voice.to_str().unwrap(),
+            "This is a recording about mountain trails and hiking.",
+        ],
+        &cancel,
+    )
+    .unwrap();
+    crate::process::short(
+        "ffmpeg",
+        &[
+            "-nostdin",
+            "-n",
+            "-v",
+            "error",
+            "-i",
+            voice.to_str().unwrap(),
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            wav.to_str().unwrap(),
+        ],
+        &cancel,
+    )
+    .unwrap();
+    let silence = seed_audio(&root);
+    let url = "http://127.0.0.1/synthetic/spoken.wav".to_owned();
+    let speech = seed_audio_bytes(
+        &root,
+        crate::webdav::Media {
+            key: safety::hash_bytes(url.as_bytes()),
+            url,
+            relative: "spoken.wav".into(),
+            ..silence.clone()
+        },
+        &fs::read(wav).unwrap(),
+    );
+    assert!(pipeline::whisper_batch_supported(&config, &cancel).unwrap());
+    let started = std::time::Instant::now();
+    let mut isolated = Vec::new();
+    for file in [&speech, &silence] {
+        isolated
+            .push(pipeline::transcript(&config, &root, file, true, &cancel, |_, _| {}).unwrap());
+    }
+    let isolated_time = started.elapsed();
+    let started = std::time::Instant::now();
+    let pooled = pipeline::transcripts(
+        &config,
+        &root,
+        &[&speech, &silence],
+        true,
+        &cancel,
+        |_, _, _| {},
+    )
+    .unwrap()
+    .into_iter()
+    .collect::<anyhow::Result<Vec<_>>>()
+    .unwrap();
+    println!(
+        "Two isolated jobs: {isolated_time:.2?}; one two-file group: {:.2?}",
+        started.elapsed()
+    );
+    let count = pooled[0].artifact.detail["cue_count"].as_u64().unwrap();
+    assert!(count > 0, "Synthetic speech did not produce a transcript");
+    assert_eq!(pooled[1].artifact.detail["cue_count"], 0);
+    let log = fs::read_to_string(pooled[0].path.join("whisper.log")).unwrap();
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.contains("loading model from"))
+            .count(),
+        1
+    );
+    for (single, grouped) in isolated.iter().zip(&pooled) {
+        pipeline::validate_saved(&root, grouped, &cancel).unwrap();
+        assert_eq!(grouped.artifact.detail["model_load_group_size"], 2);
+        assert_eq!(single.artifact.fingerprint, grouped.artifact.fingerprint);
+        assert_eq!(
+            single.artifact.files["transcript.txt"],
+            grouped.artifact.files["transcript.txt"]
+        );
+        assert_eq!(
+            single.artifact.files["transcript.srt"],
+            grouped.artifact.files["transcript.srt"]
+        );
+    }
+    let reused = pipeline::transcripts(
+        &config,
+        &root,
+        &[&speech, &silence],
+        false,
+        &cancel,
+        |_, _, _| {},
+    )
+    .unwrap()
+    .into_iter()
+    .collect::<anyhow::Result<Vec<_>>>()
+    .unwrap();
+    assert!(reused.iter().zip(pooled).all(|(a, b)| a.path == b.path));
 }
 
 #[test]

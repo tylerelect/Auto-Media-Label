@@ -72,6 +72,7 @@ Run `python3 scripts/score-vision.py /absolute/path/to/manifest.json` to score a
 - Annotated exports add sustained music and instrument sounds. `transcript.timeline.json` preserves event times that overlap speech or fall at the end.
 - Choose **Pause after current videos** or cancel mid-batch. **Resume batch** loads the latest unfinished batch with matching settings and source revisions.
 - Set one to four audio workers for audio-only batches. Inference runs serially. Audio extraction uses the first audio stream.
+- **Transcribe** reuses one Whisper model load for up to four eligible WAVs when the CLI advertises multiple inputs and the profile uses one processor. Each WAV gets its own validated output version. Failed groups retry files separately with the same profile.
 - Set an optional **Alternate Whisper benchmark profile** to compare two profiles on the same WAV prefix. Provide a TOML file containing the settings from `[whisper_settings]` without that table header.
 
 ## Output layout
@@ -152,7 +153,7 @@ Remaining in priority order:
 2. Strengthen path race protection for the app’s own filesystem operations. Verify behavior under disk pressure and concurrent hostile changes.
 3. Configurable parallel FFmpeg workers, durable queue with actual automated restart/resume/retry policies, independently selectable phase prerequisites, better status on corrupt manifests. The library now shows 50 rows per page and reports batch progress and estimated time.
 4. Test direct streaming against real PhotoPrism, strict range errors, ETag differences, proxies and slow/cancelled transfers; reduce duplicate remote reads and improve retry/backoff. Mounted input identity now requires a full hash match.
-5. Persistent Whisper model loading and hardware memory testing; full parameter catalog, model-capability checks, reliable GPU/VAD verification, token/speaker timestamps where supported, user presets, benchmark comparison UI and silence/music transcription quality checks.
+5. Whisper model reuse across separate jobs and hardware memory testing; full parameter catalog, model-capability checks, reliable GPU/VAD verification, token/speaker timestamps where supported, user presets, benchmark comparison UI and silence/music transcription quality checks.
 6. Local vision, audio-label mapping and confidence aggregation, whole-recording semantic coverage, careful apparent emotional tone, startup model generation smoke tests, review history display and scalability. No visual-only path for silent videos yet.
 7. PhotoPrism label read-back is available in the local preview. PhotoPrism write-back is outside the current read-only scope.
 8. ARM64/Intel compatibility, native macOS app bundle, helper/dependency installation UX, signing/notarization if needed.

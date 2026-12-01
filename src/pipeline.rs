@@ -606,6 +606,18 @@ mod gpu_tests {
     }
 }
 
+pub const WHISPER_BATCH_LIMIT: usize = 4;
+
+pub fn whisper_batch_supported(c: &Config, cancel: &AtomicBool) -> Result<bool> {
+    // Upstream's parallel VAD path can retain segments from the prior input if
+    // the next input has no speech. Keep multi-processor jobs in fresh processes.
+    if c.whisper_settings.processors != 1 {
+        return Ok(false);
+    }
+    let (_, help) = whisper_options(c, cancel)?;
+    Ok(help.lines().any(|line| line.contains("file0 file1 ...")))
+}
+
 pub fn transcript(
     c: &Config,
     root: &Path,
@@ -614,104 +626,202 @@ pub fn transcript(
     cancel: &AtomicBool,
     mut progress: impl FnMut(f32, &str),
 ) -> Result<Saved> {
+    transcripts(c, root, &[m], force, cancel, |_, fraction, label| {
+        progress(fraction, label);
+    })?
+    .pop()
+    .context("Missing transcript result")?
+}
+
+struct TranscriptInput<'a> {
+    index: usize,
+    media: &'a Media,
+    audio: Saved,
+    output: PathBuf,
+    wav: String,
+}
+
+fn prepare_transcript(
+    root: &Path,
+    m: &Media,
+    fingerprint: &str,
+    force: bool,
+    cancel: &AtomicBool,
+) -> Result<(Saved, Option<Saved>)> {
     let audio = latest(root, m, Stage::Audio, None, None, cancel)?
         .context("No validated WAV for this source revision")?;
-    let (mut a, fp, version) = whisper_profile(c, cancel)?;
-    if !force {
-        if let Some(s) = latest(
+    let existing = if force {
+        None
+    } else {
+        latest(
             root,
             m,
             Stage::Transcript,
             Some(&audio.artifact.id),
-            Some(&fp),
+            Some(fingerprint),
             cancel,
-        )? {
-            return Ok(s);
+        )?
+    };
+    Ok((audio, existing))
+}
+
+pub fn transcripts(
+    c: &Config,
+    root: &Path,
+    media: &[&Media],
+    force: bool,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(usize, f32, &str),
+) -> Result<Vec<Result<Saved>>> {
+    ensure!(
+        (1..=WHISPER_BATCH_LIMIT).contains(&media.len()),
+        "Invalid Whisper batch size"
+    );
+    ensure!(
+        media.len() == 1 || whisper_batch_supported(c, cancel)?,
+        "Whisper multi-input mode requires a compatible single-processor profile"
+    );
+    let (mut args_out, fingerprint, version) = whisper_profile(c, cancel)?;
+    let mut results: Vec<_> = media.iter().map(|_| None).collect();
+    let mut pending = Vec::new();
+    for (index, &item) in media.iter().enumerate() {
+        match prepare_transcript(root, item, &fingerprint, force, cancel) {
+            Ok((_, Some(existing))) => results[index] = Some(Ok(existing)),
+            Err(error) => results[index] = Some(Err(error)),
+            Ok((audio, None)) => {
+                let output = safety::new_media_run(root, "transcripts", item)?;
+                let wav = string(&audio.path.join("audio.wav"))?;
+                args_out.extend(args(&[
+                    "--file",
+                    &wav,
+                    "--output-file",
+                    &string(&output.join("transcript"))?,
+                ]));
+                pending.push(TranscriptInput {
+                    index,
+                    media: item,
+                    audio,
+                    output,
+                    wav,
+                });
+            }
         }
     }
-    safety::free(root, c.min_free_gib, 0)?;
-    let p = safety::new_media_run(root, "transcripts", m)?;
-    let wav = string(&audio.path.join("audio.wav"))?;
-    let base = string(&p.join("transcript"))?;
-    for n in ["transcript.txt", "transcript.srt"] {
-        ensure!(
-            matches!(fs::symlink_metadata(p.join(n)),Err(ref e) if e.kind()==std::io::ErrorKind::NotFound),
-            "Transcript output already exists or cannot be checked"
-        );
-    }
-    a.extend(args(&[
-        "--file",
-        &wav,
-        "--output-txt",
-        "--output-srt",
-        "--output-file",
-        &base,
-        "--print-progress",
-    ]));
-    let out = MediaSandbox {
-        outputs: &[&p.join("transcript.txt"), &p.join("transcript.srt")],
-        ..Default::default()
-    }
-    .run_guarded(
-        &c.whisper,
-        &a,
-        cancel,
-        Duration::from_secs(86400),
-        |line| {
-            if let Some(s) = line.split("progress =").nth(1) {
-                if let Ok(n) = s.trim().trim_end_matches('%').trim().parse::<f32>() {
-                    progress((n / 100.).clamp(0., 0.99), "Transcribing");
+    if !pending.is_empty() {
+        safety::free(root, c.min_free_gib, 0)?;
+        args_out.extend(args(&["--output-txt", "--output-srt", "--print-progress"]));
+        let allowed: Vec<_> = pending
+            .iter()
+            .flat_map(|item| {
+                [
+                    item.output.join("transcript.txt"),
+                    item.output.join("transcript.srt"),
+                ]
+            })
+            .collect();
+        let markers: Vec<_> = pending
+            .iter()
+            .map(|item| format!("processing '{}' (", item.wav))
+            .collect();
+        let mut observed = Vec::new();
+        let mut active = (pending.len() == 1).then_some(0);
+        progress(pending[0].index, 0., "Loading Whisper model");
+        let output = MediaSandbox {
+            outputs: &allowed.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+            ..Default::default()
+        }
+        .run_guarded(
+            &c.whisper,
+            &args_out,
+            cancel,
+            Duration::from_secs(86400 * pending.len() as u64),
+            |line| {
+                if let Some(index) = markers.iter().position(|marker| line.contains(marker)) {
+                    observed.push(index);
+                    active = Some(index);
+                    progress(pending[index].index, 0., "Transcribing");
                 }
-            }
-        },
-        || safety::free(root, c.min_free_gib, 0).map(|_| ()),
-    )?;
-    safety::write_new(&p.join("whisper.log"), out.stderr.as_bytes())?;
-    let log = out.stderr.to_lowercase();
-    ensure!(
-        !log.contains("failed to") && !log.contains("error:"),
-        "Whisper reported error; inspect retained log"
-    );
-    ensure!(
-        log.contains("whisper_print_timings") || out.stdout.contains("whisper_print_timings"),
-        "Whisper completion timings not observed"
-    );
-    if c.whisper_settings.gpu {
+                if let (Some(index), Some(fraction)) = (
+                    active,
+                    line.split("progress =")
+                        .nth(1)
+                        .and_then(|part| {
+                            part.trim().trim_end_matches('%').trim().parse::<f32>().ok()
+                        })
+                        .filter(|progress| progress.is_finite()),
+                ) {
+                    progress(
+                        pending[index].index,
+                        (fraction / 100.).clamp(0., 0.99),
+                        "Transcribing",
+                    );
+                }
+            },
+            || safety::free(root, c.min_free_gib, 0).map(|_| ()),
+        )?;
+        for item in &pending {
+            safety::write_new(&item.output.join("whisper.log"), output.stderr.as_bytes())?;
+        }
+        let log = output.stderr.to_lowercase();
         ensure!(
-            gpu_confirmed(&log),
-            "Metal execution not confirmed by logs; no silent CPU fallback accepted"
+            !log.contains("failed to") && !log.contains("error:"),
+            "Whisper reported error; inspect retained log"
         );
+        ensure!(
+            log.contains("whisper_print_timings")
+                || output.stdout.contains("whisper_print_timings"),
+            "Whisper completion timings not observed"
+        );
+        if pending.len() > 1 {
+            ensure!(
+                observed.into_iter().eq(0..pending.len()),
+                "Whisper did not confirm each batch input in order"
+            );
+        }
+        if c.whisper_settings.gpu {
+            ensure!(
+                gpu_confirmed(&log),
+                "Metal execution not confirmed by logs; no silent CPU fallback accepted"
+            );
+        }
+        let (_, after, _) = whisper_profile(c, cancel)?;
+        ensure!(
+            after == fingerprint,
+            "Whisper executable or model/settings changed during inference"
+        );
+        let group_size = pending.len();
+        for item in pending {
+            safety::check_cancel(cancel)?;
+            let result = (|| {
+                let txt = std::io::read_to_string(safety::open_artifact(
+                    &item.output.join("transcript.txt"),
+                )?)?;
+                let srt = std::io::read_to_string(safety::open_artifact(
+                    &item.output.join("transcript.srt"),
+                )?)?;
+                let cues = validate_srt(&txt, &srt, item.audio.artifact.duration)?;
+                validate_saved(root, &item.audio, cancel)?;
+                commit(
+                    root,
+                    item.output,
+                    item.media,
+                    Stage::Transcript,
+                    fingerprint.clone(),
+                    item.audio.artifact.id,
+                    item.audio.artifact.duration,
+                    &["transcript.txt", "transcript.srt", "whisper.log"],
+                    json!({"version":version,"settings":c.whisper_settings,"cue_count":cues,
+                        "empty_requires_review":cues==0,"model_load_group_size":group_size}),
+                    cancel,
+                )
+            })();
+            results[item.index] = Some(result);
+        }
     }
-    ensure!(
-        !fs::symlink_metadata(p.join("transcript.txt"))?
-            .file_type()
-            .is_symlink()
-            && !fs::symlink_metadata(p.join("transcript.srt"))?
-                .file_type()
-                .is_symlink(),
-        "Unexpected symlink in transcript output"
-    );
-    let txt = fs::read_to_string(p.join("transcript.txt"))?;
-    let srt = fs::read_to_string(p.join("transcript.srt"))?;
-    let cues = validate_srt(&txt, &srt, audio.artifact.duration)?;
-    validate_saved(root, &audio, cancel)?;
-    let (_, after_fp, _) = whisper_profile(c, cancel)?;
-    ensure!(
-        after_fp == fp,
-        "Whisper executable or model/settings changed during inference"
-    );
-    commit(
-        root,
-        p,
-        m,
-        Stage::Transcript,
-        fp,
-        audio.artifact.id,
-        audio.artifact.duration,
-        &["transcript.txt", "transcript.srt", "whisper.log"],
-        json!({"version":version,"settings":c.whisper_settings,"cue_count":cues,"empty_requires_review":cues==0}),
-        cancel,
-    )
+    results
+        .into_iter()
+        .map(|result| result.context("Missing transcript result"))
+        .collect()
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

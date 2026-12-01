@@ -1,3 +1,8 @@
+# v0.3 Whisper batch reuse
+
+- Reuse a single Whisper model load for up to four WAVs in compatible transcription-only batches.
+- Keep per-file output validation, version history, progress, cancellation, and isolated retries.
+
 # v0.3 review, batch recovery, and packaging
 
 - Stream validated sound detections and preserve the native classifier inventory, coverage, and configurable thresholds.
