@@ -2475,6 +2475,7 @@ dependencies = [
  "eframe",
  "fs2",
  "hex",
+ "image",
  "libc",
  "percent-encoding",
  "reqwest",

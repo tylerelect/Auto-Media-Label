@@ -10,6 +10,7 @@ mod pipeline;
 mod process;
 mod queue;
 mod review;
+mod ribbon;
 mod safety;
 mod sound;
 mod stream;
@@ -2202,6 +2203,8 @@ impl App {
         let busy = self.rx.is_some();
         let diagnosing = busy && matches!(self.active_job, Job::Diagnose);
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            ribbon::navigation(ui, &mut self.tab);
+            ui.separator();
             ui.horizontal_wrapped(|ui| {
                 ui.strong("AutoMediaLabel");
                 ui.label(if diagnosing {
@@ -2275,25 +2278,6 @@ impl App {
                 ui.label(summary);
             }
         });
-        egui::SidePanel::left("navigation")
-            .default_width(190.)
-            .show(ctx, |ui| {
-                for (i, name) in [
-                    "System Diagnostics",
-                    "Media Library",
-                    "Whisper Configuration",
-                    "Application Settings",
-                    "Activity & Logs",
-                    "Classification Review",
-                    "PhotoPrism Integration",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    ui.selectable_value(&mut self.tab, i, *name);
-                }
-                ui.separator();
-            });
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                 0 => self.show_diagnostics(ui, diagnosing),

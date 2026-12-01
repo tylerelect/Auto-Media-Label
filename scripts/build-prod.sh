@@ -36,6 +36,7 @@ if [[ "$arch" != "$host_arch" ]]; then
     dist="$dist-$arch"
 fi
 mkdir -p "$dist/native" "$dist/fixtures"
+install -m 644 assets/lucide/LICENSE "$dist/LUCIDE-LICENSE.txt"
 install -m 755 "target/$rust_target/release/photoprism-organizer" "$dist/photoprism-organizer"
 install -m 755 "$build_dir/diagnostics" "$dist/native/diagnostics"
 install -m 644 fixtures/silence.wav "$dist/fixtures/silence.wav"
@@ -43,6 +44,7 @@ install -m 644 config.example.toml "$dist/config.example.toml"
 
 app="$dist/Media Label.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/native" "$app/Contents/Resources/fixtures"
+install -m 644 "$dist/LUCIDE-LICENSE.txt" "$app/Contents/Resources/LUCIDE-LICENSE.txt"
 install -m 644 native/Info.plist "$app/Contents/Info.plist"
 install -m 755 "$dist/photoprism-organizer" "$app/Contents/MacOS/photoprism-organizer"
 install -m 755 "$dist/native/diagnostics" "$app/Contents/Resources/native/diagnostics"
