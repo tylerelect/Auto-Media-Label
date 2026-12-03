@@ -14,21 +14,28 @@ pub fn matches_saved_text(
     cancel: &AtomicBool,
 ) -> Result<bool> {
     use pipeline::Stage;
-    if let Some(audio) = pipeline::artifacts(root, media, Stage::Audio)?.pop() {
-        let transcript = pipeline::artifacts(root, media, Stage::Transcript)?
-            .into_iter()
-            .rev()
-            .find(|item| item.artifact.parent == audio.artifact.id);
-        if let Some(transcript) = transcript {
-            if matches_text_file(&transcript, "transcript.txt", needle, cancel)? {
-                return Ok(true);
+    let transcript = (|| {
+        if let Some(audio) = pipeline::artifacts(root, media, Stage::Audio)?.pop() {
+            let transcript = pipeline::artifacts(root, media, Stage::Transcript)?
+                .into_iter()
+                .rev()
+                .find(|item| item.artifact.parent == audio.artifact.id);
+            if let Some(transcript) = transcript {
+                return matches_text_file(&transcript, "transcript.txt", needle, cancel);
             }
         }
+        Ok(false)
+    })();
+    if matches!(transcript, Ok(true)) {
+        return Ok(true);
     }
+    safety::check_cancel(cancel)?;
     if let Some(vision) = pipeline::artifacts(root, media, Stage::Vision)?.pop() {
-        return matches_text_file(&vision, "ocr.jsonl", needle, cancel);
+        if matches_text_file(&vision, "ocr.jsonl", needle, cancel)? {
+            return Ok(true);
+        }
     }
-    Ok(false)
+    transcript
 }
 
 fn matches_text_file(

@@ -432,11 +432,8 @@ fn library_search_matches_verified_transcript_and_ocr_text() {
         .pop()
         .unwrap();
     let transcript = safety::new_media_run(&root, Stage::Transcript.folder(), &media).unwrap();
-    safety::write_new(
-        &transcript.join("transcript.txt"),
-        "First line\nVoice Äudio\n".as_bytes(),
-    )
-    .unwrap();
+    let transcript_text = transcript.join("transcript.txt");
+    safety::write_new(&transcript_text, "First line\nVoice Äudio\n".as_bytes()).unwrap();
     safety::write_new(
         &transcript.join("transcript.srt"),
         b"1\n00:00:00,000 --> 00:00:02,000\nFirst line\nVoice \xc3\x84udio\n",
@@ -510,6 +507,9 @@ fn library_search_matches_verified_transcript_and_ocr_text() {
     let (keys, unreadable) = app.text_matches.unwrap();
     assert_eq!(keys, [media.key.clone()].into_iter().collect());
     assert_eq!(unreadable, 0);
+    fs::write(&transcript_text, "Tampered transcript\n").unwrap();
+    assert!(crate::library::matches_saved_text(&root, &media, "screen café", &cancel).unwrap());
+    assert!(crate::library::matches_saved_text(&root, &media, "tampered", &cancel).is_err());
     fs::write(
         &ocr,
         fs::read_to_string(&ocr).unwrap().replace("Café", "Bait"),
