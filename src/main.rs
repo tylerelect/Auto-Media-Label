@@ -2775,17 +2775,23 @@ fn vision_settings_ui(ui: &mut egui::Ui, c: &mut Config) {
         &mut c.non_sf_source_folder,
         "Optional trusted folder relative to the WebDAV root.",
     );
+    toggle(
+        ui,
+        "Use Apple Vision only",
+        &mut c.vision_model.disabled,
+        "Skip the local vision model and keep its settings.",
+    );
     field(
         ui,
         "Local vision server",
         &mut c.vision_model.server,
-        "llama-server executable. Leave all three model fields blank to use Apple Vision only.",
+        "Leave blank to find llama-server on PATH or in LM Studio.",
     );
     field(
         ui,
         "Vision model GGUF",
         &mut c.vision_model.weights,
-        "Absolute path to local weights.",
+        "Absolute path to local weights. Leave both GGUF paths blank to use the Qwen pair in models/ if present.",
     );
     field(
         ui,

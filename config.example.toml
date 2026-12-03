@@ -40,6 +40,7 @@ minimum_seconds = 3.0
 merge_gap_seconds = 0.0
 
 [vision_model]
+disabled = false
 # Optional. Supply all three paths for local multimodal review.
 server = ""
 weights = ""

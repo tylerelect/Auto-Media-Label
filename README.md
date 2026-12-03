@@ -39,7 +39,7 @@ For optional multimodal review, create `models/` in the checkout with `mkdir -p 
 - `models/Qwen3.5-4B-Q4_K_M.gguf`
 - `models/mmproj-Qwen3.5-4B-Q8_0.gguf`
 
-Git ignores this folder. Builds from this checkout use the pair when both model fields are blank. The app discovers a local LM Studio `llama-server` backend, then checks `PATH` and standard Homebrew locations. **Application settings → Vision** still accepts explicit paths for another runtime, model or projector. Use those fields for LFM3-VL-2B comparisons or when you move the models. The app opens local files and never downloads weights. Qwen3.5 receives at least 1,024 image tokens per image to support visual grounding; the prompt tells it to abstain on blank or unclear frames.
+Git ignores this folder. Builds from this checkout use the pair when both model fields are blank. The app looks for `llama-server` on `PATH` and in standard Homebrew locations before checking installed LM Studio backends. **Application settings → Vision** still accepts explicit paths for another runtime, model or projector. Use those fields for LFM3-VL-2B comparisons or when you move the models. The app opens local files and never downloads weights. Qwen3.5 receives at least 1,024 image tokens per image to support visual grounding; the prompt tells it to abstain on blank or unclear frames.
 
 Apple Vision runs first. Optional inference uses at most three images per clip. Under low memory, Apple Vision samples four frames. The local process stops after each clip or when its sampled physical footprint reaches 10 GB. The watchdog samples process memory at intervals.
 

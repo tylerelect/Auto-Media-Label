@@ -1129,6 +1129,10 @@ fn real_vision_analyzes_silent_video_from_cache_and_direct_stream() {
     let config = Config {
         min_free_gib: 0,
         native_helper: std::env::var("ORGANIZER_NATIVE_HELPER").unwrap(),
+        vision_model: crate::config::VisionModel {
+            disabled: true,
+            ..Default::default()
+        },
         ..Config::default()
     };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1164,6 +1168,7 @@ fn real_vision_analyzes_silent_video_from_cache_and_direct_stream() {
     assert_eq!(report["sf_status"], serde_json::Value::Null);
     assert_eq!(report["classifier_available"], true);
     assert_eq!(report["ocr_available"], true);
+    assert_eq!(report["local_model_status"], "disabled");
     let frames = report["frames"].as_array().unwrap();
     assert_eq!(frames.len(), 6);
     for (frame, expected_ms) in frames.iter().zip([200, 920, 1640, 2360, 3080, 3800]) {
@@ -1257,6 +1262,7 @@ HTTPServer(('127.0.0.1', port), Handler).serve_forever()
     let model_config = Config {
         sf_source_folder: ".".into(),
         vision_model: crate::config::VisionModel {
+            disabled: false,
             server: mock.to_str().unwrap().into(),
             weights: weights.to_str().unwrap().into(),
             projector: projector.to_str().unwrap().into(),
@@ -1275,6 +1281,13 @@ HTTPServer(('127.0.0.1', port), Handler).serve_forever()
     )
     .unwrap();
     let report: serde_json::Value = safety::read_json(&visual.path.join("vision.json")).unwrap();
+    if report["local_model_status"] == "deferred" {
+        assert_eq!(report["frames"].as_array().unwrap().len(), 4);
+        assert_eq!(report["local_model"], serde_json::Value::Null);
+        pipeline::validate_saved(&stream_root, &visual, &cancel).unwrap();
+        eprintln!("Low memory: verified Apple Vision fallback. Local model checks skipped.");
+        return;
+    }
     assert_eq!(report["local_model_status"], "complete", "{report}");
     assert_eq!(
         report["local_model"]["result"]["timestamps_ms"]

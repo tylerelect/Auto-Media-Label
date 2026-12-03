@@ -128,6 +128,7 @@ impl SoundSettings {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VisionModel {
+    pub disabled: bool,
     pub server: String,
     pub weights: String,
     pub projector: String,
@@ -135,10 +136,11 @@ pub struct VisionModel {
 }
 impl VisionModel {
     pub fn configured(&self) -> bool {
-        !self.server.is_empty()
-            || !self.weights.is_empty()
-            || !self.projector.is_empty()
-            || self.checkout_pair().is_some()
+        !self.disabled
+            && (!self.server.is_empty()
+                || !self.weights.is_empty()
+                || !self.projector.is_empty()
+                || self.checkout_pair().is_some())
     }
 
     pub fn with_local_defaults(&self) -> Self {
@@ -148,7 +150,9 @@ impl VisionModel {
     fn with_models_in(&self, folder: &Path) -> Self {
         let mut model = self.clone();
         if model.server.is_empty() {
-            model.server = Self::local_server()
+            model.server = crate::safety::resolve_executable("llama-server")
+                .ok()
+                .or_else(Self::local_server)
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "llama-server".into());
         }
@@ -500,6 +504,11 @@ mod tests {
         assert_eq!(resolved.server, explicit.server);
         assert_eq!(resolved.weights, explicit.weights);
         assert!(resolved.projector.is_empty());
+        assert!(!VisionModel {
+            disabled: true,
+            ..explicit
+        }
+        .configured());
         std::fs::remove_dir_all(folder).unwrap();
     }
 

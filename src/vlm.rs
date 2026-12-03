@@ -65,6 +65,7 @@ pub fn diagnose(config: &VisionModel, cancel: &AtomicBool) -> Result<String> {
 
 impl LocalModel {
     pub fn read(config: &VisionModel, cancel: &AtomicBool) -> Result<Self> {
+        ensure!(!config.disabled, "Local vision model is disabled");
         let config = config.with_local_defaults();
         let server = safety::resolve_executable(&config.server)?;
         let weights = gguf(&config.weights)?;
@@ -81,11 +82,12 @@ impl LocalModel {
                 <= 6 * GIB,
             "Local vision GGUF files exceed the 6 GiB input budget"
         );
-        let fingerprint = safety::hash_bytes(&serde_json::to_vec(&[
+        let fingerprint = safety::hash_bytes(&serde_json::to_vec(&(
+            "visual-evidence-v2",
             safety::hash_file(&server, cancel)?,
             safety::hash_file(&weights, cancel)?,
             safety::hash_file(&projector, cancel)?,
-        ])?);
+        ))?);
         Ok(Self {
             server,
             weights,
