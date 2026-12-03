@@ -1,5 +1,73 @@
-use crate::webdav::Media;
-use std::path::Path;
+use crate::{pipeline, safety, webdav::Media};
+use anyhow::{ensure, Result};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{BufRead, BufReader, Read},
+    path::Path,
+    sync::atomic::AtomicBool,
+};
+
+pub fn matches_saved_text(
+    root: &Path,
+    media: &Media,
+    needle: &str,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    use pipeline::Stage;
+    if let Some(audio) = pipeline::artifacts(root, media, Stage::Audio)?.pop() {
+        let transcript = pipeline::artifacts(root, media, Stage::Transcript)?
+            .into_iter()
+            .rev()
+            .find(|item| item.artifact.parent == audio.artifact.id);
+        if let Some(transcript) = transcript {
+            if matches_text_file(&transcript, "transcript.txt", needle, cancel)? {
+                return Ok(true);
+            }
+        }
+    }
+    if let Some(vision) = pipeline::artifacts(root, media, Stage::Vision)?.pop() {
+        return matches_text_file(&vision, "ocr.jsonl", needle, cancel);
+    }
+    Ok(false)
+}
+
+fn matches_text_file(
+    saved: &pipeline::Saved,
+    name: &str,
+    needle: &str,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    let Some(expected) = saved.artifact.files.get(name) else {
+        return Ok(false);
+    };
+    let mut reader = BufReader::new(safety::open_artifact(&saved.path.join(name))?);
+    let mut digest = Sha256::new();
+    let mut line = String::new();
+    let mut matched = false;
+    const MAX_LINE: u64 = 1024 * 1024;
+    loop {
+        safety::check_cancel(cancel)?;
+        line.clear();
+        let read = (&mut reader).take(MAX_LINE + 1).read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        ensure!(read as u64 <= MAX_LINE, "Saved text line exceeds 1 MiB");
+        digest.update(line.as_bytes());
+        if !matched {
+            matched = if name == "ocr.jsonl" {
+                crate::vision::ocr_line_contains(&line, needle)?
+            } else {
+                line.to_lowercase().contains(needle)
+            };
+        }
+    }
+    ensure!(
+        hex::encode(digest.finalize()) == *expected,
+        "Saved text hash mismatch"
+    );
+    Ok(matched)
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Date(u32, u32, u32);

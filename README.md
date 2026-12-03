@@ -22,6 +22,7 @@ See the [developer run guide](docs/DEVELOPMENT.md) for the launch command, confi
 ## Search, progress, and music
 
 - Media Library filters combine filename/path text, folder, extension, date range, file size in MiB, and missing outputs. Filename dates come from patterns such as `20261128_230828000_iOS.mp4`, `VID_2026-11-28.mp4`, or `2026_11_28.mp4`. Unknown sizes and dates fall outside bounded filters. Choose **Select matches** to limit processing to the current results across all pages. Changing a filter does not clear existing selections.
+- Under **Search filters**, use **Search saved text** to find a phrase in a transcript line or OCR detection. It searches the current saved outputs for each video. Results combine with the other library filters.
 - Scans show the number of videos found while WebDAV enumerates the library. Processing shows separate batch and current-stage bars.
 - With Apple SoundAnalysis enabled, **Classification Review → Load selected classification** shows when music was first detected and the approximate intervals. It can read earlier runs that saved sound events. The reported start is the beginning of a classifier window, and confidence is the peak within an interval. Sustained music in two or more distinct detection windows adds `[music]` to a separate TXT/SRT pair during classification. For an older run, use **Save / show transcript with [music]** in the review panel. The generated Whisper files remain available.
 

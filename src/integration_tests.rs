@@ -422,6 +422,104 @@ fn seed_audio_bytes(
 
 #[cfg(unix)]
 #[test]
+fn library_search_matches_verified_transcript_and_ocr_text() {
+    let root = output();
+    let media = seed_audio(&root);
+    let cancel = AtomicBool::new(false);
+    use pipeline::Stage;
+    let audio = pipeline::artifacts(&root, &media, Stage::Audio)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let transcript = safety::new_media_run(&root, Stage::Transcript.folder(), &media).unwrap();
+    safety::write_new(
+        &transcript.join("transcript.txt"),
+        "First line\nVoice Äudio\n".as_bytes(),
+    )
+    .unwrap();
+    safety::write_new(
+        &transcript.join("transcript.srt"),
+        b"1\n00:00:00,000 --> 00:00:02,000\nFirst line\nVoice \xc3\x84udio\n",
+    )
+    .unwrap();
+    pipeline::commit(
+        &root,
+        transcript,
+        &media,
+        Stage::Transcript,
+        "test".into(),
+        audio.artifact.id,
+        2.,
+        &["transcript.txt", "transcript.srt"],
+        serde_json::json!({}),
+        &cancel,
+    )
+    .unwrap();
+    let vision = safety::new_media_run(&root, Stage::Vision.folder(), &media).unwrap();
+    let ocr = vision.join("ocr.jsonl");
+    safety::json_new(
+        &vision.join("vision.json"),
+        &serde_json::json!({"ocr":{"file":"ocr.jsonl"}}),
+    )
+    .unwrap();
+    safety::write_new(
+        &ocr,
+        "{\"timestamp_ms\":0,\"text\":[{\"label\":\"On-screen Café\",\"score\":0.9}]}\n".as_bytes(),
+    )
+    .unwrap();
+    pipeline::commit(
+        &root,
+        vision,
+        &media,
+        Stage::Vision,
+        "test".into(),
+        String::new(),
+        2.,
+        &["vision.json", "ocr.jsonl"],
+        serde_json::json!({"frames_examined":1}),
+        &cancel,
+    )
+    .unwrap();
+    for (query, expected) in [
+        ("voice äudio", true),
+        ("screen café", true),
+        ("timestamp_ms", false),
+    ] {
+        assert_eq!(
+            crate::library::matches_saved_text(&root, &media, query, &cancel).unwrap(),
+            expected
+        );
+    }
+    let mut app = crate::App::empty(
+        Config {
+            output: root.to_str().unwrap().into(),
+            ..Config::default()
+        },
+        "test".into(),
+        String::new(),
+    );
+    app.rows = crate::rows(&root, std::slice::from_ref(&media));
+    app.text_query = "SCREEN CAFÉ".into();
+    app.search_saved_text();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while app.rx.is_some() {
+        app.poll();
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let (keys, unreadable) = app.text_matches.unwrap();
+    assert_eq!(keys, [media.key.clone()].into_iter().collect());
+    assert_eq!(unreadable, 0);
+    fs::write(
+        &ocr,
+        fs::read_to_string(&ocr).unwrap().replace("Café", "Bait"),
+    )
+    .unwrap();
+    assert!(crate::library::matches_saved_text(&root, &media, "bait", &cancel).is_err());
+}
+
+#[cfg(unix)]
+#[test]
 fn whisper_without_version_transcribes_and_detects_executable_changes() {
     use std::os::unix::fs::PermissionsExt;
     let root = output();

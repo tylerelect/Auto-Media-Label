@@ -47,6 +47,14 @@ struct OcrSecond {
     text: Vec<Detection>,
 }
 
+pub(crate) fn ocr_line_contains(line: &str, needle: &str) -> Result<bool> {
+    let row: OcrSecond = serde_json::from_str(line)?;
+    Ok(row
+        .text
+        .iter()
+        .any(|item| item.label.to_lowercase().contains(needle)))
+}
+
 fn valid_text(text: &[Detection]) -> bool {
     text.len() <= 32 && text.iter().all(valid_detection)
 }

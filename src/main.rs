@@ -70,6 +70,7 @@ enum Msg {
     Check(Check),
     Library(Vec<Row>),
     MediaRow(Box<Row>),
+    TextMatches(HashSet<String>, usize),
     ReviewLoaded(Box<(Media, review::ClassificationReview)>),
     ReviewStatus(String),
     SyncPreview(Box<serde_json::Value>),
@@ -136,6 +137,7 @@ enum Job {
     SyncPreview,
     RecoverScan,
     Resume,
+    SearchText,
 }
 fn status(tx: &mpsc::Sender<Msg>, s: impl Into<String>) {
     let _ = tx.send(Msg::Status(s.into()));
@@ -1025,6 +1027,8 @@ struct App {
     approved_category: String,
     category_filter: String,
     tag_filter: String,
+    text_query: String,
+    text_matches: Option<(HashSet<String>, usize)>,
 }
 impl App {
     fn new() -> Self {
@@ -1118,6 +1122,8 @@ impl App {
             approved_category: String::new(),
             category_filter: String::new(),
             tag_filter: String::new(),
+            text_query: String::new(),
+            text_matches: None,
         }
     }
     fn start(&mut self, j: Job) {
@@ -1179,9 +1185,11 @@ impl App {
                         self.selected
                             .retain(|key| r.iter().any(|row| &row.media.key == key));
                         self.rows = r;
+                        self.text_matches = None;
                         self.library_page = 0;
                     }
                     Ok(Msg::MediaRow(updated)) => {
+                        self.text_matches = None;
                         if let Some(row) = self
                             .rows
                             .iter_mut()
@@ -1189,6 +1197,10 @@ impl App {
                         {
                             *row = *updated;
                         }
+                    }
+                    Ok(Msg::TextMatches(keys, unreadable)) => {
+                        self.text_matches = Some((keys, unreadable));
+                        self.library_page = 0;
                     }
                     Ok(Msg::ReviewLoaded(loaded)) => {
                         let (media, review) = *loaded;
@@ -1641,6 +1653,61 @@ fn whisper_ui(ui: &mut egui::Ui, c: &mut Config, tab: &mut usize) {
     }
 }
 impl App {
+    fn search_saved_text(&mut self) {
+        let query = self.text_query.trim().to_lowercase();
+        if query.is_empty() || self.rx.is_some() {
+            return;
+        }
+        let media: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| row.transcript || row.vision_frames.is_some())
+            .map(|row| row.media.clone())
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        let config = self.config.clone();
+        self.active_job = Job::SearchText;
+        self.text_matches = None;
+        self.progress = ("Searching saved text".into(), 0.);
+        self.stage_progress = None;
+        self.scan_count = None;
+        self.batch_summary = None;
+        self.rx = Some(rx);
+        thread::spawn(move || {
+            let result = (|| -> Result<()> {
+                let root = root(&config)?;
+                let mut matches = HashSet::new();
+                let mut unreadable = 0;
+                let total = media.len();
+                for (i, item) in media.into_iter().enumerate() {
+                    safety::check_cancel(&cancel)?;
+                    match library::matches_saved_text(&root, &item, &query, &cancel) {
+                        Ok(true) => {
+                            matches.insert(item.key);
+                        }
+                        Ok(false) => (),
+                        Err(_) => unreadable += 1,
+                    }
+                    if i % 32 == 0 {
+                        let _ = tx.send(Msg::Progress(
+                            "Searching saved text".into(),
+                            (i + 1) as f32 / total as f32,
+                        ));
+                    }
+                }
+                safety::check_cancel(&cancel)?;
+                let _ = tx.send(Msg::TextMatches(matches, unreadable));
+                Ok(())
+            })();
+            if let Err(ref error) = result {
+                status(&tx, format!("Saved text search: {error:#}"));
+            }
+            let _ = tx.send(Msg::Done(result.is_ok()));
+        });
+    }
+
     fn whisper_presets(&mut self, ui: &mut egui::Ui) {
         ui.collapsing("Custom presets", |ui| {
             let mut action = None;
@@ -1673,6 +1740,33 @@ impl App {
         const PAGE_SIZE: usize = 50;
         let mut changed = false;
         ui.collapsing("Search filters", |ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let label = ui.label("Transcript or on-screen text");
+                    let response = ui
+                        .text_edit_singleline(&mut self.text_query)
+                        .labelled_by(label.id);
+                    if response.changed() {
+                        self.text_matches = None;
+                        changed = true;
+                    }
+                    let search = ui.add_enabled(
+                        !self.text_query.trim().is_empty(),
+                        egui::Button::new("Search saved text"),
+                    );
+                    if search.clicked()
+                        || (response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                    {
+                        self.search_saved_text();
+                    }
+                });
+            });
+            if let Some((_, skipped)) = &self.text_matches {
+                if *skipped != 0 {
+                    ui.label(format!("Could not verify saved text for {skipped} videos"));
+                }
+            }
             for (label, value, hint) in [
                 ("Folder contains", &mut self.search.folder, "Camera Roll"),
                 ("Extension", &mut self.search.extension, "mp4"),
@@ -1749,6 +1843,19 @@ impl App {
         if changed {
             self.library_page = 0;
         }
+        if self.text_matches.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Saved text contains “{}”", self.text_query.trim()));
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Clear saved text filter"))
+                    .clicked()
+                {
+                    self.text_query.clear();
+                    self.text_matches = None;
+                    self.library_page = 0;
+                }
+            });
+        }
         let filter = match self.search.filter() {
             Ok(filter) => filter,
             Err(error) => {
@@ -1761,6 +1868,11 @@ impl App {
             .rows
             .iter()
             .filter(|r| filter.matches(&r.media, r.date, r.transcript, r.tags))
+            .filter(|r| {
+                self.text_matches
+                    .as_ref()
+                    .is_none_or(|(keys, _)| keys.contains(&r.media.key))
+            })
             .filter(|r| {
                 self.category_filter.is_empty()
                     || r.category.as_deref() == Some(self.category_filter.as_str())
@@ -2374,6 +2486,7 @@ impl App {
             self.stage_ready = [false; 3];
             self.checks.clear();
             self.rows.clear();
+            self.text_matches = None;
             self.selected.clear();
             self.review_media = None;
             self.review_data = None;
