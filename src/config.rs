@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn whisper_path(relative: &str) -> String {
     std::env::var_os("HOME")
@@ -135,7 +135,45 @@ pub struct VisionModel {
 }
 impl VisionModel {
     pub fn configured(&self) -> bool {
-        !self.server.is_empty() || !self.weights.is_empty() || !self.projector.is_empty()
+        !self.server.is_empty()
+            || !self.weights.is_empty()
+            || !self.projector.is_empty()
+            || self.checkout_pair().is_some()
+    }
+
+    pub fn with_local_defaults(&self) -> Self {
+        self.with_models_in(Self::checkout_models())
+    }
+
+    fn with_models_in(&self, folder: &Path) -> Self {
+        let mut model = self.clone();
+        if model.server.is_empty() {
+            model.server = "llama-server".into();
+        }
+        if let Some([weights, projector]) = self.model_pair_in(folder) {
+            model.weights = weights.to_string_lossy().into_owned();
+            model.projector = projector.to_string_lossy().into_owned();
+        }
+        model
+    }
+
+    fn checkout_pair(&self) -> Option<[PathBuf; 2]> {
+        self.model_pair_in(Self::checkout_models())
+    }
+
+    fn checkout_models() -> &'static Path {
+        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/models"))
+    }
+
+    fn model_pair_in(&self, folder: &Path) -> Option<[PathBuf; 2]> {
+        if !self.weights.is_empty() || !self.projector.is_empty() {
+            return None;
+        }
+        let paths = [
+            folder.join("Qwen3.5-4B-Q4_K_M.gguf"),
+            folder.join("mmproj-Qwen3.5-4B-Q8_0.gguf"),
+        ];
+        paths.iter().all(|path| path.is_file()).then_some(paths)
     }
 }
 
@@ -396,6 +434,34 @@ impl Whisper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vision_defaults_require_a_pair_and_preserve_explicit_paths() {
+        let folder = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&folder).unwrap();
+        let weights = folder.join("Qwen3.5-4B-Q4_K_M.gguf");
+        let projector = folder.join("mmproj-Qwen3.5-4B-Q8_0.gguf");
+        std::fs::File::create_new(&weights).unwrap();
+        let model = VisionModel::default();
+        assert!(model.with_models_in(&folder).weights.is_empty());
+        std::fs::File::create_new(&projector).unwrap();
+        let defaults = model.with_models_in(&folder);
+        assert_eq!(defaults.server, "llama-server");
+        assert_eq!(Path::new(&defaults.weights), weights);
+        assert_eq!(Path::new(&defaults.projector), projector);
+
+        let explicit = VisionModel {
+            server: "/opt/local/bin/llama-server".into(),
+            weights: "/alternate/model.gguf".into(),
+            ..model
+        };
+        let resolved = explicit.with_models_in(&folder);
+        assert_eq!(resolved.server, explicit.server);
+        assert_eq!(resolved.weights, explicit.weights);
+        assert!(resolved.projector.is_empty());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn new_parameters() {
         let mut w = Whisper {

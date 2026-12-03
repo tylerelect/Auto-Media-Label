@@ -18,3 +18,6 @@ Desktop.ini
 # Generated Rust and native build outputs
 /target/
 /native/diagnostics
+
+# Local vision model weights and projectors
+/models/

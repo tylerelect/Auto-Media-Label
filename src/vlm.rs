@@ -46,6 +46,7 @@ fn gguf(path: &str) -> Result<PathBuf> {
 }
 
 pub fn diagnose(config: &VisionModel, cancel: &AtomicBool) -> Result<String> {
+    let config = config.with_local_defaults();
     gguf(&config.weights)?;
     gguf(&config.projector)?;
     let help = MediaSandbox::default().short(&config.server, &["--help"], cancel)?;
@@ -58,6 +59,7 @@ pub fn diagnose(config: &VisionModel, cancel: &AtomicBool) -> Result<String> {
 
 impl LocalModel {
     pub fn read(config: &VisionModel, cancel: &AtomicBool) -> Result<Self> {
+        let config = config.with_local_defaults();
         let server = safety::resolve_executable(&config.server)?;
         let weights = gguf(&config.weights)?;
         let projector = gguf(&config.projector)?;

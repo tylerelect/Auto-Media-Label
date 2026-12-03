@@ -58,7 +58,14 @@ In the app, run diagnostics and scan the network. Select recordings in **Stages*
 
 Set **Short-form source folder** or **Non-short-form source folder** only for a verified collection. Paths are relative to the scanned WebDAV folder. Enter `.` to trust the entire scanned collection. Leave both blank for a mixed collection. Repeated platform branding and a creator handle can establish short form. Clip length and orientation do not determine it.
 
-For optional multimodal review, use a compatible local Metal build of `llama-server`, the Qwen3.5-4B Q4_K_M GGUF, and its Q8_0 projector. Configure the three paths in **Application settings → Vision**. LFM3-VL-2B and its matching projector can use the same fields for comparison. The app only opens local model files. Apple Vision runs first, and optional inference uses at most three images per clip. The Apple Vision fallback samples four frames when available memory is low. The supervised local process stops after each clip or when its sampled physical footprint reaches 10 GB. The watchdog measures process memory at intervals.
+For optional multimodal review, create `models/` in the checkout with `mkdir -p models`. Save both files there under these names:
+
+- `models/Qwen3.5-4B-Q4_K_M.gguf`
+- `models/mmproj-Qwen3.5-4B-Q8_0.gguf`
+
+Git ignores this folder. Builds from this checkout use the pair when both model fields are blank. Use a compatible local Metal build of `llama-server` on your `PATH` or in a standard Homebrew location. **Application settings → Vision** still accepts explicit paths for a different runtime, model and projector. Use those fields for LFM3-VL-2B comparisons or when you move the models. The app opens local files and never downloads weights.
+
+Apple Vision runs first. Optional inference uses at most three images per clip. Under low memory, Apple Vision samples four frames. The local process stops after each clip or when its sampled physical footprint reaches 10 GB. The watchdog samples process memory at intervals.
 
 A visual tag identifies observed content. A piano or organ playing tag also requires visible key interaction that overlaps sustained SoundAnalysis evidence for that instrument. Classifications and evidence remain local.
 
