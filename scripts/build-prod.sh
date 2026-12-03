@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --launch ) ]]; then
+    printf 'Usage: %s [--launch]\n' "${0##*/}" >&2
+    exit 2
+fi
+
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd -- "$root"
 
@@ -67,3 +72,6 @@ plutil -lint "$app/Contents/Info.plist"
 printf 'macOS bundle: %s\n' "$app"
 printf 'Production build: %s\n' "$dist"
 printf 'Run from that directory: ./photoprism-organizer /absolute/path/to/config.toml\n'
+if [[ ${1:-} == --launch ]]; then
+    /usr/bin/open -n "$app"
+fi

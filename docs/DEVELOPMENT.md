@@ -35,12 +35,13 @@ The app looks for `llama-server` on `PATH` and in standard Homebrew locations be
 
 ## Build and open the production app
 
-From the checkout, run:
+Quit any running copy of Media Label. From the checkout, run:
 
 ```sh
-./scripts/build-prod.sh
-open "target/prod/Media Label.app"
+./launch_build_release
 ```
+
+The launcher builds the Rust release and opens the resulting app bundle. Run `./scripts/build-prod.sh` for a build only.
 
 ## Troubleshooting
 

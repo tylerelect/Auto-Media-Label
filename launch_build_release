@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+export PATH="$PATH:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
+
+# Reuse the temporary toolchain on the development Mac when no Cargo is installed on PATH.
+temporary_bin="/private/tmp/auto-media-rustup/toolchains/stable-aarch64-apple-darwin/bin"
+if [[ -z "${CARGO:-}" ]] && ! command -v cargo >/dev/null && [[ -x "$temporary_bin/cargo" && -d /private/tmp/auto-media-cargo ]]; then
+    export PATH="$temporary_bin:$PATH"
+    export CARGO_HOME="${CARGO_HOME:-/private/tmp/auto-media-cargo}"
+fi
+
+exec "$root/scripts/build-prod.sh" --launch
