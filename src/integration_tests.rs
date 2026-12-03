@@ -1235,7 +1235,10 @@ class Handler(BaseHTTPRequestHandler):
         images = [item for item in content if item['type'] == 'image_url']
         assert 1 <= len(images) <= 3
         assert all(item['image_url']['url'].startswith('data:image/png;base64,') for item in images)
-        schema = request['response_format']['schema']['properties']
+        response_format = request['response_format']
+        assert response_format['type'] == 'json_schema'
+        assert response_format['json_schema']['strict']
+        schema = response_format['json_schema']['schema']['properties']
         time = schema['subject_timestamp_ms']['anyOf'][0]['enum'][0]
         answer = {'observations':[{'label':'strength_training_activity','timestamp_ms':time}],
                   'subject':'strength training','subject_timestamp_ms':time}

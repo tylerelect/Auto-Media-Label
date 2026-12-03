@@ -418,7 +418,9 @@ fn request(images: &[PathBuf], timestamps: &[u64], contact_sheet: bool) -> Resul
         "chat_template_kwargs":{"enable_thinking":false}, "reasoning_effort":"none",
         "temperature":0.7, "top_p":0.8, "top_k":20, "presence_penalty":1.5,
         "seed":42, "max_tokens":256, "cache_prompt":false,
-        "response_format":{"type":"json_schema","schema":schema}
+        "response_format":{"type":"json_schema","json_schema":{
+            "name":"visual_evidence","strict":true,"schema":schema
+        }}
     }))
 }
 
