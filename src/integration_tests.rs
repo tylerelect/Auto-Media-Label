@@ -1259,6 +1259,36 @@ fn real_vision_analyzes_silent_video_from_cache_and_direct_stream() {
     )
     .unwrap();
     assert_eq!(short.artifact.detail["ocr_frames_examined"], 1);
+    if std::env::var_os("ORGANIZER_TEST_QWEN").is_some() {
+        let local_config = Config {
+            vision_model: Default::default(),
+            ..stream_config.clone()
+        };
+        let local = crate::vision::analyze(
+            &local_config,
+            &stream_root,
+            &dav,
+            &media,
+            &cancel,
+            false,
+            |_, _| {},
+        )
+        .unwrap();
+        let report: serde_json::Value = safety::read_json(&local.path.join("vision.json")).unwrap();
+        assert_eq!(
+            report["local_model_status"], "complete",
+            "{}",
+            report["local_model"]
+        );
+        let result = &report["local_model"]["result"];
+        assert_eq!(result["timestamps_ms"].as_array().unwrap().len(), 3);
+        assert_eq!(result["answer"]["observations"], serde_json::json!([]));
+        assert!(result["answer"]["subject"].is_null());
+        println!(
+            "Qwen blank-video check passed, peak process footprint: {} bytes",
+            result["peak_bytes"]
+        );
+    }
     let mock = directory.join("mock-llama");
     let python = safety::resolve_executable("python3").unwrap();
     fs::write(&mock, format!("#!{}\n{}", python.display(), r#"
@@ -1404,6 +1434,23 @@ HTTPServer(('127.0.0.1', port), Handler).serve_forever()
     assert_eq!(fallback.artifact.detail["local_model_status"], "failed");
     assert_eq!(fallback.artifact.detail["frames_examined"], 6);
     pipeline::validate_saved(&stream_root, &fallback, &cancel).unwrap();
+}
+
+#[test]
+fn named_whisper_preset_round_trips_without_replacing_existing_files() {
+    let root = output();
+    let mut config = Config {
+        output: root.to_str().unwrap().into(),
+        min_free_gib: 0,
+        ..Config::default()
+    };
+    config.whisper_settings.beam = 3;
+    crate::whisper_preset(&mut config, "Journal 1", true).unwrap();
+    config.whisper_settings.beam = 7;
+    assert!(crate::whisper_preset(&mut config, "Journal 1", true).is_err());
+    assert!(crate::whisper_preset(&mut config, "../escape", true).is_err());
+    crate::whisper_preset(&mut config, "Journal 1", false).unwrap();
+    assert_eq!(config.whisper_settings.beam, 3);
 }
 
 #[test]

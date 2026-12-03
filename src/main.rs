@@ -27,6 +27,7 @@ use pipeline::Stage;
 use std::{
     collections::HashSet,
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -166,6 +167,43 @@ fn root(c: &Config) -> Result<PathBuf> {
     }
     Ok(root)
 }
+
+fn whisper_preset(c: &mut Config, name: &str, save: bool) -> Result<()> {
+    ensure!(
+        (1..=64).contains(&name.len())
+            && name.bytes().any(|b| b.is_ascii_alphanumeric())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b" -_".contains(&b)),
+        "Enter a preset name with 1–64 letters, digits, spaces, hyphens, or underscores"
+    );
+    let root = root(c)?;
+    let directory = Path::new("whisper-presets");
+    let file = format!("{name}.toml");
+    const MAX_BYTES: usize = 256 * 1024;
+    if save {
+        c.whisper_settings.args()?;
+        let profile = toml::to_string_pretty(&c.whisper_settings)?;
+        ensure!(profile.len() <= MAX_BYTES, "Whisper preset exceeds 256 KiB");
+        safety::free(&root, c.min_free_gib, profile.len() as u64)?;
+        let path = safety::dir(&root, directory)?.join(file);
+        safety::write_new(&path, profile.as_bytes())
+            .context("Save preset. Use a new name if it already exists")?;
+    } else {
+        let path = root.join(directory).join(file);
+        let mut profile = String::new();
+        safety::open_artifact(&path)
+            .context("Open preset")?
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_string(&mut profile)?;
+        ensure!(profile.len() <= MAX_BYTES, "Whisper preset exceeds 256 KiB");
+        let settings: config::Whisper = toml::from_str(&profile).context("Read preset settings")?;
+        settings.args()?;
+        c.whisper_settings = settings;
+    }
+    Ok(())
+}
+
 fn rows(root: &Path, media: &[Media]) -> Vec<Row> {
     media.iter().map(|m| media_row(root, m)).collect()
 }
@@ -953,6 +991,8 @@ struct App {
     stage_page: usize,
     tab: usize,
     whisper_tab: usize,
+    whisper_preset_name: String,
+    whisper_preset_status: String,
     checks: Vec<Check>,
     rows: Vec<Row>,
     selected: HashSet<String>,
@@ -1044,6 +1084,8 @@ impl App {
             stage_page: 0,
             tab: 0,
             whisper_tab: 0,
+            whisper_preset_name: String::new(),
+            whisper_preset_status: String::new(),
             checks: vec![],
             rows: vec![],
             selected: HashSet::new(),
@@ -1551,7 +1593,7 @@ fn whisper_ui(ui: &mut egui::Ui, c: &mut Config, tab: &mut usize) {
             ("Fast", 1, 1, 0.0, true),
             ("Balanced", 5, 5, 0.0, false),
             ("High accuracy", 8, 8, 0.0, false),
-            ("Speech-heavy journal", 5, 5, 0.0, true),
+            ("Personal journal", 5, 5, 0.0, true),
         ] {
             if ui.button(name).clicked() {
                 w.beam = beam;
@@ -1559,6 +1601,12 @@ fn whisper_ui(ui: &mut egui::Ui, c: &mut Config, tab: &mut usize) {
                 w.temperature = temp;
                 w.no_fallback = nf;
             }
+        }
+        if ui.button("Music recording")
+            .on_hover_text("Disable voice activity detection for recordings with accompaniment. This may increase transcription errors during music.")
+            .clicked()
+        {
+            w.vad = false;
         }
     });
     if ui
@@ -1593,6 +1641,34 @@ fn whisper_ui(ui: &mut egui::Ui, c: &mut Config, tab: &mut usize) {
     }
 }
 impl App {
+    fn whisper_presets(&mut self, ui: &mut egui::Ui) {
+        ui.collapsing("Custom presets", |ui| {
+            let mut action = None;
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label("Preset name");
+                ui.text_edit_singleline(&mut self.whisper_preset_name)
+                    .labelled_by(label.id);
+                if ui.button("Save preset").clicked() {
+                    action = Some(true);
+                }
+                if ui.button("Load preset").clicked() {
+                    action = Some(false);
+                }
+            });
+            if let Some(save) = action {
+                self.whisper_preset_status =
+                    match whisper_preset(&mut self.config, self.whisper_preset_name.trim(), save) {
+                        Ok(()) if save => "Preset saved".into(),
+                        Ok(()) => "Preset loaded".into(),
+                        Err(error) => format!("{error:#}"),
+                    };
+            }
+            if !self.whisper_preset_status.is_empty() {
+                ui.label(&self.whisper_preset_status);
+            }
+        });
+    }
+
     fn show_library_page(&mut self, ui: &mut egui::Ui, busy: bool) {
         const PAGE_SIZE: usize = 50;
         let mut changed = false;
@@ -2279,7 +2355,8 @@ impl App {
                         ui.heading("Whisper configuration");
                         let old = serde_json::to_vec(&self.config).ok();
                         ui.add_enabled_ui(!busy, |ui| {
-                            whisper_ui(ui, &mut self.config, &mut self.whisper_tab)
+                            whisper_ui(ui, &mut self.config, &mut self.whisper_tab);
+                            self.whisper_presets(ui);
                         });
                         self.invalidate_after_config_edit(old);
                     }

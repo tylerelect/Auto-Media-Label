@@ -61,6 +61,7 @@ Run `python3 scripts/score-vision.py /absolute/path/to/manifest.json` to score a
 - Set one to four audio workers for audio-only batches. Inference runs serially. Audio extraction uses the first audio stream.
 - Without a compatible persistent worker, a transcription-only run reuses one Whisper model load for up to four eligible WAVs when the CLI advertises multiple inputs and the profile uses one processor. Each WAV gets its own validated output version. Failed groups retry files separately with the same profile.
 - Set an optional **Alternate Whisper benchmark profile** to compare two profiles on the same WAV prefix. Provide a TOML file containing the settings from `[whisper_settings]` without that table header.
+- In **Whisper Configuration → Custom presets**, enter a name to save or load your Whisper settings. Presets live under `whisper-presets/` in the output root and use the benchmark profile format. Save revisions under a new name.
 
 ## Output layout
 
