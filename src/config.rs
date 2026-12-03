@@ -148,13 +148,54 @@ impl VisionModel {
     fn with_models_in(&self, folder: &Path) -> Self {
         let mut model = self.clone();
         if model.server.is_empty() {
-            model.server = "llama-server".into();
+            model.server = Self::local_server()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "llama-server".into());
         }
         if let Some([weights, projector]) = self.model_pair_in(folder) {
             model.weights = weights.to_string_lossy().into_owned();
             model.projector = projector.to_string_lossy().into_owned();
         }
         model
+    }
+
+    fn local_server() -> Option<PathBuf> {
+        let home = std::env::var_os("HOME").map(PathBuf::from)?;
+        let architecture = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" => "x64",
+            arch => arch,
+        };
+        Self::local_server_in(&home.join(".lmstudio/extensions/backends"), architecture)
+    }
+
+    fn local_server_in(backends: &Path, architecture: &str) -> Option<PathBuf> {
+        let prefix = format!("llama.cpp-mac-{architecture}-");
+        std::fs::read_dir(backends)
+            .ok()?
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                let version = name.strip_prefix(&prefix)?.rsplit('-').next()?;
+                let version = version
+                    .split('.')
+                    .map(str::parse::<u32>)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .ok()?;
+                let server = entry.path().join("llama-server");
+                let metadata = std::fs::metadata(&server).ok()?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if metadata.permissions().mode() & 0o111 == 0 {
+                        return None;
+                    }
+                }
+                metadata.is_file().then_some((version, server))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, server)| server)
     }
 
     fn checkout_pair(&self) -> Option<[PathBuf; 2]> {
@@ -446,7 +487,7 @@ mod tests {
         assert!(model.with_models_in(&folder).weights.is_empty());
         std::fs::File::create_new(&projector).unwrap();
         let defaults = model.with_models_in(&folder);
-        assert_eq!(defaults.server, "llama-server");
+        assert!(defaults.server.ends_with("llama-server"));
         assert_eq!(Path::new(&defaults.weights), weights);
         assert_eq!(Path::new(&defaults.projector), projector);
 
@@ -459,6 +500,25 @@ mod tests {
         assert_eq!(resolved.server, explicit.server);
         assert_eq!(resolved.weights, explicit.weights);
         assert!(resolved.projector.is_empty());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selects_highest_executable_lm_studio_backend_for_architecture() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        for version in ["2.9.0", "2.84.0"] {
+            let server = folder
+                .join(format!("llama.cpp-mac-arm64-metal-{version}"))
+                .join("llama-server");
+            std::fs::create_dir_all(server.parent().unwrap()).unwrap();
+            std::fs::write(&server, b"local runtime").unwrap();
+            std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let selected = VisionModel::local_server_in(&folder, "arm64").unwrap();
+        assert!(selected.starts_with(folder.join("llama.cpp-mac-arm64-metal-2.84.0")));
         std::fs::remove_dir_all(folder).unwrap();
     }
 

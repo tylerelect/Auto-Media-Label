@@ -25,7 +25,7 @@ Leave both model path fields blank to use these files from the checkout:
 - `models/Qwen3.5-4B-Q4_K_M.gguf`
 - `models/mmproj-Qwen3.5-4B-Q8_0.gguf`
 
-Use `llama-server` on your `PATH` or enter its absolute path in **Options → Application Settings → Vision**. Apple Vision still works without Qwen.
+The app discovers an installed LM Studio `llama-server` on Apple Silicon or Intel. Otherwise, put `llama-server` on `PATH` or enter its absolute path in **Options → Application Settings → Vision**. Apple Vision still works without Qwen.
 
 ## Process a test clip
 

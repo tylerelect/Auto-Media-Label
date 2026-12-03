@@ -1214,6 +1214,7 @@ import sys
 key = sys.argv[sys.argv.index('--api-key') + 1]
 port = int(sys.argv[sys.argv.index('--port') + 1])
 assert '--offline' in sys.argv and sys.argv[sys.argv.index('--reasoning') + 1] == 'off'
+assert sys.argv[sys.argv.index('--image-min-tokens') + 1] == '1024'
 
 class Handler(BaseHTTPRequestHandler):
     def reply(self, code, body):
@@ -1232,6 +1233,7 @@ class Handler(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         assert request['chat_template_kwargs'] == {'enable_thinking': False}
         content = request['messages'][0]['content']
+        assert 'blank, obscured, or ambiguous frame is not evidence' in content[0]['text']
         images = [item for item in content if item['type'] == 'image_url']
         assert 1 <= len(images) <= 3
         assert all(item['image_url']['url'].startswith('data:image/png;base64,') for item in images)
