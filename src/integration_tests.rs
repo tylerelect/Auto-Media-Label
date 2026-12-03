@@ -1169,6 +1169,17 @@ fn real_vision_analyzes_silent_video_from_cache_and_direct_stream() {
     assert_eq!(report["classifier_available"], true);
     assert_eq!(report["ocr_available"], true);
     assert_eq!(report["local_model_status"], "disabled");
+    assert_eq!(report["ocr"]["frames_examined"], 4);
+    let timeline = fs::read_to_string(saved.path.join("ocr.jsonl")).unwrap();
+    let timestamps: Vec<_> = timeline
+        .lines()
+        .map(|line| {
+            let sample: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(sample["text"], serde_json::json!([]));
+            sample["timestamp_ms"].as_u64().unwrap()
+        })
+        .collect();
+    assert_eq!(timestamps, [0, 1000, 2000, 3000]);
     let frames = report["frames"].as_array().unwrap();
     assert_eq!(frames.len(), 6);
     for (frame, expected_ms) in frames.iter().zip([200, 920, 1640, 2360, 3080, 3800]) {
@@ -1208,7 +1219,46 @@ fn real_vision_analyzes_silent_video_from_cache_and_direct_stream() {
         "strong-etag-conditional-range"
     );
     assert_eq!(streamed_report["frames"], report["frames"]);
+    assert_eq!(
+        fs::read_to_string(streamed.path.join("ocr.jsonl")).unwrap(),
+        timeline
+    );
     assert!(!stream_root.join("cache").exists());
+    let short_movie = directory.join("single-frame.mp4");
+    crate::process::short(
+        &stream_config.ffmpeg,
+        &[
+            "-nostdin",
+            "-n",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:size=320x240:rate=4",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "libx264",
+            short_movie.to_str().unwrap(),
+        ],
+        &cancel,
+    )
+    .unwrap();
+    let short_server = Server::new(fs::read(short_movie).unwrap(), "");
+    let short_dav = short_server.dav();
+    let short_media = short_dav.scan(&cancel, |_| {}).unwrap().remove(0);
+    let short = crate::vision::analyze(
+        &stream_config,
+        &output(),
+        &short_dav,
+        &short_media,
+        &cancel,
+        false,
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(short.artifact.detail["ocr_frames_examined"], 1);
     let mock = directory.join("mock-llama");
     let python = safety::resolve_executable("python3").unwrap();
     fs::write(&mock, format!("#!{}\n{}", python.display(), r#"

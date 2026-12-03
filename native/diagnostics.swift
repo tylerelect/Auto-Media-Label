@@ -4,6 +4,7 @@ import Vision
 import Metal
 import SoundAnalysis
 import CoreMedia
+import AVFoundation
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data((message + "\n").utf8)); exit(1)
@@ -30,6 +31,54 @@ private struct Detection: Encodable {
 private struct VisualFrame: Encodable {
     let objects: [Detection]
     let text: [Detection]
+}
+
+private func recognizedText(_ request: VNRecognizeTextRequest) -> [Detection] {
+    (request.results ?? []).prefix(32).compactMap {
+        guard let candidate = $0.topCandidates(1).first else { return nil }
+        return Detection(label: String(candidate.string.prefix(512)), score: candidate.confidence)
+    }
+}
+
+private struct OCRSecond: Encodable {
+    let timestamp_ms: Int64
+    let text: [Detection]
+}
+
+private func analyzeSecondFrames(_ path: String) throws {
+    enum OCRError: Error { case missingVideo, cannotDecode, invalidTimestamp }
+    let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+    guard let track = asset.tracks(withMediaType: .video).first else { throw OCRError.missingVideo }
+    let reader = try AVAssetReader(asset: asset)
+    let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+    ])
+    output.alwaysCopiesSampleData = false
+    guard reader.canAdd(output) else { throw OCRError.cannotDecode }
+    reader.add(output)
+    guard reader.startReading() else { throw reader.error ?? OCRError.cannotDecode }
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .fast
+    request.usesLanguageCorrection = false
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .sortedKeys
+    var second: Int64 = 0
+    while try autoreleasepool(invoking: {
+        guard let sample = output.copyNextSampleBuffer() else { return false }
+        guard CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample),
+                            CMTime(value: second, timescale: 1)) == 0,
+              let image = CMSampleBufferGetImageBuffer(sample) else {
+            throw OCRError.invalidTimestamp
+        }
+        try VNImageRequestHandler(cvPixelBuffer: image, options: [:]).perform([request])
+        let row = OCRSecond(timestamp_ms: second * 1000, text: recognizedText(request))
+        FileHandle.standardOutput.write(try encoder.encode(row) + Data([10]))
+        second += 1
+        return true
+    }) {}
+    guard reader.status == .completed, second > 0 else {
+        throw reader.error ?? OCRError.cannotDecode
+    }
 }
 
 private struct VisionReport: Encodable {
@@ -68,10 +117,7 @@ private func analyzeImages(_ paths: [String]) throws -> VisionReport {
                 objects: (classifierAvailable ? classifier.results ?? [] : []).prefix(12).map {
                     Detection(label: String($0.identifier.prefix(256)), score: $0.confidence)
                 },
-                text: (ocrAvailable ? ocr.results ?? [] : []).prefix(32).compactMap {
-                    guard let candidate = $0.topCandidates(1).first else { return nil }
-                    return Detection(label: String(candidate.string.prefix(512)), score: candidate.confidence)
-                }
+                text: ocrAvailable ? recognizedText(ocr) : []
             )
         }
     }
@@ -118,5 +164,9 @@ case "vision":
         FileHandle.standardOutput.write(encoded)
         FileHandle.standardOutput.write(Data([10]))
     } catch { fail("Vision: \(error)") }
-default: fail("Use metal, sound, analyze <wav>, or vision <image> ...")
+case "ocr-seconds":
+    guard args.count == 2 else { fail("ocr-seconds requires a local video sampled at one frame per second") }
+    do { try analyzeSecondFrames(args[1]) }
+    catch { fail("OCR: \(error)") }
+default: fail("Use metal, sound, analyze <wav>, vision <image> ..., or ocr-seconds <video>")
 }

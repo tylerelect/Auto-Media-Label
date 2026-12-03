@@ -27,7 +27,7 @@ See the [developer run guide](docs/DEVELOPMENT.md) for the launch command, confi
 
 ## Vision and classification
 
-1. Under **Stages**, select your videos, check **Analyze frames**, and click **Run**. Apple Vision samples up to six frames, including from direct WebDAV streams.
+1. Under **Stages**, select your videos, check **Analyze frames**, and click **Run**. The app reads on-screen text once per second, starting at 0 seconds. It saves `ocr.jsonl` with timestamps, text, and confidence scores in the vision folder shown in **Activity**. Empty seconds have an empty text list. The app retains the sampled input as `ocr-frames.mp4`.
 2. Check **Classify** to combine saved visual evidence with any available transcript and SoundAnalysis results. Silent videos can use visual evidence alone.
 3. Use **Run all** to run audio extraction, transcription, frame analysis, and classification in order. Enable **Analyze frames during automatic classification** to include vision in scheduled jobs.
 4. Use **Classification Review** to inspect the category, short-form status, suggested tags, and supporting evidence.
@@ -41,7 +41,7 @@ For optional multimodal review, create `models/` in the checkout with `mkdir -p 
 
 Git ignores this folder. Builds from this checkout use the pair when both model fields are blank. The app looks for `llama-server` on `PATH` and in standard Homebrew locations before checking installed LM Studio backends. **Application settings → Vision** still accepts explicit paths for another runtime, model or projector. Use those fields for LFM3-VL-2B comparisons or when you move the models. The app opens local files and never downloads weights. Qwen3.5 receives at least 1,024 image tokens per image to support visual grounding; the prompt tells it to abstain on blank or unclear frames.
 
-Apple Vision runs first. Optional inference uses at most three images per clip. Under low memory, Apple Vision samples four frames. The local process stops after each clip or when its sampled physical footprint reaches 10 GB. The watchdog samples process memory at intervals.
+Apple Vision handles the OCR timeline even with **Use Apple Vision only** enabled. For visual classification, the app separately samples up to six frames, or four under low memory. Optional Qwen inference uses at most three selected images per clip. The local process stops after each clip or when its sampled physical footprint reaches 10 GB. The watchdog samples process memory at intervals.
 
 A visual tag identifies observed content. A piano or organ playing tag also requires visible key interaction that overlaps sustained SoundAnalysis evidence for that instrument. Classifications and evidence remain local.
 
