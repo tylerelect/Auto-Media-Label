@@ -17,31 +17,7 @@ macOS-first Rust/egui desktop application under development. Rust builds and syn
 
 ## Run Media Label on macOS
 
-The app requires macOS 12 or newer, FFmpeg, FFprobe, Whisper.cpp and its model files. Building also requires Xcode Command Line Tools and Rust. Apple Silicon is recommended.
-
-For a Finder launch, use an existing configuration at `~/Library/Application Support/PhotoPrism Organizer/config.toml`. If you need a new configuration, copy `config.example.toml` there. Set the WebDAV URL, account and an existing local output directory. Select your cached Keychain credential in the configuration. HTTP requires `allow_http = true` and sends credentials in plaintext.
-
-From the repository root, build the production app:
-
-```sh
-./scripts/build-prod.sh
-```
-
-Open `target/prod/Media Label.app`, or run:
-
-```sh
-open "target/prod/Media Label.app"
-```
-
-For development, pass the same configuration to the launcher:
-
-```sh
-./scripts/launch-dev.sh "$HOME/Library/Application Support/PhotoPrism Organizer/config.toml"
-```
-
-Without an argument, the development launcher looks for `config.toml` in the repository. An explicit path overrides the Finder configuration. The launcher builds the Swift helper as needed.
-
-In the app, run diagnostics and scan the network. Select recordings in **Stages**, check the desired stages, and click **Run**. With no recordings selected, the app processes all discovered recordings. Use **Options** to adjust settings.
+See the [developer run guide](docs/DEVELOPMENT.md) for the launch command, configuration, and production build.
 
 ## Search, progress, and music
 
