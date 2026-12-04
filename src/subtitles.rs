@@ -1,3 +1,5 @@
+//! Validates Whisper SRT and produces separate annotated views. Original transcript artifacts retain their exact bytes and timing.
+
 use crate::pipeline::MusicWindow;
 use anyhow::{ensure, Context, Result};
 use std::fmt::Write;

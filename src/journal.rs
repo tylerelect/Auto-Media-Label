@@ -97,14 +97,10 @@ pub fn report(root: &Path) -> Result<BTreeMap<String, usize>> {
     Ok(counts)
 }
 pub fn known_no_audio(root: &Path, m: &Media) -> Result<bool> {
-    let parent = root.join("jobs").join(&m.key);
-    if !parent.exists() {
+    safety::validate_media(m)?;
+    let Some(parent) = safety::existing_dir(root, &Path::new("jobs").join(&m.key))? else {
         return Ok(false);
-    }
-    ensure!(
-        !fs::symlink_metadata(&parent)?.file_type().is_symlink(),
-        "Unsafe job history"
-    );
+    };
     for e in fs::read_dir(parent)? {
         let e = e?;
         if !e.file_type()?.is_dir() {
@@ -119,6 +115,7 @@ pub fn known_no_audio(root: &Path, m: &Media) -> Result<bool> {
                 && s.media.revision == m.revision
                 && s.stage == "audio"
                 && s.attempt == end.attempt
+                && e.file_name().to_str() == Some(s.attempt.as_str())
                 && end.state == "no_audio"
             {
                 return Ok(true);

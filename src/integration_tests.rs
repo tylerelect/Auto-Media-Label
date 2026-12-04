@@ -422,104 +422,6 @@ fn seed_audio_bytes(
 
 #[cfg(unix)]
 #[test]
-fn library_search_matches_verified_transcript_and_ocr_text() {
-    let root = output();
-    let media = seed_audio(&root);
-    let cancel = AtomicBool::new(false);
-    use pipeline::Stage;
-    let audio = pipeline::artifacts(&root, &media, Stage::Audio)
-        .unwrap()
-        .pop()
-        .unwrap();
-    let transcript = safety::new_media_run(&root, Stage::Transcript.folder(), &media).unwrap();
-    let transcript_text = transcript.join("transcript.txt");
-    safety::write_new(&transcript_text, "First line\nVoice Äudio\n".as_bytes()).unwrap();
-    safety::write_new(
-        &transcript.join("transcript.srt"),
-        b"1\n00:00:00,000 --> 00:00:02,000\nFirst line\nVoice \xc3\x84udio\n",
-    )
-    .unwrap();
-    pipeline::commit(
-        &root,
-        transcript,
-        &media,
-        Stage::Transcript,
-        "test".into(),
-        audio.artifact.id,
-        2.,
-        &["transcript.txt", "transcript.srt"],
-        serde_json::json!({}),
-        &cancel,
-    )
-    .unwrap();
-    let vision = safety::new_media_run(&root, Stage::Vision.folder(), &media).unwrap();
-    let ocr = vision.join("ocr.jsonl");
-    safety::json_new(
-        &vision.join("vision.json"),
-        &serde_json::json!({"ocr":{"file":"ocr.jsonl"}}),
-    )
-    .unwrap();
-    safety::write_new(
-        &ocr,
-        "{\"timestamp_ms\":0,\"text\":[{\"label\":\"On-screen Café\",\"score\":0.9}]}\n".as_bytes(),
-    )
-    .unwrap();
-    pipeline::commit(
-        &root,
-        vision,
-        &media,
-        Stage::Vision,
-        "test".into(),
-        String::new(),
-        2.,
-        &["vision.json", "ocr.jsonl"],
-        serde_json::json!({"frames_examined":1}),
-        &cancel,
-    )
-    .unwrap();
-    for (query, expected) in [
-        ("voice äudio", true),
-        ("screen café", true),
-        ("timestamp_ms", false),
-    ] {
-        assert_eq!(
-            crate::library::matches_saved_text(&root, &media, query, &cancel).unwrap(),
-            expected
-        );
-    }
-    let mut app = crate::App::empty(
-        Config {
-            output: root.to_str().unwrap().into(),
-            ..Config::default()
-        },
-        "test".into(),
-        String::new(),
-    );
-    app.rows = crate::rows(&root, std::slice::from_ref(&media));
-    app.text_query = "SCREEN CAFÉ".into();
-    app.search_saved_text();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while app.rx.is_some() {
-        app.poll();
-        assert!(std::time::Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
-    let (keys, unreadable) = app.text_matches.unwrap();
-    assert_eq!(keys, [media.key.clone()].into_iter().collect());
-    assert_eq!(unreadable, 0);
-    fs::write(&transcript_text, "Tampered transcript\n").unwrap();
-    assert!(crate::library::matches_saved_text(&root, &media, "screen café", &cancel).unwrap());
-    assert!(crate::library::matches_saved_text(&root, &media, "tampered", &cancel).is_err());
-    fs::write(
-        &ocr,
-        fs::read_to_string(&ocr).unwrap().replace("Café", "Bait"),
-    )
-    .unwrap();
-    assert!(crate::library::matches_saved_text(&root, &media, "bait", &cancel).is_err());
-}
-
-#[cfg(unix)]
-#[test]
 fn whisper_without_version_transcribes_and_detects_executable_changes() {
     use std::os::unix::fs::PermissionsExt;
     let root = output();
@@ -1227,10 +1129,6 @@ fn real_vision_analyzes_silent_video_from_cache_and_direct_stream() {
     let config = Config {
         min_free_gib: 0,
         native_helper: std::env::var("ORGANIZER_NATIVE_HELPER").unwrap(),
-        vision_model: crate::config::VisionModel {
-            disabled: true,
-            ..Default::default()
-        },
         ..Config::default()
     };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1266,18 +1164,6 @@ fn real_vision_analyzes_silent_video_from_cache_and_direct_stream() {
     assert_eq!(report["sf_status"], serde_json::Value::Null);
     assert_eq!(report["classifier_available"], true);
     assert_eq!(report["ocr_available"], true);
-    assert_eq!(report["local_model_status"], "disabled");
-    assert_eq!(report["ocr"]["frames_examined"], 4);
-    let timeline = fs::read_to_string(saved.path.join("ocr.jsonl")).unwrap();
-    let timestamps: Vec<_> = timeline
-        .lines()
-        .map(|line| {
-            let sample: serde_json::Value = serde_json::from_str(line).unwrap();
-            assert_eq!(sample["text"], serde_json::json!([]));
-            sample["timestamp_ms"].as_u64().unwrap()
-        })
-        .collect();
-    assert_eq!(timestamps, [0, 1000, 2000, 3000]);
     let frames = report["frames"].as_array().unwrap();
     assert_eq!(frames.len(), 6);
     for (frame, expected_ms) in frames.iter().zip([200, 920, 1640, 2360, 3080, 3800]) {
@@ -1317,76 +1203,7 @@ fn real_vision_analyzes_silent_video_from_cache_and_direct_stream() {
         "strong-etag-conditional-range"
     );
     assert_eq!(streamed_report["frames"], report["frames"]);
-    assert_eq!(
-        fs::read_to_string(streamed.path.join("ocr.jsonl")).unwrap(),
-        timeline
-    );
     assert!(!stream_root.join("cache").exists());
-    let short_movie = directory.join("single-frame.mp4");
-    crate::process::short(
-        &stream_config.ffmpeg,
-        &[
-            "-nostdin",
-            "-n",
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=blue:size=320x240:rate=4",
-            "-frames:v",
-            "1",
-            "-c:v",
-            "libx264",
-            short_movie.to_str().unwrap(),
-        ],
-        &cancel,
-    )
-    .unwrap();
-    let short_server = Server::new(fs::read(short_movie).unwrap(), "");
-    let short_dav = short_server.dav();
-    let short_media = short_dav.scan(&cancel, |_| {}).unwrap().remove(0);
-    let short = crate::vision::analyze(
-        &stream_config,
-        &output(),
-        &short_dav,
-        &short_media,
-        &cancel,
-        false,
-        |_, _| {},
-    )
-    .unwrap();
-    assert_eq!(short.artifact.detail["ocr_frames_examined"], 1);
-    if std::env::var_os("ORGANIZER_TEST_QWEN").is_some() {
-        let local_config = Config {
-            vision_model: Default::default(),
-            ..stream_config.clone()
-        };
-        let local = crate::vision::analyze(
-            &local_config,
-            &stream_root,
-            &dav,
-            &media,
-            &cancel,
-            false,
-            |_, _| {},
-        )
-        .unwrap();
-        let report: serde_json::Value = safety::read_json(&local.path.join("vision.json")).unwrap();
-        assert_eq!(
-            report["local_model_status"], "complete",
-            "{}",
-            report["local_model"]
-        );
-        let result = &report["local_model"]["result"];
-        assert_eq!(result["timestamps_ms"].as_array().unwrap().len(), 3);
-        assert_eq!(result["answer"]["observations"], serde_json::json!([]));
-        assert!(result["answer"]["subject"].is_null());
-        println!(
-            "Qwen blank-video check passed, peak process footprint: {} bytes",
-            result["peak_bytes"]
-        );
-    }
     let mock = directory.join("mock-llama");
     let python = safety::resolve_executable("python3").unwrap();
     fs::write(&mock, format!("#!{}\n{}", python.display(), r#"
@@ -1397,7 +1214,6 @@ import sys
 key = sys.argv[sys.argv.index('--api-key') + 1]
 port = int(sys.argv[sys.argv.index('--port') + 1])
 assert '--offline' in sys.argv and sys.argv[sys.argv.index('--reasoning') + 1] == 'off'
-assert sys.argv[sys.argv.index('--image-min-tokens') + 1] == '1024'
 
 class Handler(BaseHTTPRequestHandler):
     def reply(self, code, body):
@@ -1416,7 +1232,6 @@ class Handler(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         assert request['chat_template_kwargs'] == {'enable_thinking': False}
         content = request['messages'][0]['content']
-        assert 'blank, obscured, or ambiguous frame is not evidence' in content[0]['text']
         images = [item for item in content if item['type'] == 'image_url']
         assert 1 <= len(images) <= 3
         assert all(item['image_url']['url'].startswith('data:image/png;base64,') for item in images)
@@ -1440,7 +1255,6 @@ HTTPServer(('127.0.0.1', port), Handler).serve_forever()
     let model_config = Config {
         sf_source_folder: ".".into(),
         vision_model: crate::config::VisionModel {
-            disabled: false,
             server: mock.to_str().unwrap().into(),
             weights: weights.to_str().unwrap().into(),
             projector: projector.to_str().unwrap().into(),
@@ -1459,13 +1273,6 @@ HTTPServer(('127.0.0.1', port), Handler).serve_forever()
     )
     .unwrap();
     let report: serde_json::Value = safety::read_json(&visual.path.join("vision.json")).unwrap();
-    if report["local_model_status"] == "deferred" {
-        assert_eq!(report["frames"].as_array().unwrap().len(), 4);
-        assert_eq!(report["local_model"], serde_json::Value::Null);
-        pipeline::validate_saved(&stream_root, &visual, &cancel).unwrap();
-        eprintln!("Low memory: verified Apple Vision fallback. Local model checks skipped.");
-        return;
-    }
     assert_eq!(report["local_model_status"], "complete", "{report}");
     assert_eq!(
         report["local_model"]["result"]["timestamps_ms"]
@@ -1535,23 +1342,6 @@ HTTPServer(('127.0.0.1', port), Handler).serve_forever()
 }
 
 #[test]
-fn named_whisper_preset_round_trips_without_replacing_existing_files() {
-    let root = output();
-    let mut config = Config {
-        output: root.to_str().unwrap().into(),
-        min_free_gib: 0,
-        ..Config::default()
-    };
-    config.whisper_settings.beam = 3;
-    crate::whisper_preset(&mut config, "Journal 1", true).unwrap();
-    config.whisper_settings.beam = 7;
-    assert!(crate::whisper_preset(&mut config, "Journal 1", true).is_err());
-    assert!(crate::whisper_preset(&mut config, "../escape", true).is_err());
-    crate::whisper_preset(&mut config, "Journal 1", false).unwrap();
-    assert_eq!(config.whisper_settings.beam, 3);
-}
-
-#[test]
 fn durable_batch_keeps_checkpoints_and_rejects_changed_sources() {
     let root = output();
     let config = Config::default();
@@ -1574,4 +1364,34 @@ fn durable_batch_keeps_checkpoints_and_rejects_changed_sources() {
     media.revision = old_revision;
     batch.finish(&media).unwrap();
     assert!(crate::queue::Batch::resume(&root, &config, &[media]).is_err());
+}
+
+#[test]
+#[ignore = "requires macOS Vision helper and generated OCR fixture directory"]
+fn real_native_video_ocr_webdav_reuse() {
+    let root = output();
+    let fixtures = PathBuf::from(std::env::var("ORGANIZER_OCR_FIXTURES").unwrap());
+    let server = Server::new(fs::read(fixtures.join("captions.mp4")).unwrap(), "");
+    let dav = server.dav();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let media = dav.scan(&cancel, |_| {}).unwrap().remove(0);
+    let config = Config {
+        native_helper: std::env::var("ORGANIZER_NATIVE_HELPER").unwrap(),
+        min_free_gib: 0,
+        ocr_language_correction: false,
+        ..Config::default()
+    };
+    let first = crate::ocr::analyze(&config, &root, &dav, &media, &cancel, false, |_, _| {}).unwrap();
+    pipeline::validate_saved(&root, &first, &cancel).unwrap();
+    let second = crate::ocr::analyze(&config, &root, &dav, &media, &cancel, false, |_, _| {}).unwrap();
+    assert_eq!(first.artifact.id, second.artifact.id);
+    assert!(pipeline::artifacts(&root, &media, pipeline::Stage::Vision).unwrap().is_empty());
+    let direct = Config {direct_stream:true,..config.clone()};
+    let streamed = crate::ocr::analyze(&direct, &root, &dav, &media, &cancel, true, |_, _| {}).unwrap();
+    assert_eq!(streamed.artifact.detail["verification"], "strong-etag-conditional-range");
+    assert!(streamed.artifact.detail["source_sha256"].is_null());
+    cancel.store(true, Ordering::Relaxed);
+    assert!(crate::ocr::analyze(&config, &root, &dav, &media, &cancel, true, |_, _| {}).is_err());
+    assert_eq!(pipeline::artifacts(&root,&media,pipeline::Stage::Ocr).unwrap().len(),2);
+    assert!(server.requests.lock().unwrap().iter().all(|r| ["GET", "HEAD", "PROPFIND"].iter().any(|m| r.starts_with(m))));
 }

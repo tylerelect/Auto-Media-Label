@@ -1,0 +1,135 @@
+//! Explicit local compatibility check. It never processes media, contacts WebDAV,
+//! starts inference, downloads models or writes output. Runtime source verification
+//! and the actual stage pipeline remain authoritative.
+use crate::{config::Config, ocr, pipeline::{self, Saved, Stage}, safety, vision, webdav::{self, Media}};
+use anyhow::{ensure, Context, Result};
+use std::{path::{Path, PathBuf}, sync::{atomic::AtomicBool, OnceLock}};
+
+#[derive(Clone, Debug)]
+pub enum Decision {
+    Reuse(Saved), New(&'static str), Blocked(String), Conditional(String),
+}
+impl Decision {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Reuse(s) => format!("Reuse candidate: {} (source rechecked at execution)",s.artifact.id),
+            Self::New(reason) => format!("New run: {reason}"),
+            Self::Blocked(reason) => format!("Blocked: {reason}"),
+            Self::Conditional(reason) => format!("Conditional: {reason}"),
+        }
+    }
+    fn changes_parent(&self) -> bool { !matches!(self,Self::Reuse(_)) }
+}
+#[derive(Default)]
+pub struct Profiles {
+    audio: OnceLock<Result<String,String>>,
+    speech: OnceLock<Result<String,String>>,
+    vision: OnceLock<Result<vision::VisionProfile,String>>,
+    ocr: OnceLock<Result<ocr::ToolProfile,String>>,
+}
+fn check<T>(result:&Result<T,String>) -> Result<&T> { result.as_ref().map_err(|e|anyhow::anyhow!("{e}")) }
+fn capture<T>(r:Result<T>)->Result<T,String>{r.map_err(|e|format!("{e:#}"))}
+
+// Compare exactly the candidate execution would use; the newest valid run is
+// authoritative for subsequent stages, even when an older run matched settings.
+fn compare(saved:Option<&Saved>, fp:&str, force:bool, eligible:bool)->Decision {
+    if force { return Decision::New("Force is enabled"); }
+    match saved {
+        Some(s) if eligible && s.artifact.fingerprint==fp => Decision::Reuse(s.clone()),
+        Some(_) => Decision::New("settings, tools, source identity or engine status changed"),
+        None => Decision::New("no validated run for this lineage"),
+    }
+}
+struct Source { hash: Option<String>, cache: Option<PathBuf> }
+fn source(c:&Config,root:&Path,m:&Media,cancel:&AtomicBool)->Result<Source> {
+    if c.direct_stream {
+        ensure!(c.mounted_source.is_empty() && m.reliable && m.bytes.is_some_and(|n|n>0),"Direct mode requires strong ETag, size and no mount");
+        return Ok(Source{hash:None,cache:None});
+    }
+    if !c.mounted_source.is_empty() {
+        let path=webdav::mounted(c,m)?;
+        ensure!(!path.starts_with(root),"Input overlaps output root");
+        return Ok(Source{hash:Some(safety::hash_file(&path,cancel)?),cache:None});
+    }
+    let cache=webdav::existing_cached_input(root,m,cancel)?;
+    let hash=cache.as_ref().map(|p|safety::hash_artifact(p,cancel)).transpose()?;
+    Ok(Source{hash,cache})
+}
+
+pub struct Preview {
+    pub stages:Vec<(Stage,Option<Saved>,Decision)>,
+    pub cache:Option<PathBuf>,
+    pub scratch:Vec<(Stage,crate::inventory::ExtraFiles)>,
+}
+/// Predict execution without contacting WebDAV or starting inference. Upstream changes make downstream results conditional.
+pub fn evaluate(c:&Config,root:&Path,m:&Media,plan:&[Stage],force:bool,profiles:&Profiles,cancel:&AtomicBool)->Result<Preview> {
+    safety::check_cancel(cancel)?;
+    let audio=pipeline::latest(root,m,Stage::Audio,None,None,cancel)?;
+    let vision=pipeline::latest(root,m,Stage::Vision,None,None,cancel)?;
+    let speech=if let Some(a)=&audio {pipeline::latest(root,m,Stage::Transcript,Some(&a.artifact.id),None,cancel)?}else{None};
+    let parent=speech.as_ref().or(audio.as_ref()).or(vision.as_ref());
+    let classification=if let Some(p)=parent {pipeline::latest(root,m,Stage::Classification,Some(&p.artifact.id),None,cancel)?}else{None};
+    let ocr=pipeline::latest(root,m,Stage::Ocr,None,None,cancel)?;
+    let src=if plan.iter().any(|s|matches!(s,Stage::Audio|Stage::Vision|Stage::Ocr)){Some(source(c,root,m,cancel))}else{None};
+    let known_silent=!force && m.reliable && c.mounted_source.is_empty() && audio.is_none() && crate::journal::known_no_audio(root,m)?;
+    let mut stages=Vec::new(); let mut audio_changes=false; let mut speech_changes=false; let mut vision_changes=false;
+    for &stage in plan {
+        safety::check_cancel(cancel)?;
+        let saved=match stage {Stage::Audio=>audio.as_ref(),Stage::Transcript=>speech.as_ref(),Stage::Vision=>vision.as_ref(),Stage::Ocr=>ocr.as_ref(),Stage::Classification=>classification.as_ref()};
+        let decision=(|| -> Result<Decision> {
+            let require_source=||src.as_ref().context("Missing source check")?.as_ref().map_err(|e|anyhow::anyhow!("{e:#}"));
+            Ok(match stage {
+                Stage::Audio if known_silent => Decision::Blocked("known silent source; Force rechecks audio availability".into()),
+                Stage::Audio=> {
+                    let src=require_source()?;
+                    let fp=check(profiles.audio.get_or_init(||capture(pipeline::audio_profile(c,cancel).map(|p|p.1))))?;
+                    let same_mount=c.mounted_source.is_empty() || saved.is_some_and(|s|s.artifact.detail["source_hash"].as_str()==src.hash.as_deref());
+                    if !m.reliable && !force && saved.is_some() {Decision::New("source has no strong ETag; audio is regenerated")} else {compare(saved,fp,force,same_mount)}
+                },
+                Stage::Transcript if known_silent => Decision::Blocked("source has no audio".into()),
+                Stage::Transcript if audio_changes=> Decision::Conditional("depends on WAV extraction and its new lineage".into()),
+                Stage::Transcript if audio.is_none()=> Decision::Blocked("no validated WAV; select Extract WAV or Include required WAV".into()),
+                Stage::Transcript=> {let fp=check(profiles.speech.get_or_init(||capture(pipeline::whisper_profile(c,cancel).map(|p|p.1))))?;compare(saved,fp,force,true)},
+                Stage::Vision|Stage::Ocr=> {
+                    let src=require_source()?;
+                    if force {Decision::New("Force is enabled")}
+                    else if saved.is_none(){Decision::New("no validated saved run")}
+                    else if !c.direct_stream && src.hash.is_none(){Decision::Conditional("no verified cached source; exact fingerprint requires source preparation".into())}
+                    else if stage==Stage::Ocr {
+                        let profile=check(profiles.ocr.get_or_init(||capture(ocr::ToolProfile::read(c,cancel))))?;
+                        compare(saved,&profile.fingerprint(c,m,&src.hash)?,false,true)
+                    }else{
+                        let profile=check(profiles.vision.get_or_init(||capture(vision::VisionProfile::read(c,cancel))))?;
+                        if profile.reduced || profile.local_model.is_err(){Decision::Conditional("local model or memory readiness must be rechecked".into())}
+                        else{compare(saved,&profile.fingerprint(c,m,&src.hash)?,false,saved.is_some_and(|s|!matches!(s.artifact.detail["local_model_status"].as_str(),Some("failed"|"deferred"))))}
+                    }
+                },
+                Stage::Classification if audio_changes || speech_changes || vision_changes => Decision::Conditional("depends on new or conditional upstream evidence".into()),
+                Stage::Classification if parent.is_none()=> Decision::Blocked("no validated audio or selected-frame evidence".into()),
+                Stage::Classification if !(c.sound && audio.is_some()) && vision.is_none() && (c.ollama_model.is_empty() || speech.is_none()) => Decision::Blocked("no usable classification engine or selected-frame evidence".into()),
+                Stage::Classification if force=>Decision::New("Force is enabled"),
+                Stage::Classification if !c.ollama_model.is_empty() && speech.is_some()=>Decision::Conditional("local Ollama model digest is checked at execution; preview does not contact the service".into()),
+                Stage::Classification=> {
+                    let (_,fp)=pipeline::classification_fingerprint(c,audio.as_ref(),vision.as_ref(),"",cancel)?;
+                    compare(saved,&fp,false,saved.is_some_and(|s|s.artifact.detail["semantic_status"]!="unavailable"))
+                },
+            })
+        })().unwrap_or_else(|e|Decision::Blocked(format!("{e:#}")));
+        match stage {Stage::Audio=>audio_changes=decision.changes_parent() && !known_silent,Stage::Transcript=>speech_changes=decision.changes_parent() && !known_silent,Stage::Vision=>vision_changes=decision.changes_parent(),_=>{}}
+        stages.push((stage,saved.cloned(),decision));
+    }
+    let cache=src.and_then(|s|s.ok()).and_then(|s|s.cache);
+    let mut scratch=Vec::new();
+    for (stage,saved,_) in &stages {scratch.push((*stage,crate::inventory::extra_files(root,m,*stage,saved.as_ref(),cancel)?));}
+    safety::check_cancel(cancel)?;
+    Ok(Preview{stages,cache,scratch})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn force_and_missing_are_new_runs(){
+        assert!(matches!(compare(None,"fp",false,true),Decision::New(_)));
+        assert!(matches!(compare(None,"fp",true,true),Decision::New("Force is enabled")));
+    }
+}

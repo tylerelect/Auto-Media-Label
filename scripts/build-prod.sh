@@ -33,7 +33,7 @@ trap 'rm -rf -- "$build_dir"' EXIT
 
 swiftc -target "$arch-apple-macosx$deployment" -O -module-cache-path "$root/target/swift-module-cache" \
     native/diagnostics.swift -o "$build_dir/diagnostics" \
-    -framework Metal -framework SoundAnalysis -framework CoreMedia
+    -framework Metal -framework SoundAnalysis -framework CoreMedia -framework AVFoundation -framework CoreImage -framework CoreVideo
 "${CARGO:-cargo}" build --locked --target "$rust_target" --release --bin photoprism-organizer --target-dir "$root/target"
 
 dist="$root/target/prod"
@@ -72,6 +72,7 @@ plutil -lint "$app/Contents/Info.plist"
 printf 'macOS bundle: %s\n' "$app"
 printf 'Production build: %s\n' "$dist"
 printf 'Run from that directory: ./photoprism-organizer /absolute/path/to/config.toml\n'
+
 if [[ ${1:-} == --launch ]]; then
-    /usr/bin/open -n "$app"
+    /usr/bin/open "$app"
 fi

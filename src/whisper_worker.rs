@@ -1,3 +1,5 @@
+//! Persistent local Whisper worker client. Validates job boundaries, cancellation and generated outputs before publication.
+
 use crate::{pipeline::gpu_confirmed, process::MediaSandbox, safety};
 use anyhow::{ensure, Context, Result};
 use std::{
@@ -192,6 +194,11 @@ impl Session {
                     } else if let Some(backend) = &worker.metal {
                         log = format!("{backend} (retained context)\n{log}");
                     }
+                    // Cancellation or directory replacement can occur while the
+                    // final response is in the pipe. Do not accept it or retain
+                    // the worker until both checks pass.
+                    safety::check_cancel(cancel)?;
+                    guard()?;
                     worker.last_used = Instant::now();
                     self.worker = Some(worker);
                     return Ok((txt, srt, log, reused));

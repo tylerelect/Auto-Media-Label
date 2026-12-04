@@ -1,3 +1,5 @@
+// Persistent local whisper.cpp helper. Rust owns validated WAV inputs,
+// exclusive output directories, process lifetime, and final artifact publication.
 // Built against the local whisper.cpp CLI to share its decoder and subtitle formatters.
 #include "whisper.h"
 #include <iostream>

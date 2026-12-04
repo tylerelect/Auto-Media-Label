@@ -1,3 +1,5 @@
+//! Stores immutable discovery snapshots and derived content indexes. Artifact manifests are the source of truth; search never modifies source media.
+
 use crate::{safety, webdav::Media};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection};
@@ -74,4 +76,125 @@ pub fn changes(old: &[Media], new: &[Media]) -> Result<(usize, usize, usize, usi
         q("SELECT count(*) FROM new JOIN old USING(key) WHERE new.revision = old.revision")?,
         q("SELECT count(*) FROM old LEFT JOIN new USING(key) WHERE new.key IS NULL")?,
     ))
+}
+
+// Derived immutable content index. The original artifact manifests remain authoritative.
+use crate::{ocr, pipeline::{self, Saved, Stage}, subtitles};
+use std::{io::{BufRead, BufReader, Read}, sync::atomic::AtomicBool};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope { All, Ocr, Speech, Sound, Filename }
+impl Scope {
+    pub const ALL: [Self;5] = [Self::All,Self::Ocr,Self::Speech,Self::Sound,Self::Filename];
+    pub fn label(self)->&'static str {match self {Self::All=>"All",Self::Ocr=>"On-screen text — Apple Vision",Self::Speech=>"Speech — Whisper",Self::Sound=>"Sound — SoundAnalysis",Self::Filename=>"Filename"}}
+    fn key(self)->&'static str {match self {Self::All=>"",Self::Ocr=>"ocr",Self::Speech=>"speech",Self::Sound=>"sound",Self::Filename=>"filename"}}
+}
+#[derive(Clone, Debug)]
+pub struct Evidence {pub key:String,pub filename:String,pub source:String,pub start:u64,pub end:u64,pub requested_start:Option<u64>,pub requested_end:Option<u64>,pub text:String,pub time_basis:String}
+impl Evidence {
+    pub fn label(&self)->&'static str {match self.source.as_str(){"ocr"=>Scope::Ocr.label(),"ocr_alt"=>"On-screen text — alternative reading","speech"=>Scope::Speech.label(),"sound"=>Scope::Sound.label(),_=>Scope::Filename.label()}}
+}
+#[derive(Serialize,Deserialize)]
+struct ContentReceipt { fingerprint:String,sha256:String }
+struct Inputs<'a>{media:&'a Media,ocr:Option<Saved>,speech:Option<Saved>,sound:Option<Saved>,audio:Option<Saved>}
+
+/// WAV has no original container clock. Estimate its origin from the first
+/// audio stream selected by the extractor and the container start time.
+/// Unknown/negative offsets are not silently promoted to video timestamps.
+fn audio_origin_ms(meta: &serde_json::Value) -> Option<u64> {
+    fn seconds(v: &serde_json::Value) -> Option<f64> {
+        v.as_f64().or_else(|| v.as_str()?.parse().ok()).filter(|x| x.is_finite())
+    }
+    let audio = meta["streams"].as_array()?.iter().find(|s|s["codec_type"]=="audio")?;
+    let offset = seconds(&audio["start_time"])? - seconds(&meta["format"]["start_time"])?;
+    if !(0. ..=31_536_000.).contains(&offset) { return None; }
+    Some((offset * 1000.).round() as u64)
+}
+fn inputs<'a>(root:&Path,m:&'a Media,cancel:&AtomicBool)->Result<Inputs<'a>> {
+    let ocr=pipeline::latest(root,m,Stage::Ocr,None,None,cancel)?;
+    let audio=pipeline::latest(root,m,Stage::Audio,None,None,cancel)?;
+    let speech=if let Some(a)=&audio {pipeline::latest(root,m,Stage::Transcript,Some(&a.artifact.id),None,cancel)?}else{None};
+    let sound=crate::review::current_classification(root,m,cancel).ok().filter(|s|s.artifact.files.contains_key("sound-events.jsonl"));
+    safety::check_cancel(cancel)?;
+    Ok(Inputs{media:m,ocr,speech,sound,audio})
+}
+/// Rebuild or reopen a derived index keyed by the current validated evidence lineage.
+fn content_db(root:&Path,media:&[Media],cancel:&AtomicBool,mut progress:impl FnMut(usize,usize))->Result<Connection>{
+    let mut sources=Vec::new();
+    for (n,m) in media.iter().enumerate(){safety::check_cancel(cancel)?;sources.push(inputs(root,m,cancel)?);progress(n+1,media.len());}
+    let fingerprint=safety::hash_bytes(&serde_json::to_vec(&("content-index-v3",sources.iter().map(|i|(&i.media.key,&i.media.revision,&i.media.relative,[&i.ocr,&i.speech,&i.sound,&i.audio].map(|v|v.as_ref().map(|s|(&s.artifact.id,&s.artifact.files))))).collect::<Vec<_>>()))?);
+    let parent=safety::dir(root,Path::new("content-index/snapshots"))?;
+    for entry in fs::read_dir(&parent)? {safety::check_cancel(cancel)?;let entry=entry?;if !entry.file_type()?.is_dir(){continue;}let dir=entry.path();let Ok(receipt)=safety::read_json::<ContentReceipt>(&dir.join("manifest.json")) else{continue};let db=dir.join("index.sqlite");if receipt.fingerprint==fingerprint && safety::hash_artifact(&db,cancel).is_ok_and(|h|h==receipt.sha256){safety::check_cancel(cancel)?;return Ok(Connection::open_with_flags(db,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?);}}
+    let dir=safety::new_run(root,"content-index", "snapshots")?;
+    // new_run nests by key; reuse scans this same directory below.
+    let db=dir.join("index.sqlite");safety::create_new(&db)?;
+    let mut connection=Connection::open(&db)?;
+    connection.execute_batch("PRAGMA journal_mode=MEMORY; PRAGMA synchronous=FULL; CREATE TABLE evidence(key TEXT NOT NULL, filename TEXT NOT NULL, source TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, requested_start INTEGER, requested_end INTEGER, text TEXT NOT NULL, folded TEXT NOT NULL, time_basis TEXT NOT NULL); CREATE INDEX by_media ON evidence(key,start);")?;
+    let transaction=connection.transaction()?;
+    {
+        let mut statement=transaction.prepare("INSERT INTO evidence VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?;
+        for (n,i) in sources.iter().enumerate(){
+            safety::check_cancel(cancel)?;
+            // Only the derived index is shifted; original Whisper/SoundAnalysis
+            // artifacts retain their WAV-relative times and checksums.
+            let audio_origin = i.audio.as_ref().and_then(|a| safety::read_json::<serde_json::Value>(&a.path.join("source.json")).ok()).and_then(|v|audio_origin_ms(&v["ffprobe"]));
+            let mut add=|source:&str,start:u64,end:u64,requested:Option<(u64,u64)>,text:&str|->Result<()> {
+                safety::check_cancel(cancel)?;
+                let (offset, basis) = match source {
+                    "speech" | "sound" => match audio_origin {Some(n)=>(n,"audio_estimated"),None=>(0,"audio_relative")},
+                    "ocr" | "ocr_alt" => (0,"video_sample"),
+                    _ => (0,"none"),
+                };
+                let start=start.checked_add(offset).context("Evidence start overflow")?;
+                let end=end.checked_add(offset).context("Evidence end overflow")?;
+                statement.execute(params![i.media.key,i.media.relative,source,start,end,requested.map(|x|x.0),requested.map(|x|x.1),text,text.to_lowercase(),basis])?;Ok(())
+            };
+            add("filename",0,0,None,&i.media.relative)?;
+            if let Some(s)=&i.ocr {
+                ocr::intervals(s,cancel,|v|add("ocr",v.first_observed_ms,v.last_observed_ms,Some((v.first_requested_ms,v.last_requested_ms)),&v.text))?;
+                ocr::samples(s,cancel,|v|{
+                    if let Some(t)=v.timestamp_ms {
+                        let mut seen=std::collections::HashSet::new();
+                        for line in &v.text {for alt in &line.alternatives {if alt.label!=line.label && seen.insert(alt.label.as_str()) {add("ocr_alt",t,t,Some((v.requested_ms,v.requested_ms)),&alt.label)?;}}}
+                    } Ok(())
+                })?;
+            }
+            if let Some(s)=&i.speech {
+                let mut text=String::new();safety::open_artifact(&s.path.join("transcript.srt"))?.read_to_string(&mut text)?;
+                for cue in subtitles::cues(&text,s.artifact.duration)?{add("speech",cue.start,cue.end,None,&cue.text)?;}
+            }
+            if let Some(s)=&i.sound {
+                for line in BufReader::new(safety::open_artifact(&s.path.join("sound-events.jsonl"))?).lines(){safety::check_cancel(cancel)?;let line=line?;let v:serde_json::Value=serde_json::from_str(&line)?;if v.get("classifier").is_some() || v.get("completed").is_some(){continue;}let event:pipeline::SoundEvent=serde_json::from_value(v)?;ensure!(event.start.is_finite()&&event.start>=0.&&event.duration.is_finite()&&event.duration>0.,"Invalid sound event");add("sound",(event.start*1000.).round() as u64,((event.start+event.duration)*1000.).round() as u64,None,&format!("{} ({:.0}%)",event.label,event.confidence*100.))?;}
+            }
+            progress(n+1,sources.len());
+        }
+    }
+    transaction.commit()?;drop(connection);safety::check_cancel(cancel)?;
+    let sha256=safety::hash_artifact(&db,cancel)?;safety::check_cancel(cancel)?;safety::json_new(&dir.join("manifest.json"),&ContentReceipt{fingerprint,sha256})?;
+    Ok(Connection::open_with_flags(db,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?)
+}
+pub const EVIDENCE_PAGE:usize=200;
+/// Literal, parameterized substring query; OCR alternatives and speech retain separate source labels.
+pub fn search_evidence(root:&Path,media:&[Media],scope:Scope,query:&str,key:Option<&str>,anchor:Option<u64>,tracks:[bool;3],page:usize,cancel:&AtomicBool,progress:impl FnMut(usize,usize))->Result<(Vec<Evidence>,usize)> {
+    let db=content_db(root,media,cancel,progress)?;
+    let query=query.trim().to_lowercase();let key=key.unwrap_or("");let scope=scope.key();let anchor=anchor.unwrap_or(0);
+    let filter="WHERE (?1='' OR source=?1 OR (?1='ocr' AND source='ocr_alt')) AND instr(folded,?2)>0 AND (?3='' OR (key=?3 AND source!='filename')) AND (end>=?4 OR requested_end>=?4 OR time_basis='audio_relative') AND (source!='ocr_alt' OR ?2!='') AND ((source IN ('ocr','ocr_alt') AND ?5) OR (source='speech' AND ?6) OR (source='sound' AND ?7) OR source='filename')";
+    // SQLite instr treats an empty needle as a match; underscores and percent are literal.
+    let count:u64=db.query_row(&format!("SELECT count(*) FROM evidence {filter}"),params![scope,query,key,anchor,tracks[0],tracks[1],tracks[2]],|r|r.get(0))?;
+    let mut stmt=db.prepare(&format!("SELECT key,filename,source,start,end,requested_start,requested_end,text,time_basis FROM evidence {filter} ORDER BY filename,start,source,text,rowid LIMIT ?8 OFFSET ?9"))?;
+    let mut result=Vec::new();for row in stmt.query_map(params![scope,query,key,anchor,tracks[0],tracks[1],tracks[2],EVIDENCE_PAGE as u64,page.saturating_mul(EVIDENCE_PAGE) as u64],|r|Ok(Evidence{key:r.get(0)?,filename:r.get(1)?,source:r.get(2)?,start:r.get(3)?,end:r.get(4)?,requested_start:r.get(5)?,requested_end:r.get(6)?,text:r.get(7)?,time_basis:r.get(8)?}))?{safety::check_cancel(cancel)?;result.push(row?);}safety::check_cancel(cancel)?;Ok((result,count as usize))
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    #[test]
+    fn audio_origin_uses_container_and_selected_stream() {
+        let mut meta=serde_json::json!({"format":{"start_time":"1.0"},"streams":[{"codec_type":"video","start_time":"1.0"},{"codec_type":"audio","start_time":"2.25"},{"codec_type":"audio","start_time":"3.0"}]});
+        assert_eq!(audio_origin_ms(&meta),Some(1250));
+        meta["streams"][1]["start_time"]=serde_json::json!("0.5");
+        assert_eq!(audio_origin_ms(&meta),None);
+        meta["streams"][1]["start_time"]=serde_json::Value::Null;
+        assert_eq!(audio_origin_ms(&meta),None);
+    }
 }

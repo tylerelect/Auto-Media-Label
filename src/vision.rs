@@ -1,3 +1,5 @@
+//! Selected-frame evidence extraction, native Vision and optional local VLM analysis. Independent from full-video OCR; never expands Qwen to every second.
+
 use crate::{
     config::Config,
     pipeline::{self, Saved, Stage},
@@ -8,7 +10,6 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::Write,
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc},
     time::Duration,
@@ -40,29 +41,6 @@ struct Report {
     ocr_revision: u32,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OcrSecond {
-    timestamp_ms: u64,
-    text: Vec<Detection>,
-}
-
-pub(crate) fn ocr_line_contains(line: &str, needle: &str) -> Result<bool> {
-    let row: OcrSecond = serde_json::from_str(line)?;
-    Ok(row
-        .text
-        .iter()
-        .any(|item| item.label.to_lowercase().contains(needle)))
-}
-
-fn valid_text(text: &[Detection]) -> bool {
-    text.len() <= 32 && text.iter().all(valid_detection)
-}
-
-fn valid_detection(d: &Detection) -> bool {
-    !d.label.trim().is_empty() && d.label.len() <= 2048 && (0. ..=1.).contains(&d.score)
-}
-
 fn validate(report: &Report, expected_frames: usize) -> Result<()> {
     ensure!(
         report.frames.len() == expected_frames && (1..=6).contains(&expected_frames),
@@ -78,122 +56,42 @@ fn validate(report: &Report, expected_frames: usize) -> Result<()> {
     for frame in &report.frames {
         ensure!(
             frame.objects.len() <= 12
-                && frame.objects.iter().all(valid_detection)
-                && valid_text(&frame.text),
+                && frame.text.len() <= 32
+                && frame
+                    .objects
+                    .iter()
+                    .chain(&frame.text)
+                    .all(|d| !d.label.trim().is_empty()
+                        && d.label.len() <= 2048
+                        && (0. ..=1.).contains(&d.score)),
             "Vision returned invalid observations"
         );
     }
     Ok(())
 }
 
-fn ocr_timeline(
-    c: &Config,
-    root: &Path,
-    run: &Path,
-    input: &str,
-    mapping: &str,
-    duration: f64,
-    bridge: Option<&crate::stream::Bridge>,
-    cancel: &AtomicBool,
-    progress: &mut impl FnMut(f32, &str),
-) -> Result<u64> {
-    let video = run.join("ocr-frames.mp4");
-    let video_path = video.to_str().context("Non-UTF8 OCR video path")?;
-    let mut args = vec![
-        "-nostdin",
-        "-n",
-        "-v",
-        "error",
-        "-xerror",
-        "-protocol_whitelist",
-    ];
-    if bridge.is_some() {
-        args.extend(["http,tcp", "-format_whitelist", pipeline::STREAM_FORMATS]);
-    } else {
-        args.push("file,pipe");
-    }
-    args.extend([
-        "-i", input, "-map", mapping, "-an", "-sn", "-dn", "-map_metadata", "-1",
-        "-map_chapters", "-1", "-vf",
-        "setpts=PTS-STARTPTS,fps=1:start_time=0:round=up:eof_action=pass,scale='min(iw,1920)':'min(ih,1920)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p",
-        "-progress", "pipe:1", "-stats_period", "2", video_path,
-    ]);
-    let check_space = || safety::free(root, c.min_free_gib, 0).map(|_| ());
-    let mut encoded_frames = 0;
-    progress(0.28, "Sampling video for OCR");
-    MediaSandbox {
-        outputs: &[&video],
-        bridge_port: bridge.map(|b| b.port),
-    }
-    .stream_stdout(
-        &c.ffmpeg,
-        &args.into_iter().map(str::to_owned).collect::<Vec<_>>(),
-        cancel,
-        Duration::from_secs(86_400),
-        &mut |line| {
-            if let Some(frame) = line.strip_prefix("frame=") {
-                encoded_frames = frame
-                    .trim()
-                    .parse::<u64>()
-                    .context("Invalid FFmpeg OCR frame count")?;
-            }
-            if let Some(us) = line
-                .strip_prefix("out_time_us=")
-                .and_then(|s| s.parse::<f64>().ok())
-            {
-                progress(
-                    0.28 + 0.25 * (us / 1_000_000. / duration).clamp(0., 1.) as f32,
-                    "Sampling video for OCR",
-                );
-            }
-            Ok(())
-        },
-        || {
-            check_space()?;
-            if let Some(bridge) = bridge {
-                bridge.check()?;
-            }
-            Ok(())
-        },
-    )?;
-    let video_hash = safety::hash_artifact(&video, cancel)?;
-    let mut output = safety::create_new(&run.join("ocr.jsonl"))?;
-    let mut seconds = 0;
-    progress(0.53, "Reading on-screen text");
-    MediaSandbox::default().stream_stdout(
-        &c.native_helper,
-        &["ocr-seconds".into(), video_path.into()],
-        cancel,
-        Duration::from_secs(86_400),
-        &mut |line| {
-            let row: OcrSecond = serde_json::from_str(line).context("Invalid OCR response")?;
-            ensure!(
-                row.timestamp_ms == seconds * 1000 && valid_text(&row.text),
-                "Invalid OCR timestamp or text"
-            );
-            writeln!(output, "{line}")?;
-            seconds += 1;
-            progress(
-                0.53 + 0.17 * (seconds as f64 / duration).min(1.) as f32,
-                "Reading on-screen text",
-            );
-            Ok(())
-        },
-        check_space,
-    )?;
-    output.sync_all()?;
-    ensure!(
-        seconds > 0 && seconds == encoded_frames,
-        "OCR did not cover every sampled frame"
-    );
-    ensure!(
-        safety::hash_artifact(&video, cancel)? == video_hash,
-        "OCR input changed during recognition"
-    );
-    Ok(seconds)
+pub(crate) struct VisionProfile {
+    pub helper_hash:String, pub ffmpeg_hash:String, pub probe_hash:String, pub os_build:String,
+    pub reduced:bool, pub local_model:Result<Option<vlm::LocalModel>>,
 }
-
+impl VisionProfile {
+    pub fn read(c:&Config,cancel:&AtomicBool) -> Result<Self> {
+        let helper_hash=safety::executable_hash(&c.native_helper,cancel)?;
+        let ffmpeg_hash=safety::executable_hash(&c.ffmpeg,cancel)?;
+        let probe_hash=safety::executable_hash(&c.ffprobe,cancel)?;
+        let os_build=MediaSandbox::default().short("/usr/bin/sw_vers", &["-buildVersion"],cancel)?.stdout;
+        let reduced=c.vision_model.configured() && !vlm::memory_available(cancel).unwrap_or(false);
+        let local_model=(c.vision_model.configured() && !reduced).then(||vlm::LocalModel::read(&c.vision_model,cancel)).transpose();
+        safety::check_cancel(cancel)?;
+        Ok(Self{helper_hash,ffmpeg_hash,probe_hash,os_build,reduced,local_model})
+    }
+    pub fn fingerprint(&self,c:&Config,media:&Media,source_hash:&Option<String>) -> Result<String> {
+        Ok(safety::hash_bytes(&serde_json::to_vec(&("apple-vision-six-frames-v3",&self.ffmpeg_hash,&self.probe_hash,&self.helper_hash,
+            source_hash,&media.revision,&c.sf_source_folder,&c.non_sf_source_folder,c.vision_model.contact_sheet,self.reduced,
+            self.local_model.as_ref().ok().and_then(|m|m.as_ref()).map(|m|&m.fingerprint),self.os_build.trim()))?))
+    }
+}
+/// Selected-frame pipeline: bounded samples, native Vision, optional Qwen review, immutable report.
 pub fn analyze(
     c: &Config,
     root: &Path,
@@ -206,7 +104,6 @@ pub fn analyze(
     let started = Instant::now();
     safety::free(root, c.min_free_gib, 0)?;
     dav.verify(media)?;
-    let helper_hash = safety::executable_hash(&c.native_helper, cancel)?;
     ensure!(
         !c.direct_stream
             || (c.mounted_source.is_empty()
@@ -237,40 +134,15 @@ pub fn analyze(
             "Mounted original differs from the WebDAV original"
         );
     }
-    let runtime = MediaSandbox::default().short("/usr/bin/sw_vers", &["-buildVersion"], cancel)?;
-    let ffmpeg_hash = safety::executable_hash(&c.ffmpeg, cancel)?;
-    let probe_hash = safety::executable_hash(&c.ffprobe, cancel)?;
-    let reduced = c.vision_model.configured() && !vlm::memory_available(cancel).unwrap_or(false);
-    let local_model = (c.vision_model.configured() && !reduced)
-        .then(|| {
-            progress(0.26, "Verifying local vision model");
-            vlm::LocalModel::read(&c.vision_model, cancel)
-        })
-        .transpose();
-    safety::check_cancel(cancel)?;
-    let fingerprint = safety::hash_bytes(&serde_json::to_vec(&(
-        "apple-vision-second-ocr-v4",
-        &ffmpeg_hash,
-        &probe_hash,
-        &helper_hash,
-        &source_hash,
-        &media.revision,
-        &c.sf_source_folder,
-        &c.non_sf_source_folder,
-        c.vision_model.contact_sheet,
-        reduced,
-        local_model
-            .as_ref()
-            .ok()
-            .and_then(|m| m.as_ref())
-            .map(|m| &m.fingerprint),
-        runtime.stdout.trim(),
-    ))?);
+    progress(0.26, "Checking local Vision configuration");
+    let profile=VisionProfile::read(c,cancel)?;
+    let fingerprint=profile.fingerprint(c,media,&source_hash)?;
+    let VisionProfile{helper_hash,ffmpeg_hash,probe_hash,os_build,reduced,local_model}=profile;
     if !force {
         if let Some(saved) =
-            pipeline::latest(root, media, Stage::Vision, None, Some(&fingerprint), cancel)?
+            pipeline::reusable(root, media, Stage::Vision, None, &fingerprint, cancel)?
         {
-            if !matches!(
+            if local_model.is_ok() && !reduced && !matches!(
                 saved.artifact.detail["local_model_status"].as_str(),
                 Some("failed" | "deferred")
             ) {
@@ -278,6 +150,7 @@ pub fn analyze(
             }
         }
     }
+    let decoding = Instant::now();
     let run = safety::new_media_run(root, Stage::Vision.folder(), media)?;
     let bridge = if c.direct_stream {
         Some(crate::stream::Bridge::start(dav, media, cancel.clone())?)
@@ -312,40 +185,16 @@ pub fn analyze(
         .and_then(|n| n.parse::<f64>().ok())
         .filter(|n| n.is_finite() && *n > 0. && *n <= 31_536_000.)
         .context("Cannot determine the video duration for sampling")?;
-    let ocr_started = Instant::now();
-    let ocr_seconds = ocr_timeline(
-        c,
-        root,
-        &run,
-        input_path,
-        &mapping,
-        duration,
-        bridge.as_ref(),
-        cancel,
-        &mut progress,
-    )?;
-    let ocr_ms = ocr_started.elapsed().as_millis();
-    let decoding = Instant::now();
     let mut arguments = vec!["vision".to_string()];
     let mut frames = Vec::new();
-    let mut names = [
-        "vision.json",
-        "vision.stdout",
-        "ocr.jsonl",
-        "ocr-frames.mp4",
-    ]
-    .map(str::to_owned)
-    .to_vec();
+    let mut names = crate::inventory::VISION.iter().map(|name| name.to_string()).collect::<Vec<_>>();
     let fractions: &[f64] = if reduced {
         &[0.05, 0.35, 0.65, 0.95]
     } else {
         &[0.05, 0.23, 0.41, 0.59, 0.77, 0.95]
     };
-    for (index, fraction) in fractions.iter().chain(std::iter::once(&0.)).enumerate() {
-        if index == fractions.len() && !frames.is_empty() {
-            break;
-        }
-        progress(0.70 + index as f32 * 0.015, "Extracting sample frames");
+    for (index, fraction) in fractions.iter().enumerate() {
+        progress(0.30 + index as f32 * 0.08, "Extracting sample frames");
         let requested = duration * fraction;
         let name = format!("frame-{}.png", index + 1);
         let path = run.join(&name);
@@ -380,7 +229,7 @@ pub fn analyze(
             "-sn",
             "-dn",
             "-vf",
-            "scale='min(iw,1920)':'min(ih,1920)':force_original_aspect_ratio=decrease,showinfo",
+            "scale='min(iw,1920)':'min(ih,1920)':force_original_aspect_ratio=decrease,showinfo=checksum=0",
             "-frames:v",
             "1",
             "-c:v",
@@ -544,15 +393,14 @@ pub fn analyze(
     safety::json_new(
         &run.join("vision.json"),
         &serde_json::json!({
-            "schema_version": 3, "engine": "Apple Vision", "source_sha256": source_hash,
+            "schema_version": 2, "engine": "Apple Vision", "source_sha256": source_hash,
             "source_verification": if c.direct_stream {"strong-etag-conditional-range"} else {"local-sha256"},
-            "helper_sha256": helper_hash, "os_build": runtime.stdout.trim(), "duration_ms":(duration * 1000.).round() as u64, "os_version":report.os_version,
+            "helper_sha256": helper_hash, "os_build": os_build.trim(), "duration_ms":(duration * 1000.).round() as u64, "os_version":report.os_version,
         "classifier_available":report.classifier_available,"ocr_available":report.ocr_available,
         "classifier_revision":report.classifier_revision,"ocr_revision":report.ocr_revision, "frames":observations,
-            "ocr":{"interval_ms":1000,"frames_examined":ocr_seconds,"file":"ocr.jsonl"},
             "sf_status": evidence.sf_status, "native_evidence":native_evidence,"evidence":evidence,
             "local_model_status":local_status,"local_model":local_detail,
-            "timing_ms":{"decode":decode_ms,"apple_vision":native_ms,"ocr":ocr_ms,"total":started.elapsed().as_millis()},
+            "timing_ms":{"decode":decode_ms,"apple_vision":native_ms,"total":started.elapsed().as_millis()},
             "review_required": true
         }),
     )?;
@@ -565,7 +413,7 @@ pub fn analyze(
         String::new(),
         duration,
         &names.iter().map(String::as_str).collect::<Vec<_>>(),
-        serde_json::json!({"frames_examined": count, "ocr_frames_examined":ocr_seconds, "classifier_available":report.classifier_available,"ocr_available":report.ocr_available,"local_model_status":local_status}),
+        serde_json::json!({"frames_examined": count, "classifier_available":report.classifier_available,"ocr_available":report.ocr_available,"local_model_status":local_status}),
         cancel,
     )
 }

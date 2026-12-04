@@ -1,3 +1,5 @@
+//! Builds local topic/tag proposals from validated evidence. Unknown is intentional; no generated label is automatically written to PhotoPrism.
+
 use crate::{
     pipeline::{SoundEvent, Tag},
     safety, subtitles,

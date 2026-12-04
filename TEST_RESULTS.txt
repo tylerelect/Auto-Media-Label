@@ -1,3 +1,28 @@
+v0.4.3 revision-specific checks (Linux; not a macOS build)
+- PASS Swift frontend syntax, Python syntax, shell syntax, Cargo/lock/plist version metadata.
+- PASS FFmpeg transport for MP4, MKV, VFR, subsecond and verified rotated MOV.
+captions.mp4 decoded 180 frames, 373248000 bytes, sample PTS [0, 1000, 2000, 3000, 4000, 5000] dimensions (960, 540)
+captions.mkv decoded 180 frames, 373248000 bytes, sample PTS [0, 1000, 2000, 3000, 4000, 5000] dimensions (960, 540)
+short.mp4 decoded 12 frames, 24883200 bytes, sample PTS [0] dimensions (960, 540)
+vfr.mp4 decoded 43 frames, 89164800 bytes, sample PTS [0, 1000, 2000, 2900, 3967, 4900] dimensions (960, 540)
+rotated.mov decoded 180 frames, 373248000 bytes, sample PTS [0, 1000, 2000, 3000, 4000, 5000] dimensions (540, 960)
+FFmpeg Linux fixture microbenchmark; 6-second 960x540 H.264 clip, software decode, raw output to /dev/null, 3 trials per setting.
+showinfo checksum=1: median 0.4639 s; runs 0.5177, 0.4639, 0.4574
+showinfo checksum=0: median 0.2233 s; runs 0.2519, 0.1406, 0.2233
+Raw output equality: SHA256=eb67bdf15f6e17a4a55670f0fa3009d75e87d9fe4f2ff83829fe1c902111961b in both paths.
+Not an Apple Silicon or end-to-end OCR benchmark.
+- NOT RUN Rust compilation/tests, native Apple SDK type checking, OCR worker test, actual UI and live WebDAV, Apple Silicon performance/accuracy. Formal Rust UI skill review excluded by request.
+
+Historical results below do not validate v0.4.3.
+
+v0.4.2 revision-specific checks (Linux; not a macOS build)
+- Synthetic fixtures generated with real speech and changing captions. Rotation metadata explicitly verified.
+- External FFmpeg raw BGRA transport smoke test: MP4 180 frames, MKV 180 frames, 0.4-second MP4 12 frames, VFR MP4 43 frames, rotated MOV 180 frames. Byte counts matched frame dimensions; rotated output 540x960, other output 960x540. Sample PTS for VFR: 0,1000,2000,2900,3967,4900 ms. Regular six-second files: 0..5000 ms, subsecond clip: 0 ms. This tests FFmpeg, not Rust transport or Vision recognition.
+- Swift frontend syntax parse, shell syntax, Python syntax and version metadata checks: passed (see delivery summary). No Rust compilation/tests, macOS framework type-check, live WebDAV, actual OCR accuracy, hardware utilization or performance benchmarks for this revision.
+- UI skill compliance review skipped at user request.
+
+Earlier historical results follow; do not treat them as validation of v0.4.2.
+
 Read-only deployment follow-up — 2026-11-30
 Platform: macOS 27.2.1, arm64, Apple M3 Max.
 Toolchain: Rust 1.100.1 with RUSTUP_HOME=/tmp/auto-media-rustup and CARGO_HOME=/tmp/auto-media-cargo.

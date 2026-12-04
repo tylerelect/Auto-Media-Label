@@ -28,42 +28,28 @@ fn default_approval() -> bool {
     true
 }
 
-fn current_classification(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Saved> {
-    let audio = pipeline::artifacts(root, m, Stage::Audio)?.pop();
-    let vision = pipeline::artifacts(root, m, Stage::Vision)?.pop();
-    if let Some(audio) = &audio {
-        pipeline::validate_saved(root, audio, cancel)?;
-    }
-    if let Some(vision) = &vision {
-        pipeline::validate_saved(root, vision, cancel)?;
-    }
-    let transcript = if let Some(audio) = &audio {
-        pipeline::artifacts(root, m, Stage::Transcript)?
-            .into_iter()
-            .rev()
-            .find(|t| t.artifact.parent == audio.artifact.id)
-    } else {
-        None
-    };
-    if let Some(t) = &transcript {
-        pipeline::validate_saved(root, t, cancel)?;
-    }
+pub(crate) fn current_classification(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Saved> {
+    let audio=pipeline::latest(root,m,Stage::Audio,None,None,cancel)?;
+    let vision=pipeline::latest(root,m,Stage::Vision,None,None,cancel)?;
+    let transcript=if let Some(audio)=&audio {pipeline::latest(root,m,Stage::Transcript,Some(&audio.artifact.id),None,cancel)?}else{None};
     let parent = transcript
         .as_ref()
         .or(audio.as_ref())
         .or(vision.as_ref())
         .context("Extract audio or analyze frames first")?;
-    let s = pipeline::artifacts(root, m, Stage::Classification)?
-        .into_iter()
-        .rev()
-        .find(|k| {
-            k.artifact.parent == parent.artifact.id
-                && k.artifact.detail["vision_id"].as_str()
-                    == vision.as_ref().map(|v| v.artifact.id.as_str())
-        })
-        .context("Classify the latest audio, transcript or frames before review")?;
-    pipeline::validate_saved(root, &s, cancel)?;
-    Ok(s)
+    // Match current audio/speech and selected-frame lineage, then validate the
+    // bytes. A damaged newer run must not hide an intact matching older run.
+    for s in pipeline::artifacts(root, m, Stage::Classification)?.into_iter().rev() {
+        safety::check_cancel(cancel)?;
+        if s.artifact.parent == parent.artifact.id
+            && s.artifact.detail["vision_id"].as_str() == vision.as_ref().map(|v| v.artifact.id.as_str())
+            && pipeline::validate_saved(root, &s, cancel).is_ok()
+        {
+            return Ok(s);
+        }
+    }
+    safety::check_cancel(cancel)?;
+    anyhow::bail!("No validated classification for the latest audio, transcript or frames; classify again")
 }
 
 fn classification_tags(saved: &Saved) -> Result<Vec<Tag>> {
@@ -112,8 +98,9 @@ fn detected_music(saved: &Saved, cancel: &AtomicBool) -> Result<Option<Vec<Music
         for line in BufReader::new(file).lines() {
             safety::check_cancel(cancel)?;
             let line = line?;
-            if line != r#"{"completed":true}"# {
-                events.push(serde_json::from_str(&line)?);
+            let value: serde_json::Value = serde_json::from_str(&line)?;
+            if value.get("classifier").is_none() && value.get("completed").is_none() {
+                events.push(serde_json::from_value(value)?);
             }
         }
         Some(pipeline::music_windows(&events, saved.artifact.duration))

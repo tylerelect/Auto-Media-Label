@@ -1,3 +1,5 @@
+//! Shared egui stage and navigation controls. Presentation controls change selection, not media or artifacts.
+
 use eframe::egui;
 
 const MENUS: [(&str, &str, &[u8]); 4] = [
@@ -91,11 +93,14 @@ pub fn stage_checkbox(
         Stage::Audio => include_bytes!("../assets/lucide/audio-lines.png"),
         Stage::Transcript => include_bytes!("../assets/lucide/captions.png"),
         Stage::Vision => include_bytes!("../assets/lucide/scan-eye.png"),
+        Stage::Ocr => include_bytes!("../assets/lucide/captions.png"),
         Stage::Classification => include_bytes!("../assets/lucide/tags.png"),
     };
     let icon = texture(ui, label, bytes);
-    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(106., 56.), egui::Sense::click());
-    if response.clicked() {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let width = ui.painter().layout_no_wrap(label.to_owned(), font, ui.visuals().text_color()).size().x + 30.;
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(width.max(106.), 56.), egui::Sense::click());
+    if response.clicked() || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Space))) {
         *checked = !*checked;
         response.mark_changed();
     }
@@ -146,6 +151,8 @@ pub fn stage_checkbox(
         caption,
         style.text_color(),
     );
+    if stage == Stage::Ocr { response.on_hover_text("Apple Vision OCR, one sample per second. Direct WebDAV streaming requires a strong ETag and byte ranges."); }
+    else if stage == Stage::Vision { response.on_hover_text("Analyze a small selection of frames for objects and text; optional local vision model."); }
 }
 
 pub fn navigation(ui: &mut egui::Ui, current: &mut usize) {
@@ -190,4 +197,10 @@ pub fn navigation(ui: &mut egui::Ui, current: &mut usize) {
             }
         }
     });
+}
+
+pub fn refresh(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
+    let icon = texture(ui, "Refresh", include_bytes!("../assets/lucide/refresh-cw.png"));
+    let image = egui::Image::new((icon.id(), egui::Vec2::splat(16.))).tint(ui.visuals().text_color());
+    ui.add_enabled(enabled, egui::Button::image_and_text(image, label))
 }

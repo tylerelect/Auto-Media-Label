@@ -1,3 +1,5 @@
+//! Filesystem confinement, immutable writes, hashing, cancellation and media identity checks shared by every stage.
+
 use anyhow::{bail, ensure, Context, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};

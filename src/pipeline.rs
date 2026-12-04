@@ -1,3 +1,5 @@
+//! Stage execution, dependency lineage, fingerprints and immutable artifact publication. A successful stage requires validation before reuse.
+
 use crate::{
     config::Config,
     process::MediaSandbox,
@@ -38,6 +40,7 @@ pub enum Stage {
     Transcript,
     Classification,
     Vision,
+    Ocr,
 }
 impl Stage {
     pub fn folder(self) -> &'static str {
@@ -46,6 +49,7 @@ impl Stage {
             Self::Transcript => "transcripts",
             Self::Classification => "metadata",
             Self::Vision => "vision",
+            Self::Ocr => "ocr",
         }
     }
 }
@@ -55,6 +59,7 @@ fn string(p: &Path) -> Result<String> {
 fn args(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
+/// Discover immutable runs for this media revision; consumers must validate a candidate before use.
 pub fn artifacts(root: &Path, m: &Media, stage: Stage) -> Result<Vec<Saved>> {
     safety::validate_media(m)?;
     let mut out = Vec::new();
@@ -98,6 +103,7 @@ pub fn artifacts(root: &Path, m: &Media, stage: Stage) -> Result<Vec<Saved>> {
     });
     Ok(out)
 }
+/// Validate paths, identity, checksums and stage-specific required files before use.
 pub fn validate_saved(root: &Path, s: &Saved, cancel: &AtomicBool) -> Result<()> {
     ensure!(
         s.path.canonicalize()?.starts_with(root),
@@ -125,19 +131,17 @@ pub fn validate_saved(root: &Path, s: &Saved, cancel: &AtomicBool) -> Result<()>
             p.display()
         );
     }
-    let required = match s.artifact.stage.as_str() {
-        "audio" => vec!["audio.wav", "source.json"],
-        "transcripts" => vec!["transcript.txt", "transcript.srt"],
-        "metadata" => vec!["classification.json"],
-        "vision" => vec!["vision.json"],
-        _ => bail!("Invalid artifact stage"),
-    };
+    let required = crate::inventory::required(&s.artifact.stage).context("Invalid artifact stage")?;
     ensure!(
         required.iter().all(|n| s.artifact.files.contains_key(*n)),
         "Required artifact files missing"
     );
+    if s.artifact.stage == "ocr" {
+        crate::ocr::validate_saved(s, cancel)?;
+    }
     Ok(())
 }
+/// Return the newest valid run in the requested lineage, not simply the newest directory.
 pub(crate) fn latest(
     root: &Path,
     m: &Media,
@@ -159,6 +163,13 @@ pub(crate) fn latest(
     }
     Ok(None)
 }
+/// Only reuse the current valid run for the relevant lineage. Selecting an
+/// older compatible run would leave downstream stages using a different, newer
+/// parent and leave the library/timeline showing the wrong result.
+pub(crate) fn reusable(root: &Path, m: &Media, stage: Stage, parent: Option<&str>, fingerprint: &str, cancel: &AtomicBool) -> Result<Option<Saved>> {
+    Ok(latest(root,m,stage,parent,None,cancel)?.filter(|s| s.artifact.fingerprint == fingerprint))
+}
+/// Publish a success manifest only after stage outputs are complete and hashed.
 pub(crate) fn commit(
     root: &Path,
     path: PathBuf,
@@ -189,6 +200,7 @@ pub(crate) fn commit(
     };
     let s = Saved { path, artifact };
     validate_saved(root, &s, cancel)?;
+    safety::check_cancel(cancel)?;
     safety::json_new(&s.path.join("manifest.json"), &s.artifact)?;
     Ok(s)
 }
@@ -296,6 +308,27 @@ pub fn validate_wav(
     );
     Ok(d)
 }
+pub(crate) fn audio_profile(c: &Config, cancel: &AtomicBool) -> Result<(String, String)> {
+    let ffmpeg = safety::executable_hash(&c.ffmpeg, cancel)?;
+    let ffprobe = safety::executable_hash(&c.ffprobe, cancel)?;
+    let version = MediaSandbox::default()
+        .short(&c.ffmpeg, &["-version"], cancel)?
+        .stdout;
+    let probe_version = MediaSandbox::default()
+        .short(&c.ffprobe, &["-version"], cancel)?
+        .stdout;
+    let fp = safety::hash_bytes(&serde_json::to_vec(&(
+        "pcm16-mono-16k-v3",
+        &ffmpeg, &ffprobe,
+        &version,
+        &probe_version,
+        &c.mounted_source,
+        c.direct_stream,
+    ))?);
+    ensure!(safety::executable_hash(&c.ffmpeg, cancel)? == ffmpeg && safety::executable_hash(&c.ffprobe, cancel)? == ffprobe, "Audio tools changed during capability checks");
+    Ok((version,fp))
+}
+/// Extract the first audio stream to validated PCM WAV. No audio is distinct from a decoder error.
 pub fn audio(
     c: &Config,
     root: &Path,
@@ -309,19 +342,7 @@ pub fn audio(
         !c.direct_stream || c.mounted_source.is_empty(),
         "Select one source mode"
     );
-    let version = MediaSandbox::default()
-        .short(&c.ffmpeg, &["-version"], cancel)?
-        .stdout;
-    let probe_version = MediaSandbox::default()
-        .short(&c.ffprobe, &["-version"], cancel)?
-        .stdout;
-    let fp = safety::hash_bytes(&serde_json::to_vec(&(
-        "pcm16-mono-16k-v2",
-        &version,
-        &probe_version,
-        &c.mounted_source,
-        c.direct_stream,
-    ))?);
+    let (version, fp) = audio_profile(c, cancel)?;
     dav.verify(m)?;
     let mounted = if c.mounted_source.is_empty() {
         None
@@ -338,8 +359,8 @@ pub fn audio(
         );
         Some((path, hash))
     };
-    if !force {
-        if let Some(s) = latest(root, m, Stage::Audio, None, Some(&fp), cancel)? {
+    if !force && m.reliable {
+        if let Some(s) = reusable(root, m, Stage::Audio, None, &fp, cancel)? {
             if mounted
                 .as_ref()
                 .is_none_or(|(_, hash)| s.artifact.detail["source_hash"].as_str() == Some(hash))
@@ -470,6 +491,7 @@ pub fn audio(
         b.finish()?;
     }
     dav.verify(m)?;
+    ensure!(audio_profile(c,cancel)?.1 == fp, "Audio tools changed during processing");
     commit(
         root,
         path,
@@ -478,7 +500,7 @@ pub fn audio(
         fp,
         String::new(),
         d,
-        &["audio.wav", "source.json"],
+        crate::inventory::AUDIO,
         json!({"ffmpeg":version.lines().next(),"source_hash":source_hash}),
         cancel,
     )
@@ -661,18 +683,12 @@ fn prepare_transcript(
     let existing = if force {
         None
     } else {
-        latest(
-            root,
-            m,
-            Stage::Transcript,
-            Some(&audio.artifact.id),
-            Some(fingerprint),
-            cancel,
-        )?
+        reusable(root,m,Stage::Transcript,Some(&audio.artifact.id),fingerprint,cancel)?
     };
     Ok((audio, existing))
 }
 
+/// Transcribe validated WAV inputs; preserve their lineage in each successful transcript artifact.
 pub fn transcripts(
     c: &Config,
     root: &Path,
@@ -867,7 +883,7 @@ pub fn transcripts(
                     fingerprint.clone(),
                     item.audio.artifact.id,
                     item.audio.artifact.duration,
-                    &["transcript.txt", "transcript.srt", "whisper.log"],
+                    crate::inventory::SPEECH,
                     json!({"version":version,"settings":c.whisper_settings,"cue_count":cues,
                         "empty_requires_review":cues==0,"model_load_group_size":group_size,"retained_context":retained[item.index]}),
                     cancel,
@@ -1011,6 +1027,16 @@ fn sound_markers(sounds: &[crate::classification::Sound]) -> Vec<crate::subtitle
     markers
 }
 
+pub(crate) fn classification_fingerprint(c:&Config, audio:Option<&Saved>, vision:Option<&Saved>, model_digest:&str, cancel:&AtomicBool) -> Result<(String,String)> {
+    let sound_enabled=c.sound && audio.is_some();
+    if sound_enabled { c.sound_settings.validate()?; }
+    let helper_hash=if sound_enabled { safety::executable_hash(&c.native_helper,cancel)? } else { String::new() };
+    let os=if sound_enabled { MediaSandbox::default().short("/usr/bin/sw_vers", &["-buildVersion"],cancel)?.stdout } else {String::new()};
+    let fp=safety::hash_bytes(&serde_json::to_vec(&(sound_enabled,&c.ollama_model,&helper_hash,model_digest,
+        audio.map(|a|&a.artifact.id),vision.map(|v|&v.artifact.id),&c.sound_settings,c.estimate_tone,os.trim(),"classification-v8"))?);
+    Ok((helper_hash,fp))
+}
+/// Consume validated audio/transcript/selected-frame evidence. OCR does not become speech or an approved tag.
 pub fn classify(
     c: &Config,
     root: &Path,
@@ -1069,36 +1095,11 @@ pub fn classify(
     } else {
         crate::vision::VisualEvidence::default()
     };
-    let helper_hash = if sound_enabled {
-        safety::hash_file(Path::new(&c.native_helper), cancel)?
-    } else {
-        String::new()
-    };
     let model_lookup = use_ollama.then(|| ollama_digest(c)).transpose();
-    let model_digest = model_lookup
-        .as_ref()
-        .ok()
-        .and_then(|result| result.as_deref())
-        .unwrap_or("");
-    let fp = safety::hash_bytes(&serde_json::to_vec(&(
-        sound_enabled,
-        &c.ollama_model,
-        &helper_hash,
-        &model_digest,
-        vision.as_ref().map(|v| &v.artifact.id),
-        &c.sound_settings,
-        c.estimate_tone,
-        "classification-v7",
-    ))?);
+    let model_digest = model_lookup.as_ref().ok().and_then(|result| result.as_deref()).unwrap_or("");
+    let (helper_hash,fp)=classification_fingerprint(c,audio.as_ref(),vision.as_ref(),model_digest,cancel)?;
     if !force && model_lookup.is_ok() {
-        if let Some(s) = latest(
-            root,
-            m,
-            Stage::Classification,
-            Some(&parent),
-            Some(&fp),
-            cancel,
-        )? {
+        if let Some(s) = reusable(root,m,Stage::Classification,Some(&parent),&fp,cancel)? {
             if s.artifact.detail["semantic_status"] != "unavailable" {
                 return Ok(s);
             }
@@ -1228,7 +1229,7 @@ pub fn classify(
     }
     if sound_enabled {
         ensure!(
-            safety::hash_file(Path::new(&c.native_helper), cancel)? == helper_hash,
+            safety::executable_hash(&c.native_helper, cancel)? == helper_hash,
             "SoundAnalysis helper changed"
         );
     }
@@ -1238,9 +1239,9 @@ pub fn classify(
             "Ollama model changed during classification"
         );
     }
-    let mut names = vec!["classification.json"];
+    let mut names = crate::inventory::CLASSIFICATION.to_vec();
     if sound_enabled {
-        names.extend(["sound-events.jsonl", "sound-summary.json"]);
+        names.extend_from_slice(crate::inventory::SOUND);
     }
     if let Some(transcript) = &tr {
         if let Some(windows) = &music {
@@ -1264,11 +1265,7 @@ pub fn classify(
                 &p.join("transcript.timeline.json"),
                 &json!({"transcript_id":transcript.artifact.id,"timestamps":"sound window boundaries","markers":timeline}),
             )?;
-            names.extend([
-                "transcript.annotated.txt",
-                "transcript.annotated.srt",
-                "transcript.timeline.json",
-            ]);
+            names.extend_from_slice(crate::inventory::ANNOTATED);
         }
     }
     commit(

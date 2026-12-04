@@ -1,6 +1,12 @@
-# Media Label 0.3 — reliability and feature expansion
+# Media Label 0.4.3 — OCR efficiency and cross-module audit
 
-macOS-first Rust/egui desktop application under development. Rust builds and synthetic integration tests now run on Apple Silicon. Production deployment still requires the safety and live-server checks listed below. This repository does not provide a signed installer.
+Examples can explicitly verify saved files and compare local processing fingerprints and prerequisite lineage, reporting reuse candidates, new runs, blocked stages and conditional cases. FFmpeg OCR streams decoded frames in memory to a persistent Apple Vision worker, without intermediate image files or repeated batch decoding. The native path avoids extra image conversion for unrotated frames. See [source audit and performance notes](docs/SOURCE_AUDIT_v0.4.3.md). Examples shows synthetic and selected-library projected export paths, expandable file descriptions, support files and reuse/force policy. Enable **Include required WAV** to explicitly add audio extraction before speech or sound classification, including automatic jobs. No preview creates media artifacts or starts processing jobs. Explicit verification reads local files and checks local tool capabilities; execution still rechecks source identity and runtime readiness. See [future development](docs/FUTURE_DEVELOPMENT.md) for outstanding validation.
+
+> **New in v0.3:** optional per-second on-screen text recognition, local evidence search and refresh controls. See [Text from Video](docs/video-ocr.md) for behavior, limitations and verification.
+
+## Previous v0.3 features
+
+macOS-first Rust/egui desktop application under development. Earlier revisions have Apple Silicon test infrastructure; this revision has not been compiled or run on macOS. Production deployment still requires the safety and live-server checks listed below. This repository does not provide a signed installer.
 
 ## Implemented source
 
@@ -17,20 +23,43 @@ macOS-first Rust/egui desktop application under development. Rust builds and syn
 
 ## Run Media Label on macOS
 
-See the [developer run guide](docs/DEVELOPMENT.md) for the launch command, configuration, and production build.
+The app requires macOS 12 or newer, FFmpeg, FFprobe, Whisper.cpp and its model files. Building also requires Xcode Command Line Tools and Rust. Apple Silicon is recommended.
+
+For a Finder launch, use an existing configuration at `~/Library/Application Support/PhotoPrism Organizer/config.toml`. If you need a new configuration, copy `config.example.toml` there. Set the WebDAV URL, account and an existing local output directory. Select your cached Keychain credential in the configuration. HTTP requires `allow_http = true` and sends credentials in plaintext.
+
+From the repository root, build the production app:
+
+```sh
+./scripts/build-prod.sh
+```
+
+Open `target/prod/Media Label.app`, or run:
+
+```sh
+open "target/prod/Media Label.app"
+```
+
+For development, pass the same configuration to the launcher:
+
+```sh
+./scripts/launch-dev.sh "$HOME/Library/Application Support/PhotoPrism Organizer/config.toml"
+```
+
+Without an argument, the development launcher looks for `config.toml` in the repository. An explicit path overrides the Finder configuration. The launcher builds the Swift helper as needed.
+
+In the app, run diagnostics and scan the network. Select recordings in **Stages**, check the desired stages, and click **Run**. With no recordings selected, the app processes all discovered recordings. Use **Options** to adjust settings. Open **Examples** to preview the configured output paths and artifact descriptions for three synthetic videos without starting processing. See [future development](docs/FUTURE_DEVELOPMENT.md) for remaining stage-dependency and preview work.
 
 ## Search, progress, and music
 
 - Media Library filters combine filename/path text, folder, extension, date range, file size in MiB, and missing outputs. Filename dates come from patterns such as `20261128_230828000_iOS.mp4`, `VID_2026-11-28.mp4`, or `2026_11_28.mp4`. Unknown sizes and dates fall outside bounded filters. Choose **Select matches** to limit processing to the current results across all pages. Changing a filter does not clear existing selections.
-- Under **Search filters**, use **Search saved text** to find a phrase in a transcript line or OCR detection. It searches the current saved outputs for each video. Results combine with the other library filters.
 - Scans show the number of videos found while WebDAV enumerates the library. Processing shows separate batch and current-stage bars.
 - With Apple SoundAnalysis enabled, **Classification Review → Load selected classification** shows when music was first detected and the approximate intervals. It can read earlier runs that saved sound events. The reported start is the beginning of a classifier window, and confidence is the peak within an interval. Sustained music in two or more distinct detection windows adds `[music]` to a separate TXT/SRT pair during classification. For an older run, use **Save / show transcript with [music]** in the review panel. The generated Whisper files remain available.
 
 ## Vision and classification
 
-1. Under **Stages**, select your videos, check **Analyze frames**, and click **Run**. The app reads on-screen text once per second, starting at 0 seconds. It saves `ocr.jsonl` with timestamps, text, and confidence scores in the vision folder shown in **Activity**. Empty seconds have an empty text list. The app retains the sampled input as `ocr-frames.mp4`.
+1. Under **Stages**, select your videos, check **Analyze selected frames**, and click **Run**. Apple Vision samples up to six frames, including from direct WebDAV streams.
 2. Check **Classify** to combine saved visual evidence with any available transcript and SoundAnalysis results. Silent videos can use visual evidence alone.
-3. Use **Run all** to run audio extraction, transcription, frame analysis, and classification in order. Enable **Analyze frames during automatic classification** to include vision in scheduled jobs.
+3. Use **Run all** to run audio extraction, transcription, selected-frame analysis, Text from Video, and classification in order. Enable **Analyze frames during automatic classification** to include vision in scheduled jobs.
 4. Use **Classification Review** to inspect the category, short-form status, suggested tags, and supporting evidence.
 
 Set **Short-form source folder** or **Non-short-form source folder** only for a verified collection. Paths are relative to the scanned WebDAV folder. Enter `.` to trust the entire scanned collection. Leave both blank for a mixed collection. Repeated platform branding and a creator handle can establish short form. Clip length and orientation do not determine it.
@@ -40,9 +69,9 @@ For optional multimodal review, create `models/` in the checkout with `mkdir -p 
 - `models/Qwen3.5-4B-Q4_K_M.gguf`
 - `models/mmproj-Qwen3.5-4B-Q8_0.gguf`
 
-Git ignores this folder. Builds from this checkout use the pair when both model fields are blank. The app looks for `llama-server` on `PATH` and in standard Homebrew locations before checking installed LM Studio backends. **Application settings → Vision** still accepts explicit paths for another runtime, model or projector. Use those fields for LFM3-VL-2B comparisons or when you move the models. The app opens local files and never downloads weights. Qwen3.5 receives at least 1,024 image tokens per image to support visual grounding; the prompt tells it to abstain on blank or unclear frames.
+Git ignores this folder. Builds from this checkout use the pair when both model fields are blank. Use a compatible local Metal build of `llama-server` on your `PATH` or in a standard Homebrew location. **Application settings → Vision** still accepts explicit paths for a different runtime, model and projector. Use those fields for LFM3-VL-2B comparisons or when you move the models. The app opens local files and never downloads weights.
 
-Apple Vision handles the OCR timeline even with **Use Apple Vision only** enabled. For visual classification, the app separately samples up to six frames, or four under low memory. Optional Qwen inference uses at most three selected images per clip. The local process stops after each clip or when its sampled physical footprint reaches 10 GB. The watchdog samples process memory at intervals.
+Apple Vision runs first. Optional inference uses at most three images per clip. Under low memory, Apple Vision samples four frames. The local process stops after each clip or when its sampled physical footprint reaches 10 GB. The watchdog samples process memory at intervals.
 
 A visual tag identifies observed content. A piano or organ playing tag also requires visible key interaction that overlaps sustained SoundAnalysis evidence for that instrument. Classifications and evidence remain local.
 
@@ -62,7 +91,6 @@ Run `python3 scripts/score-vision.py /absolute/path/to/manifest.json` to score a
 - Set one to four audio workers for audio-only batches. Inference runs serially. Audio extraction uses the first audio stream.
 - Without a compatible persistent worker, a transcription-only run reuses one Whisper model load for up to four eligible WAVs when the CLI advertises multiple inputs and the profile uses one processor. Each WAV gets its own validated output version. Failed groups retry files separately with the same profile.
 - Set an optional **Alternate Whisper benchmark profile** to compare two profiles on the same WAV prefix. Provide a TOML file containing the settings from `[whisper_settings]` without that table header.
-- In **Whisper Configuration → Custom presets**, enter a name to save or load your Whisper settings. Presets live under `whisper-presets/` in the output root and use the benchmark profile format. Save revisions under a new name.
 
 ## Output layout
 
@@ -75,6 +103,8 @@ output/
   audio/<source-key>/<uuid>/audio.wav, source.json, manifest.json
   transcripts/<source-key>/<uuid>/transcript.txt, transcript.srt, whisper.log, manifest.json
   metadata/<source-key>/<uuid>/classification.json, sound-events.jsonl, manifest.json
+  ocr/by-source/.../<uuid>/samples.jsonl, intervals.jsonl, ocr.csv, manifest.json
+  content-index/snapshots/<uuid>/index.sqlite, manifest.json
   jobs/<source-key>/<uuid>/start.json, end.json
   reviews/<source-key>/<uuid>/review.json
   benchmarks/<source-key>/<uuid>/sample.txt, sample.srt, whisper.log, benchmark.json
@@ -87,6 +117,8 @@ output/
 **Safety limits:** The macOS media sandbox uses the deprecated `/usr/bin/sandbox-exec`. If macOS removes it, media jobs fail until the launcher is replaced. FFmpeg, FFprobe, Whisper, and the native helper may write only their named new artifacts and cannot fork. Direct FFmpeg streaming permits outbound connections only to its loopback port. This is a child-process policy with filesystem write restrictions. Keep the app and credentials on a trusted Mac and use a dedicated output directory. Concurrent path replacement by a process running as the same user remains a risk. Free-space monitoring does not reserve storage. Network reads can delay cancellation.
 
 ## macOS app bundle
+
+See [DEVELOPMENT.md](docs/DEVELOPMENT.md) for the complete build, configuration, Finder installation in `/Applications`, upgrades, and troubleshooting instructions.
 
 `./scripts/build-prod.sh` builds the standalone executable and `target/prod/Media Label.app`. The bundle contains the native helper and the diagnostic WAV. For Finder launches, place a configured copy of `config.example.toml` at `~/Library/Application Support/PhotoPrism Organizer/config.toml`. An explicit config path overrides it.
 

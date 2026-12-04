@@ -1,3 +1,54 @@
+# v0.4.3 — macOS installation documentation refresh
+
+- Restored the release launcher and optional `build-prod.sh --launch` from the separately supplied v0.3 checkout, preserving v0.4.3 native framework linkage.
+- Added `docs/DEVELOPMENT.md` with full setup, production bundle installation, Finder launches, safe upgrades, external dependencies, and verification steps. No Rust or Swift implementation changes. Build remains unverified on macOS.
+
+# v0.4.3 — OCR efficiency and cross-module audit (source update)
+
+- Persistent Apple Vision fallback worker (protocol 2); direct decoded-buffer native OCR, reused encoder/requests, bounded autoreleases and removal of unused FFmpeg showinfo checksums.
+- Harmonized observed-frame boundaries; explicit estimated versus WAV-relative audio timing; original transcripts remain unchanged.
+- Corrected legacy queue resume, no-audio receipt identity, canceled Whisper result handling, legacy sound event parsing, classification review lineage and OCR-only duration.
+- Examples mirrors the five-stage header and independent WAV/force options, with no Run actions; preserves global cancellation and stops preview verification on tab exit. Options and Whisper controls preserved.
+- Added source comments, audit notes and native worker/UI regressions. External FFmpeg fixture tests and syntax checks passed; Mac compilation, UI, actual OCR and performance testing remain deferred. See `docs/SOURCE_AUDIT_v0.4.3.md`.
+
+# v0.4.2 — Reuse prediction and bounded streaming OCR (source update)
+
+- Examples compares shared execution fingerprints and current validated prerequisite lineage, honors force and WAV planning, and inventories verified files plus bounded unvalidated extra files. Compatibility remains conditional on source and runtime readiness.
+- OCR fallback uses one sequential FFmpeg decoding pass per attempt, paired integer presentation timestamps and bounded BGRA pipes to the native Vision helper. No retained fallback PNGs. VideoToolbox is attempted before software retry. Full-resolution raw transfer may be expensive; dynamic frame layouts and frames over 128 MiB fail closed.
+- WebDAV bridge buffers verified conditional range chunks before forwarding them; slow OCR backpressure no longer consumes the upstream request timeout. No original media cache in direct mode.
+- Fixed inconsistent reuse of older matching artifact versions, stale Examples results when jobs start, stale classification lineage, and independent OCR being skipped after unrelated stage errors. Updated source/tool fingerprints and cache verification.
+- Synthetic FFmpeg transport smoke tests passed on Linux for MP4, MKV, subsecond, VFR and verified rotated MOV. Swift syntax and shell syntax checked. Rust compilation, Mac runtime and acceleration measurements not performed; UI skill compliance review intentionally excluded.
+
+# v0.4.1 — Local export verification and decoder extensions (source update)
+
+- Examples can explicitly verify saved export manifests and hashes on a background worker, displaying actual paths and committed filenames. Verification is local only, cancellable, and does not promise compatibility with current settings.
+- Direct OCR uses the existing read-only strong-ETag range bridge and sandboxed FFprobe/FFmpeg. No implicit full-video cache. Native Vision still handles OCR.
+- FFmpeg attempts VideoToolbox decoding, then retries in a distinct output directory with software decoding if necessary; subsequent batches use software after a failed hardware attempt. Requested hardware success is not proof of hardware utilization.
+- Updated integration test expectations for streaming OCR. Compilation and Mac execution remain deferred. Intermediate images, repeated decoding passes, and exact reuse prediction remain open.
+
+# v0.4 — Examples and stage planning (source update)
+
+- Shared core artifact inventory used by stage commits, validation and preview.
+- Opt-in WAV dependency planning, including manual/automatic jobs and preview; saved queue plans retain resolved stages.
+- Selected-library projected paths, support-file inventory and force/reuse explanation.
+- Source only; compilation, native testing and UI skill compliance review not performed.
+
+# v0.3 — Examples preview (source update)
+
+- Add an Examples ribbon with independent stage checkboxes and no Run actions.
+- Preview real mirrored folder conventions and conditional artifacts for three synthetic video cases; copy projected paths without touching media.
+- Clarify validated WAV prerequisites in the Stages ribbon; retain existing execution semantics.
+- Add `docs/FUTURE_DEVELOPMENT.md` for shared dependency planning, real-media preview, and remaining validation.
+- Rust compilation and macOS UI validation not performed for this update.
+
+# v0.3 — per-second OCR (source implementation)
+
+- Add optional Text from Video, separate from selected-frame Vision/Qwen.
+- Sample accurate local Vision OCR at 1 Hz, with native sequential decoding and FFmpeg fallback.
+- Add immutable OCR artifacts, literal/corrected candidate search, and independently filtered evidence timeline.
+- Add refresh controls and user-supplied Lucide refresh icon.
+- Add synthetic fixture generation and regression tests; macOS build/test still required.
+
 # v0.3 Whisper batch reuse
 
 - Reuse a single Whisper model load for up to four WAVs in compatible transcription-only batches.

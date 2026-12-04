@@ -21,7 +21,7 @@ if [[ ! -x "$helper" || native/diagnostics.swift -nt "$helper" ]]; then
     trap 'rm -rf -- "$build_dir"' EXIT
     swiftc -g -module-cache-path "$root/target/swift-module-cache" \
         native/diagnostics.swift -o "$build_dir/diagnostics" \
-        -framework Metal -framework SoundAnalysis -framework CoreMedia
+        -framework Metal -framework SoundAnalysis -framework CoreMedia -framework AVFoundation -framework CoreImage -framework CoreVideo
     mv -f -- "$build_dir/diagnostics" "$helper"
     # Swift may put a debug symbol directory next to the temporary helper.
     rm -rf -- "$build_dir"

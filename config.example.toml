@@ -17,11 +17,14 @@ min_free_gib = 5
 auto_scan = false
 scan_minutes = 15
 auto_audio = false
+include_required_wav = false # Opt-in: add WAV before speech or enabled sound classification.
 audio_workers = 1
 auto_transcribe = false
 auto_classify = false
 sound = true
 auto_vision = false
+# Accurate OCR runs both literal and language-corrected recognition when enabled.
+ocr_language_correction = true
 sf_source_folder = ""
 non_sf_source_folder = ""
 ollama_model = ""
@@ -40,7 +43,6 @@ minimum_seconds = 3.0
 merge_gap_seconds = 0.0
 
 [vision_model]
-disabled = false
 # Optional. Supply all three paths for local multimodal review.
 server = ""
 weights = ""

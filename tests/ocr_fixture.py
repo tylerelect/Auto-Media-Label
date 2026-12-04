@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Generate local fixtures; optionally smoke-test native Apple OCR. No network/model downloads."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+
+def run(*args):
+    subprocess.run([str(a) for a in args], check=True)
+
+
+def capture(*args):
+    return subprocess.check_output([str(a) for a in args], text=True)
+
+
+def fixture(out):
+    out.mkdir(parents=True, exist_ok=False)
+    font = next((p for p in [Path('/System/Library/Fonts/Supplemental/Arial.ttf'),
+                             Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf')] if p.is_file()), None)
+    if font is None:
+        raise RuntimeError('Arial or DejaVu Sans is required for the synthetic fixture')
+    speech = out / 'speech.wav'
+    if shutil.which('say'):
+        run('say', '-o', out / 'speech.aiff', 'Spoken message. Spoken message.')
+        run('ffmpeg', '-v', 'error', '-n', '-i', out / 'speech.aiff', speech)
+    elif shutil.which('espeak'):
+        run('espeak', '-w', speech, 'Spoken message. Spoken message.')
+    else:
+        raise RuntimeError('Install/use local macOS say or espeak to generate actual speech')
+    style = f'fontfile={font}:fontsize=70:fontcolor=white:x=(w-tw)/2:y=(h-th)/2'
+    text = ','.join(f"drawtext={style}:text={caption}:enable='{enable}'" for caption, enable in [
+        ('ALPHA 100', 'lt(t,2)+gte(t,4)'), ('ALPHA 101', 'gte(t,2)*lt(t,3)'),
+        ('FLASH', 'gte(t,3.2)*lt(t,3.5)')])
+    # Delayed speech overlaps the first caption and number change. A synthesized
+    # three-note tone tests sound timing, not guaranteed classifier taxonomy.
+    run('ffmpeg', '-v', 'error', '-n', '-f', 'lavfi', '-i', 'color=c=black:s=960x540:r=30:d=6',
+        '-i', speech, '-f', 'lavfi', '-i', 'aevalsrc=0.08*(sin(2*PI*261.63*t)+sin(2*PI*329.63*t)+sin(2*PI*392*t)):s=48000:d=6',
+        '-filter_complex', '[1:a]adelay=1000:all=1,apad=whole_dur=6[s];[2:a]volume=0.2[m];[s][m]amix=inputs=2:duration=longest[a]',
+        '-vf', text, '-map', '0:v', '-map', '[a]', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-t', '6', out / 'captions.mp4')
+    run('ffmpeg', '-v', 'error', '-n', '-i', out / 'captions.mp4', '-map', '0:v:0', '-an', '-c:v', 'copy', out / 'captions.mkv')
+    run('ffmpeg', '-v', 'error', '-n', '-i', out / 'captions.mp4', '-t', '0.4', '-an', '-c:v', 'libx264', out / 'short.mp4')
+    run('ffmpeg', '-v', 'error', '-n', '-i', out / 'captions.mp4', '-an', '-vf', "select='if(lt(t,3),not(mod(n,3)),not(mod(n,7)))'", '-fps_mode', 'vfr', '-c:v', 'libx264', out / 'vfr.mp4')
+    # New FFmpeg builds require the input display-rotation override. Verify that
+    # the fixture actually carries a display matrix instead of assuming it does.
+    if '-display_rotation' in capture('ffmpeg', '-hide_banner', '-h', 'full'):
+        run('ffmpeg', '-v', 'error', '-n', '-display_rotation:v:0', '90', '-i', out / 'captions.mp4', '-an', '-c:v', 'copy', out / 'rotated.mov')
+    else:
+        run('ffmpeg', '-v', 'error', '-n', '-i', out / 'captions.mp4', '-an', '-c:v', 'copy', '-metadata:s:v:0', 'rotate=90', out / 'rotated.mov')
+    rotation = json.loads(capture('ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream_side_data=rotation', '-of', 'json', out / 'rotated.mov'))
+    assert any(abs(side.get('rotation', 0)) == 90 for stream in rotation['streams'] for side in stream.get('side_data_list', [])), rotation
+    (out / 'expected.srt').write_text('1\n00:00:01,000 --> 00:00:04,000\nSpoken message\n', encoding='utf-8')
+    print(f'Fixtures: {out}')
+
+
+def check(helper, path, expected=None):
+    rows = [json.loads(line) for line in capture(helper, 'video-ocr', path, 'raw').splitlines()]
+    profile, samples, finish = rows[0], rows[1:-1], rows[-1]
+    assert finish['completed'] is True and finish['decode_ms'] >= 0 and finish['recognition_ms'] >= 0
+    assert len(samples) == profile['expected_samples']
+    assert [s['requested_ms'] for s in samples] == [i * 1000 for i in range(len(samples))]
+    for s in samples:
+        if s['status'] == 'ok':
+            assert s['timestamp_ms'] <= s['requested_ms']
+    if expected is not None:
+        assert len(samples) == len(expected)
+        for s, label in zip(samples, expected):
+            detected = ' '.join(line['label'].upper() for line in s['text'])
+            assert (label in detected if label else 'ALPHA' not in detected and 'FLASH' not in detected), (s, label)
+        assert not any('FLASH' in line['label'].upper() for s in samples for line in s['text'])
+    print(path.name, profile['expected_samples'], 'samples;', finish)
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser()
+    p.add_argument('out', type=Path)
+    p.add_argument('--helper', type=Path, help='compiled macOS native diagnostics binary')
+    args = p.parse_args()
+    fixture(args.out)
+    if args.helper:
+        helper = args.helper.resolve()
+        check(helper, args.out / 'captions.mp4', ['ALPHA 100','ALPHA 100','ALPHA 101','','ALPHA 100','ALPHA 100'])
+        check(helper, args.out / 'short.mp4', ['ALPHA 100'])
+        check(helper, args.out / 'vfr.mp4')
+        check(helper, args.out / 'rotated.mov')

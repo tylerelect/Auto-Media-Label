@@ -1,3 +1,5 @@
+//! Immutable batch plans and completion markers. Resume retains the resolved stage list and never silently schedules duplicate stages.
+
 use crate::{config::Config, pipeline::Stage, safety, webdav::Media};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -22,7 +24,10 @@ pub struct Batch {
 }
 
 fn config_hash(config: &Config) -> Result<String> {
-    Ok(safety::hash_bytes(&serde_json::to_vec(config)?))
+    // Preserve pre-v0.4 queue fingerprints when the new option is disabled.
+    let encoded = serde_json::to_string(config)?;
+    let encoded = if config.include_required_wav { encoded } else { encoded.replacen("\"include_required_wav\":false,", "", 1) };
+    Ok(safety::hash_bytes(encoded.as_bytes()))
 }
 
 impl Batch {
@@ -73,7 +78,7 @@ impl Batch {
                 continue;
             }
             let mut batch = Self { directory, plan };
-            if !batch.plan.explicit_vision && config.auto_vision {
+            if !batch.plan.explicit_vision && config.auto_vision && !batch.plan.stages.contains(&Stage::Vision) {
                 if let Some(classify) = batch
                     .plan
                     .stages
@@ -83,6 +88,8 @@ impl Batch {
                     batch.plan.stages.insert(classify, Stage::Vision);
                 }
             }
+            // Reject duplicate stages instead of accidentally scheduling an extra forced run.
+            ensure!(batch.plan.stages.iter().enumerate().all(|(i, stage)| !batch.plan.stages[..i].contains(stage)), "Saved batch has duplicate stages; start a new batch");
             let remaining = batch
                 .plan
                 .items

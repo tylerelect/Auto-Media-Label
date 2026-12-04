@@ -1,3 +1,5 @@
+//! Parses and aggregates local SoundAnalysis output. Detection confidence is not volume, and sound evidence stays separate from speech.
+
 use crate::{
     classification::{Sound, SoundAccumulator},
     config::Config,

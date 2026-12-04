@@ -1,62 +1,295 @@
-# Run Media Label on macOS
+# Media Label v0.4.3 — build, install and run on macOS
 
-Open Terminal and paste both lines:
+This is a full source checkout, not a compiled installer. Build once on your Mac,
+then install **Media Label.app** in Applications and launch it normally from Finder,
+Spotlight or the Dock. Terminal does not need to remain open for the installed app.
+The app remains local, with read-only PhotoPrism access. No models are downloaded by
+Media Label. The current source has not yet been compiled or runtime-tested on macOS.
+
+## 1. First-time setup (Apple Silicon)
+
+Open Terminal. Install the Xcode Command Line Tools if not already present:
+
+```sh
+xcode-select --install
+```
+
+After the installer finishes, confirm the tools are available:
+
+```sh
+xcode-select -p
+swiftc --version
+uname -m
+```
+
+On an Apple Silicon Mac, use a native `arm64` Terminal rather than Rosetta.
+Install Rust using the official instructions at https://rustup.rs/ if needed. In a
+new Terminal, verify Cargo and the native target:
+
+```sh
+source "$HOME/.cargo/env"
+rustup target add aarch64-apple-darwin
+cargo --version
+```
+
+If Homebrew is installed, install FFmpeg and CMake (CMake is needed to build
+whisper.cpp, not to run Apple Vision):
+
+```sh
+brew install ffmpeg cmake
+ffmpeg -version
+ffprobe -version
+```
+
+Homebrew setup, if needed: https://brew.sh/. Build commands require network access
+for missing build dependencies. Inference itself does not require cloud services.
+macOS deployment target is 12.0; use a recent compatible Apple SDK. Do not run the
+app or its build scripts as root.
+
+## 2. Locate the checkout
+
+Extract the source ZIP. Open Terminal and `cd` to the extracted project folder.
+For the existing development checkout, for example:
 
 ```sh
 cd "$HOME/dev/code_git/Auto-Media-Label"
-./scripts/launch-dev.sh "$HOME/Library/Application Support/PhotoPrism Organizer/config.toml"
 ```
 
-Keep the Terminal window open while you use the development app. Quit the app before launching again. The script builds the app and its local Swift helper as needed.
+Use your actual path if different. Verify the project before building:
 
-## Setup
+```sh
+head -n 5 Cargo.toml
+ls scripts/build-prod.sh native/diagnostics.swift
+```
 
-- Use macOS 12 or newer, preferably on Apple Silicon. Building requires Xcode Command Line Tools and Rust with `cargo` on your `PATH`.
-- Install FFmpeg and FFprobe for media extraction. Transcription also requires Whisper.cpp and its model files.
-- The command above uses the same configuration as the Finder app. If it is missing, copy `config.example.toml` there without replacing an existing configuration.
-- Set your WebDAV URL and account, select your cached Keychain credential, and choose an existing local output directory. PhotoPrism stays read-only.
-- HTTP requires `allow_http = true`. It sends credentials without encryption.
-- Without a config argument, the development script looks for `config.toml` in the checkout.
+Cargo.toml should report `version = "0.4.3"`. Preserve existing configuration,
+model files, and exported data when updating the checkout.
 
-### Local vision model
+## 3. Prepare full functionality
 
-Leave both model path fields blank to use these files from the checkout:
+| Feature | Required local components |
+|---|---|
+| Library discovery | PhotoPrism read-only WebDAV account and macOS Keychain credential |
+| Extract WAV | FFmpeg, FFprobe |
+| Transcribe | FFmpeg, compatible whisper.cpp CLI, local Whisper and configured VAD model |
+| Analyze selected frames | Bundled Swift helper, Apple Vision; optional local Qwen |
+| Text from Video | Bundled Swift helper, Apple Vision, FFmpeg/FFprobe fallback |
+| Classify | Available saved evidence; Apple SoundAnalysis for sound cues if enabled |
 
-- `models/Qwen3.5-4B-Q4_K_M.gguf`
-- `models/mmproj-Qwen3.5-4B-Q8_0.gguf`
+Apple Vision and SoundAnalysis are native frameworks. No separate OCR model or
+MLX installation is necessary. Missing optional components should be diagnosed
+per stage rather than requiring all models for OCR-only use.
 
-The app looks for `llama-server` on `PATH` and in standard Homebrew locations before checking installed LM Studio backends. To select a specific executable, enter its absolute path in **Options → Application Settings → Vision**. Select **Use Apple Vision only** to skip Qwen and keep its settings.
+### Whisper.cpp
 
-## Process a test clip
+If your existing Whisper installation works, keep it. Otherwise, provision a
+compatible whisper.cpp checkout from https://github.com/ggml-org/whisper.cpp.
+For a checkout at `$HOME/whisper.cpp`, the usual source build commands are:
 
-1. Check startup diagnostics. Use **Options** to adjust settings.
-2. Open **Stages**, scan the network, and select one recording.
-3. Check the stages you need and click **Run**. With no recordings selected, the app processes all discovered recordings.
+```sh
+cd "$HOME/whisper.cpp"
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON
+cmake --build build --config Release -j
+"$HOME/whisper.cpp/build/bin/whisper-cli" --help
+```
 
-## Build and open the production app
+The app expects these files by default:
 
-Quit any running copy of Media Label. From the checkout, run:
+- `$HOME/whisper.cpp/build/bin/whisper-cli`
+- `$HOME/whisper.cpp/models/ggml-large-v3.bin`
+- `$HOME/whisper.cpp/models/ggml-silero-v6.2.0.bin`
+
+Obtain model files explicitly from the upstream project or your trusted existing
+copies. Choose the model paths in Options if they differ. The current app uses
+16 kHz, mono, PCM16 WAV for Whisper, irrespective of audio formats supported by a
+particular CLI build. The production script attempts to bundle the persistent
+Whisper worker only for its supported CLI source revision; other builds use the
+configured CLI. The worker relies on external local Whisper libraries: retain
+that installation at its existing path. This is not a self-contained Whisper
+redistribution.
+
+### Optional Qwen local vision
+
+Provide compatible local `llama-server`, model and projector paths under
+**Options → Application Settings → Vision**. Existing development defaults use
+`models/Qwen3.5-4B-Q4_K_M.gguf` and
+`models/mmproj-Qwen3.5-4B-Q8_0.gguf` in the original build checkout. For an installed
+app, prefer explicit absolute paths to durable files (e.g. under your home
+folder), so moving or deleting the checkout does not break inference. Select
+**Use Apple Vision only** if Qwen is not provisioned. No model files are bundled.
+
+## 4. Create or reuse the Finder configuration
+
+Return to the project folder. The production bundle reads this exact file by
+default:
+
+```text
+~/Library/Application Support/PhotoPrism Organizer/config.toml
+```
+
+The directory name is intentionally unchanged from the original application.
+Create the directory and copy a template only if a config does not exist:
+
+```sh
+config_dir="$HOME/Library/Application Support/PhotoPrism Organizer"
+mkdir -p "$config_dir"
+if [ ! -e "$config_dir/config.toml" ]; then
+    cp -n config.example.toml "$config_dir/config.toml"
+fi
+open -e "$config_dir/config.toml"
+```
+
+Set `source` to your actual WebDAV originals folder URL, `username` to your
+read-only account, and `output` to an existing absolute local directory. Create
+the directory separately if needed. Prefer HTTPS; `allow_http = true` permits
+unencrypted credentials and should only be considered on a trusted LAN. Do not
+embed credentials in the URL or TOML. In Keychain Access, use the existing matching
+Internet password or a generic password item whose service and account match
+`keychain_service` (default `PhotoPrism Organizer WebDAV`) and `username`.
+
+Set FFmpeg, FFprobe, Whisper and model paths explicitly if diagnostics cannot find
+them. For Finder, absolute paths are safest (typical Apple Silicon Homebrew
+paths: `/opt/homebrew/bin/ffmpeg`, `/opt/homebrew/bin/ffprobe`). Do not use literal
+`~` or `$HOME` in TOML path values. Leave `native_helper = "native/diagnostics"`
+and `fixture = "fixtures/silence.wav"` to resolve the packaged resources on launch.
+If an older config has absolute paths into a previous checkout, review them.
+
+The Options UI saves a **new** configuration file, never overwrites the old one.
+To make that file the Finder default, quit the app, back up the old config, and
+move the newly saved file into the exact `config.toml` location yourself.
+
+## 5. Build the complete release application
+
+From the project directory, quit any existing instance of Media Label, then run:
+
+```sh
+./scripts/build-prod.sh
+```
+
+This compiles the optimized Rust release and Swift diagnostic/OCR helper, creates
+the bundle, and checks executable architectures and the Info.plist. Expected
+bundle location on native Apple Silicon:
+
+```text
+target/prod/Media Label.app
+```
+
+To build and launch in one step instead:
 
 ```sh
 ./launch_build_release
 ```
 
-The launcher builds the Rust release and opens the resulting app bundle. Run `./scripts/build-prod.sh` for a build only.
+The release launcher adds common tool locations to PATH and calls
+`build-prod.sh --launch`. It launches the build in `target/prod`, not an older
+installed copy. The app bundle includes its own native helper and diagnostic
+fixture; FFmpeg, Whisper, local libraries and model files stay external.
 
-## Troubleshooting
+## 6. Install in Applications (normal everyday use)
 
-If Terminal reports `cargo: command not found`, add your Rust toolchain to `PATH`.
-
-This Mac currently has a temporary Rust toolchain and dependency cache. While those folders exist, run these commands before the launcher:
-
-```sh
-export PATH="/private/tmp/auto-media-rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
-export CARGO_HOME=/private/tmp/auto-media-cargo
-```
-
-If Swift reports a module cache path mismatch after moving the checkout, back up the generated cache. Then rerun the launcher.
+From the checkout, open the folder containing the built app:
 
 ```sh
-cache_backup=$(mktemp -d "$PWD/target/swift-cache-backup.XXXXXX") &&
-  mv -- target/swift-module-cache "$cache_backup/"
+open target/prod
 ```
+
+In Finder, drag **Media Label.app** into **Applications**. If an older version is
+installed, quit it first and move that old bundle to a separate backup location
+before copying the new one. Use Finder's authorization prompt if necessary; do
+not grant unnecessary privileges to Media Label itself.
+
+Alternatively, to copy a fresh installation from Terminal without replacing an
+existing bundle, run:
+
+```sh
+if [ -e '/Applications/Media Label.app' ]; then
+    printf '%s\n' 'An app already exists. Quit it and back it up in Finder first.'
+else
+    ditto 'target/prod/Media Label.app' '/Applications/Media Label.app'
+fi
+```
+
+After installing, double-click it in Applications or run:
+
+```sh
+open '/Applications/Media Label.app'
+```
+
+Pin it to the Dock if desired. You no longer need a Terminal window or `cargo run`
+for daily use. Do not delete external models or runtime libraries. Your config,
+Keychain credential and selected output folder are outside the app bundle and
+should be retained when upgrading.
+
+The build is for personal local use, not a signed/notarized public distribution.
+Do not disable Gatekeeper or remove quarantine recursively. Inspect the source and
+use a trusted locally built copy; for distribution, use the existing signing
+script with a valid Developer ID and notarization profile. The current build
+script does not perform Developer ID signing automatically.
+
+## 7. First launch and verify all stages
+
+1. Open **Options** and inspect startup diagnostics; refresh them after changing
+   tool paths. Verify the WebDAV connection, output permissions, native helper and
+   only the optional model/runtime components you plan to use.
+2. Open **Stages** and **Refresh Library**. Select a single known video; no selection
+   can mean processing all discovered videos. Avoid **Run all** on a large library
+   until the single-video test succeeds.
+3. Choose **Extract WAV** and **Transcribe**, or opt into **Include required WAV**.
+   Verify the WAV and original Whisper TXT/SRT locally. Silent clips cannot be
+   transcribed; independent visual stages may still run.
+4. Choose **Analyze selected frames** for sparse visual evidence, and **Text from
+   Video** for optional per-second OCR. OCR does not require WAV or Qwen. Fixed-rate
+   samples can miss short flashes of text. For direct streaming, strong ETag and
+   validated byte ranges are required; cached or mounted mode is an alternative.
+5. Open **Examples** to inspect synthetic and selected-video output plans, paths,
+   file descriptions and validated saved runs. Its controls are previews, not jobs.
+6. Search for a known visible phrase and inspect **Text & timeline**. Speech, OCR
+   and SoundAnalysis evidence are distinct. Review classification suggestions
+   locally. No PhotoPrism mutation is intended.
+7. Close the app, reopen the Applications copy, and repeat diagnostics to verify
+   that Finder launches work independently of the development working directory.
+
+## 8. Development, rebuilds and troubleshooting
+
+To run the debug build using the same config as the Finder application:
+
+```sh
+./scripts/launch-dev.sh "$HOME/Library/Application Support/PhotoPrism Organizer/config.toml"
+```
+
+Keep Terminal open for this mode. An explicit config path overrides the default;
+without one the development launcher reads `config.toml` from the checkout.
+
+After editing code, rebuild the release with `./scripts/build-prod.sh`, quit the
+installed copy, and back up/replace the Applications bundle. Building a new bundle
+in `target/prod` does not automatically update the installed copy.
+
+- **Cargo missing:** install Rust or add `$HOME/.cargo/bin` to PATH. The older
+  development checkout mentioned a temporary Rust toolchain under `/private/tmp`;
+  those directories may disappear. Prefer a durable Rust installation.
+- **Swift module cache path mismatch after moving checkout:** move the generated
+  `target/swift-module-cache` folder to a backup location and rebuild. Do not
+  remove saved artifacts or configuration.
+- **Missing model or worker libraries:** verify absolute paths and keep the local
+  whisper.cpp build. `otool -L` on the bundled worker can identify dylib paths.
+- **App fails from Finder but works from Terminal:** check the Finder config path,
+  absolute executable/model paths, and Keychain permissions. Use the command below
+  to see startup output without changing the bundle:
+
+  ```sh
+  '/Applications/Media Label.app/Contents/MacOS/photoprism-organizer' \
+      "$HOME/Library/Application Support/PhotoPrism Organizer/config.toml"
+  ```
+
+- **Unsupported or corrupt video:** check FFmpeg/FFprobe and diagnostics; Apple
+  native decoding falls back to FFmpeg where supported. Do not alter originals.
+- **macOS sandbox unavailable:** media stages fail closed when required sandbox
+  tooling is missing. Do not disable the sandbox to bypass errors.
+
+## 9. Verification before considering a release finished
+
+From the checkout on macOS, run `cargo test --locked` and the native checks in
+`CODEX_TEST_HANDOFF.md`. See `docs/SOURCE_AUDIT_v0.4.3.md` for outstanding OCR
+accuracy, performance, and runtime verification. Test the actual installed bundle,
+not just the debug executable. A successful ZIP or shell syntax check is not proof
+that the full application builds or runs.

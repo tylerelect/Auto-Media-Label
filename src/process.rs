@@ -1,3 +1,5 @@
+//! Subprocess ownership, bounded transport, cancellation and macOS sandbox policy. Only approved local outputs and loopback bridge connections are allowed.
+
 use crate::safety::check_cancel;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
@@ -137,6 +139,88 @@ impl MediaSandbox<'_> {
         )
     }
 
+    /// Stream raw video frames and their showinfo metadata in presentation order.
+    /// Separate bounded pipe readers avoid deadlocks; no media is written by FFmpeg.
+    pub fn stream_frames(&self, exe: &str, args: &[String], frame_bytes: usize, cancel: &AtomicBool,
+        timeout: Duration, mut sink: impl FnMut(&str, &str, Vec<u8>) -> Result<()>, mut guard: impl FnMut() -> Result<()>) -> Result<()> {
+        ensure!((1..=128*1024*1024).contains(&frame_bytes), "Unsupported decoded frame size");
+        check_cancel(cancel)?; guard()?;
+        let mut cmd = self.command(exe, args)?;
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for key in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] { cmd.env_remove(key); }
+        #[cfg(unix)] { use std::os::unix::process::CommandExt; cmd.process_group(0); }
+        let mut child = cmd.spawn().context("Start FFmpeg raw frame decoder")?;
+        let mut stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (ftx, frx) = mpsc::sync_channel::<Result<Vec<u8>>>(1);
+        let (ltx, lrx) = mpsc::sync_channel::<Line>(128);
+        thread::spawn(move || {
+            loop {
+                let mut data = vec![0; frame_bytes];
+                match stdout.read(&mut data[..1]) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let result = stdout.read_exact(&mut data[1..]).map(|_| data).context("Truncated raw video frame");
+                        let failed = result.is_err();
+                        if ftx.send(result).is_err() || failed { break; }
+                    }
+                    Err(e) => { let _ = ftx.send(Err(e.into())); break; }
+                }
+            }
+        });
+        thread::spawn(move || drain(stderr, false, ltx));
+        let start = Instant::now(); let mut last_guard = start;
+        let mut infos = std::collections::VecDeque::<String>::new();
+        let mut frame = None; let mut frames_closed = false; let mut logs_closed = false;
+        let mut exit = None; let mut tail = String::new(); let mut time_base: Option<String> = None;
+        let result = (|| -> Result<()> {
+            loop {
+                check_cancel(cancel)?;
+                ensure!(start.elapsed() < timeout, "FFmpeg raw decode timed out");
+                if last_guard.elapsed() >= Duration::from_secs(1) { guard()?; last_guard = Instant::now(); }
+                for _ in 0..128 {
+                    match lrx.try_recv() {
+                        Ok(line) => { let (_, line) = line.map_err(anyhow::Error::msg)?;
+                            if line.contains("Parsed_showinfo") && line.contains("config in time_base:") {
+                                let tb = line.split_once("config in time_base:").unwrap().1.split(',').next().unwrap().trim();
+                                ensure!(time_base.as_deref().is_none_or(|old| old == tb), "FFmpeg time base changed");
+                                time_base = Some(tb.into());
+                            } else if line.contains("Parsed_showinfo") && line.contains("pts_time:") && line.contains(" n:") {
+                                infos.push_back(line); ensure!(infos.len() <= 64, "FFmpeg frame metadata outran pixels");
+                            } else { tail = line.chars().take(2000).collect(); }
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => { logs_closed = true; break; }
+                    }
+                }
+                if frame.is_none() && !frames_closed {
+                    match frx.try_recv() {
+                        Ok(data) => frame = Some(data?),
+                        Err(mpsc::TryRecvError::Empty) => {},
+                        Err(mpsc::TryRecvError::Disconnected) => frames_closed = true,
+                    }
+                }
+                if frame.is_some() && !infos.is_empty() {
+                    sink(time_base.as_deref().context("Missing FFmpeg time base")?, &infos.pop_front().unwrap(), frame.take().unwrap())?;
+                    continue;
+                }
+                if exit.is_none() { exit = child.try_wait()?; }
+                if let Some(status) = &exit {
+                    ensure!(status.success(), "FFmpeg raw decoder exited {status}: {tail}");
+                    if frames_closed && logs_closed { ensure!(frame.is_none() && infos.is_empty(), "Unpaired frame timestamps or pixels"); return Ok(()); }
+                }
+                ensure!(!(logs_closed && infos.is_empty() && frame.is_some()), "Raw frame lacks a timestamp");
+                ensure!(!(frames_closed && !infos.is_empty()), "Timestamp lacks a raw frame");
+                thread::sleep(Duration::from_millis(2));
+            }
+        })();
+        if result.is_err() {
+            #[cfg(unix)] unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
+            let _ = child.kill(); let _ = child.wait();
+        }
+        result?; guard()?; check_cancel(cancel)
+    }
+
     fn guard_directories<G: FnMut() -> Result<()>>(
         &self,
         mut guard: G,
@@ -208,8 +292,100 @@ impl MediaSandbox<'_> {
         Ok(cmd)
     }
 }
+/// One persistent OCR helper per fallback attempt. The channel carries one
+/// request, avoiding both unbounded image queues and per-frame process startup.
+pub(crate) struct RawOcrWorker {
+    child: std::process::Child,
+    input: Option<mpsc::SyncSender<(u32, u32, Vec<u8>)>>,
+    events: mpsc::Receiver<Line>,
+}
+impl RawOcrWorker {
+    pub fn start(exe: &str, mode: &str, cancel: &AtomicBool) -> Result<Self> {
+        check_cancel(cancel)?;
+        let mut cmd = MediaSandbox::default().command(exe, &["ocr-raw-stream".into(), mode.into()])?;
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)] { use std::os::unix::process::CommandExt; cmd.process_group(0); }
+        let mut child = cmd.spawn().context("Start persistent OCR helper")?;
+        let mut stdin = child.stdin.take().expect("piped OCR input");
+        let stdout = child.stdout.take().expect("piped OCR output");
+        let stderr = child.stderr.take().expect("piped OCR diagnostics");
+        let (input, requests) = mpsc::sync_channel::<(u32,u32,Vec<u8>)>(1);
+        let (events_tx, events) = mpsc::sync_channel::<Line>(32);
+        let writer_events = events_tx.clone();
+        thread::spawn(move || {
+            use std::io::Write;
+            while let Ok((w,h,pixels)) = requests.recv() {
+                let sent = stdin.write_all(&w.to_be_bytes())
+                    .and_then(|_| stdin.write_all(&h.to_be_bytes()))
+                    .and_then(|_| stdin.write_all(&pixels))
+                    .and_then(|_| stdin.flush());
+                if let Err(e) = sent {
+                    let _ = writer_events.send(Err(format!("OCR frame pipe: {e}")));
+                    break;
+                }
+            }
+        });
+        let stdout_tx = events_tx.clone();
+        thread::spawn(move || drain(stdout, true, stdout_tx));
+        thread::spawn(move || drain(stderr, false, events_tx));
+        Ok(Self { child, input: Some(input), events })
+    }
+
+    pub fn recognize(&mut self, width: u32, height: u32, pixels: Vec<u8>, cancel: &AtomicBool) -> Result<String> {
+        check_cancel(cancel)?;
+        ensure!(width > 0 && height > 0 && width <= 16384 && height <= 16384 && pixels.len() <= 128*1024*1024 && (width as usize).checked_mul(height as usize).and_then(|n|n.checked_mul(4)) == Some(pixels.len()), "Invalid OCR frame layout");
+        self.input.as_ref().context("Closed OCR worker")?.try_send((width,height,pixels)).map_err(|_| anyhow::anyhow!("OCR worker is busy or closed"))?;
+        let started = Instant::now();
+        let mut tail = String::new();
+        loop {
+            check_cancel(cancel)?;
+            ensure!(started.elapsed() < Duration::from_secs(120), "OCR recognition timed out");
+            match self.events.recv_timeout(Duration::from_millis(25)) {
+                Ok(Ok((true,line))) => { check_cancel(cancel)?; return Ok(line); }
+                Ok(Ok((false,line))) => tail = line.chars().take(2000).collect(),
+                Ok(Err(e)) => bail!("{e}"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => bail!("OCR helper closed: {tail}"),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(status) = self.child.try_wait()? { bail!("OCR helper exited {status}: {tail}"); }
+                }
+            }
+        }
+    }
+
+    /// Close input after the last request and require a clean helper exit.
+    pub fn finish(mut self, cancel: &AtomicBool) -> Result<()> {
+        self.input.take();
+        let started = Instant::now();
+        loop {
+            check_cancel(cancel)?;
+            ensure!(started.elapsed() < Duration::from_secs(10), "OCR helper shutdown timed out");
+            match self.events.recv_timeout(Duration::from_millis(25)) {
+                Ok(Ok((true,_))) => bail!("Unexpected extra OCR response"),
+                Ok(Err(e)) => bail!("{e}"),
+                Ok(Ok((false,_))) | Err(mpsc::RecvTimeoutError::Timeout) => {},
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if let Some(status) = self.child.try_wait()? { ensure!(status.success(), "OCR helper exited {status}"); return Ok(()); }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+}
+impl Drop for RawOcrWorker {
+    fn drop(&mut self) {
+        self.input.take();
+        // A cancelled or failed recognition never leaves a child running.
+        if self.child.try_wait().ok().flatten().is_none() {
+            #[cfg(unix)] unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL); }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 type LineSink<'a> = &'a mut dyn FnMut(&str) -> Result<()>;
 
+/// Common bounded subprocess loop; cancellation kills the isolated process group and rejects partial output.
 fn run_command<F: FnMut(&str), G: FnMut() -> Result<()>>(
     mut cmd: Command,
     exe: &str,
