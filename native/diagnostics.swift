@@ -354,6 +354,14 @@ private func recognizeRawOCRStream(correction: Bool) throws {
 let args = Array(CommandLine.arguments.dropFirst())
 let mode = args.first ?? ""
 switch mode {
+case "thermal":
+    switch ProcessInfo.processInfo.thermalState {
+    case .nominal: print("nominal")
+    case .fair: print("fair")
+    case .serious: print("serious")
+    case .critical: print("critical")
+    @unknown default: print("unknown")
+    }
 case "metal":
     guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(), let buffer = device.makeBuffer(length: 4, options: .storageModeShared), let command = queue.makeCommandBuffer(), let blit = command.makeBlitCommandEncoder() else { fail("Metal initialization failed") }
     blit.fill(buffer: buffer, range: 0..<4, value: 0xA5)

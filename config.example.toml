@@ -7,6 +7,8 @@ allow_http = false
 mounted_source = ""
 direct_stream = false
 output = ""
+# Set true for a Finder-mounted NAS share (e.g. /Volumes/MediaExports/Media Label).
+output_require_smb = false
 ffmpeg = "ffmpeg"
 ffprobe = "ffprobe"
 # whisper defaults to $HOME/whisper.cpp/build/bin/whisper-cli.
@@ -23,6 +25,7 @@ auto_transcribe = false
 auto_classify = false
 sound = true
 auto_vision = false
+auto_ocr = false
 # Accurate OCR runs both literal and language-corrected recognition when enabled.
 ocr_language_correction = true
 sf_source_folder = ""
@@ -43,7 +46,8 @@ minimum_seconds = 3.0
 merge_gap_seconds = 0.0
 
 [vision_model]
-# Optional. Supply all three paths for local multimodal review.
+# Optional. Disable Qwen without losing its settings. Blank server uses PATH or installed LM Studio.
+disabled = false
 server = ""
 weights = ""
 projector = ""

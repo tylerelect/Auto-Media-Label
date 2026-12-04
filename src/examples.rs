@@ -1,7 +1,13 @@
 //! Read-only output preview; explicit local validation runs off the UI thread.
 use crate::{config::Config, pipeline::Stage, safety, webdav::Media};
 use eframe::egui;
-use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+};
 
 const RUN: &str = "<new-run-id>";
 const EXAMPLES: [(&str, &str, bool); 3] = [
@@ -11,16 +17,32 @@ const EXAMPLES: [(&str, &str, bool); 3] = [
 ];
 
 fn media(relative: &str) -> Media {
-    let url = format!("https://example.invalid/originals/{}", relative.replace(' ', "%20"));
-    Media { key: safety::hash_bytes(url.as_bytes()), url, relative: relative.into(),
-        revision: safety::hash_bytes(b"synthetic-preview"), etag: String::new(),
-        modified: String::new(), bytes: None, reliable: false }
+    let url = format!(
+        "https://example.invalid/originals/{}",
+        relative.replace(' ', "%20")
+    );
+    Media {
+        key: safety::hash_bytes(url.as_bytes()),
+        url,
+        relative: relative.into(),
+        revision: safety::hash_bytes(b"synthetic-preview"),
+        etag: String::new(),
+        modified: String::new(),
+        bytes: None,
+        reliable: false,
+    }
 }
 
 /// Use the execution path convention with an explicit placeholder for the not-yet-created run ID.
 fn directory(c: &Config, m: &Media, stage: Stage) -> anyhow::Result<PathBuf> {
-    let root = if c.output.trim().is_empty() { PathBuf::from("<output-folder>") } else { c.root() };
-    Ok(root.join(safety::mirrored_parent(stage.folder(), m)?).join(RUN))
+    let root = if c.output.trim().is_empty() {
+        PathBuf::from("<output-folder>")
+    } else {
+        c.root()
+    };
+    Ok(root
+        .join(safety::mirrored_parent(stage.folder(), m)?)
+        .join(RUN))
 }
 
 use crate::inventory::outputs;
@@ -28,56 +50,148 @@ use crate::inventory::outputs;
 type Verified = Vec<(String, Result<crate::reuse_preview::Preview, String>)>;
 #[derive(Default)]
 pub struct Verification {
-    key: Option<(String, Vec<(String,String)>,Vec<Stage>,bool)>,
+    key: Option<(String, Vec<(String, String)>, Vec<Stage>, bool)>,
     rx: Option<mpsc::Receiver<Verified>>,
     results: Verified,
     cancel: Option<Arc<AtomicBool>>,
 }
 impl Verification {
     pub(crate) fn reset(&mut self) {
-        if let Some(cancel)=self.cancel.take(){cancel.store(true,Ordering::Relaxed);}
-        self.rx=None;self.results.clear();
-    }
-    fn update(&mut self, ui:&mut egui::Ui, c:&Config, media:&[&Media],plan:&[Stage],force:bool) {
-        let key=(serde_json::to_string(c).unwrap_or_default(),media.iter().map(|m|(m.key.clone(),m.revision.clone())).collect(),plan.to_vec(),force);
-        if self.key.as_ref()!=Some(&key){self.reset();self.key=Some(key);}
-        if let Some(rx)=&self.rx {
-            match rx.try_recv(){Ok(results)=>{self.results=results;self.rx=None;self.cancel=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.rx=None;self.cancel=None;ui.label("Local verification worker ended unexpectedly.");},Err(mpsc::TryRecvError::Empty)=>{ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));}}
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
         }
-        let busy=self.rx.is_some();
-        ui.horizontal(|ui|{
-            if crate::ribbon::refresh(ui,!busy && !media.is_empty() && !plan.is_empty() && !c.output.trim().is_empty(),"Verify saved exports and reuse").clicked(){
-                self.reset();let config=c.clone();let plan=plan.to_vec();let items:Vec<Media>=media.iter().map(|m|(**m).clone()).collect();
-                let (tx,rx)=mpsc::channel();let cancel=Arc::new(AtomicBool::new(false));let worker_cancel=cancel.clone();let ctx=ui.ctx().clone();
-                self.rx=Some(rx);self.cancel=Some(cancel);
-                std::thread::spawn(move || {
-                    let mut results=Vec::new();let checked_root=crate::root(&config);let profiles=crate::reuse_preview::Profiles::default();
-                    for m in items {
-                        if worker_cancel.load(Ordering::Relaxed){return;}
-                        let result=match &checked_root {Ok(root)=>crate::reuse_preview::evaluate(&config,root,&m,&plan,force,&profiles,&worker_cancel).map_err(|e|format!("{e:#}")),Err(e)=>Err(format!("{e:#}"))};
-                        results.push((m.key.clone(),result));
-                    }
-                    let _=tx.send(results);ctx.request_repaint();
-                });
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        self.rx = None;
+        self.results.clear();
+    }
+    fn update(
+        &mut self,
+        ui: &mut egui::Ui,
+        c: &Config,
+        media: &[&Media],
+        plan: &[Stage],
+        force: bool,
+    ) {
+        let key = (
+            serde_json::to_string(c).unwrap_or_default(),
+            media
+                .iter()
+                .map(|m| (m.key.clone(), m.revision.clone()))
+                .collect(),
+            plan.to_vec(),
+            force,
+        );
+        if self.key.as_ref() != Some(&key) {
+            self.reset();
+            self.key = Some(key);
+        }
+        if let Some(rx) = &self.rx {
+            match rx.try_recv() {
+                Ok(results) => {
+                    self.results = results;
+                    self.rx = None;
+                    self.cancel = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.rx = None;
+                    self.cancel = None;
+                    ui.label("Local verification worker ended unexpectedly.");
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(200));
+                }
             }
-            if busy && ui.button("Cancel verification").clicked(){self.reset();}
+        }
+        let busy = self.rx.is_some();
+        ui.horizontal(|ui| {
+            if crate::ribbon::refresh(
+                ui,
+                !busy && !media.is_empty() && !plan.is_empty() && !c.output.trim().is_empty(),
+                "Verify saved exports and reuse",
+            )
+            .clicked()
+            {
+                self.reset();
+                let config = c.clone();
+                let plan = plan.to_vec();
+                let items: Vec<Media> = media.iter().map(|m| (**m).clone()).collect();
+                let (tx, rx) = mpsc::channel();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let worker_cancel = cancel.clone();
+                let ctx = ui.ctx().clone();
+                self.rx = Some(rx);
+                self.cancel = Some(cancel);
+                std::thread::spawn(move || {
+                    let mut results = Vec::new();
+                    let checked_root = crate::root(&config);
+                    let profiles = crate::reuse_preview::Profiles::default();
+                    for m in items {
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let result = match &checked_root {
+                            Ok(root) => crate::reuse_preview::evaluate(
+                                &config,
+                                root,
+                                &m,
+                                &plan,
+                                force,
+                                &profiles,
+                                &worker_cancel,
+                            )
+                            .map_err(|e| format!("{e:#}")),
+                            Err(e) => Err(format!("{e:#}")),
+                        };
+                        results.push((m.key.clone(), result));
+                    }
+                    let _ = tx.send(results);
+                    ctx.request_repaint();
+                });
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            if busy && ui.button("Cancel verification").clicked() {
+                self.reset();
+            }
         });
         ui.label(if busy {"Checking local files, model/tool identities and stage lineage…"} else {"Explicit verification reads saved files and local tool capabilities; no WebDAV or model inference. Mounted files may reside on a network share. Source and runtime readiness are checked again at execution."});
     }
 }
-impl Drop for Verification {fn drop(&mut self){self.reset();}}
+impl Drop for Verification {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
 
 /// Render synthetic and selected-media previews only. File verification is explicitly initiated.
-pub fn show<'a>(ui: &mut egui::Ui, c: &Config, selected: [bool; 5], force: bool, real: impl Iterator<Item = &'a Media>, verification: &mut Verification) {
+pub fn show<'a>(
+    ui: &mut egui::Ui,
+    c: &Config,
+    selected: [bool; 5],
+    force: bool,
+    real: impl Iterator<Item = &'a Media>,
+    verification: &mut Verification,
+) {
     let requested = crate::selected_stages(selected);
     let plan = crate::stage_plan::resolve(requested.clone(), c.include_required_wav, c.sound);
     let selected = crate::RUNNABLE_STAGES.map(|(stage, _)| plan.contains(&stage));
-    if plan != requested { ui.label("Includes WAV extraction by explicit prerequisite setting."); }
-    ui.label(if force { "Force: new runs are requested instead of reuse." } else { "Reuse: matching validated runs may be reused; otherwise a new run is created." });
+    if plan != requested {
+        ui.label("Includes WAV extraction by explicit prerequisite setting.");
+    }
+    ui.label(if force {
+        "Force: new runs are requested instead of reuse."
+    } else {
+        "Reuse: matching validated runs may be reused; otherwise a new run is created."
+    });
     ui.label("Synthetic examples · no files are created. Run IDs and source hashes vary for real videos.");
-    if c.output.trim().is_empty() { ui.label("Set the output folder in Options to preview its full path."); }
-    if plan.is_empty() { verification.reset(); ui.label("Select stages above to preview their outputs."); return; }
+    if c.output.trim().is_empty() {
+        ui.label("Set the output folder in Options to preview its full path.");
+    }
+    if plan.is_empty() {
+        verification.reset();
+        ui.label("Select stages above to preview their outputs.");
+        return;
+    }
     for (title, relative, audio) in EXAMPLES {
         let m = media(relative);
         egui::CollapsingHeader::new(format!("{title} — {relative}"))
@@ -118,8 +232,8 @@ pub fn show<'a>(ui: &mut egui::Ui, c: &Config, selected: [bool; 5], force: bool,
             });
     }
     ui.separator();
-    let real:Vec<_>=real.collect();
-    verification.update(ui,c,&real,&plan,force);
+    let real: Vec<_> = real.collect();
+    verification.update(ui, c, &real, &plan, force);
     egui::CollapsingHeader::new("Selected library videos — saved and projected paths").show(ui, |ui| {
         let mut count = 0;
         for m in real {
@@ -170,9 +284,25 @@ pub fn show<'a>(ui: &mut egui::Ui, c: &Config, selected: [bool; 5], force: bool,
         if count == 0 { ui.label("Select videos in Media Library to preview their projected export paths."); }
     });
     egui::CollapsingHeader::new("Local support files — conditional").show(ui, |ui| {
-        let root = if c.output.trim().is_empty() { PathBuf::from("<output-folder>") } else { c.root() };
-        for (name, description) in [("logs/<id>.json", "Stage outcome logs"), ("queue/batches/<run-id>/batch.json", "Saved batch plan"), ("content-index/snapshots/<run-id>/index.sqlite", "Local search index, built on evidence refresh/search"), ("content-index/snapshots/<run-id>/manifest.json", "Index snapshot validation manifest")] {
-            ui.label(description); path_label(ui, &root.join(name));
+        let root = if c.output.trim().is_empty() {
+            PathBuf::from("<output-folder>")
+        } else {
+            c.root()
+        };
+        for (name, description) in [
+            ("logs/<id>.json", "Stage outcome logs"),
+            ("queue/batches/<run-id>/batch.json", "Saved batch plan"),
+            (
+                "content-index/snapshots/<run-id>/index.sqlite",
+                "Local search index, built on evidence refresh/search",
+            ),
+            (
+                "content-index/snapshots/<run-id>/manifest.json",
+                "Index snapshot validation manifest",
+            ),
+        ] {
+            ui.label(description);
+            path_label(ui, &root.join(name));
         }
     });
     ui.label("Validated artifacts can be reused instead of creating a new run. Failed or cancelled runs may retain partial files without a successful manifest. OCR and speech are separate outputs.");
@@ -181,7 +311,9 @@ pub fn show<'a>(ui: &mut egui::Ui, c: &Config, selected: [bool; 5], force: bool,
 fn path_label(ui: &mut egui::Ui, path: &std::path::Path) {
     let text = path.to_string_lossy();
     ui.label(text.as_ref());
-    if ui.small_button("Copy path").clicked() { ui.ctx().copy_text(text.into_owned()); }
+    if ui.small_button("Copy path").clicked() {
+        ui.ctx().copy_text(text.into_owned());
+    }
 }
 
 #[cfg(test)]
@@ -193,7 +325,11 @@ mod tests {
         let m = media(EXAMPLES[0].1);
         let path = directory(&c, &m, Stage::Ocr).unwrap();
         assert!(path.ends_with(safety::mirrored_parent("ocr", &m).unwrap().join(RUN)));
-        assert!(outputs(Stage::Ocr, true, &c).iter().any(|f| f.name == "ocr.csv"));
-        assert!(!outputs(Stage::Transcript, true, &c).iter().any(|f| f.name == "ocr.csv"));
+        assert!(outputs(Stage::Ocr, true, &c)
+            .iter()
+            .any(|f| f.name == "ocr.csv"));
+        assert!(!outputs(Stage::Transcript, true, &c)
+            .iter()
+            .any(|f| f.name == "ocr.csv"));
     }
 }

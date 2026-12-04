@@ -71,24 +71,60 @@ fn validate(report: &Report, expected_frames: usize) -> Result<()> {
 }
 
 pub(crate) struct VisionProfile {
-    pub helper_hash:String, pub ffmpeg_hash:String, pub probe_hash:String, pub os_build:String,
-    pub reduced:bool, pub local_model:Result<Option<vlm::LocalModel>>,
+    pub helper_hash: String,
+    pub ffmpeg_hash: String,
+    pub probe_hash: String,
+    pub os_build: String,
+    pub reduced: bool,
+    pub local_model: Result<Option<vlm::LocalModel>>,
 }
 impl VisionProfile {
-    pub fn read(c:&Config,cancel:&AtomicBool) -> Result<Self> {
-        let helper_hash=safety::executable_hash(&c.native_helper,cancel)?;
-        let ffmpeg_hash=safety::executable_hash(&c.ffmpeg,cancel)?;
-        let probe_hash=safety::executable_hash(&c.ffprobe,cancel)?;
-        let os_build=MediaSandbox::default().short("/usr/bin/sw_vers", &["-buildVersion"],cancel)?.stdout;
-        let reduced=c.vision_model.configured() && !vlm::memory_available(cancel).unwrap_or(false);
-        let local_model=(c.vision_model.configured() && !reduced).then(||vlm::LocalModel::read(&c.vision_model,cancel)).transpose();
+    pub fn read(c: &Config, cancel: &AtomicBool) -> Result<Self> {
+        let helper_hash = safety::executable_hash(&c.native_helper, cancel)?;
+        let ffmpeg_hash = safety::executable_hash(&c.ffmpeg, cancel)?;
+        let probe_hash = safety::executable_hash(&c.ffprobe, cancel)?;
+        let os_build = MediaSandbox::default()
+            .short("/usr/bin/sw_vers", &["-buildVersion"], cancel)?
+            .stdout;
+        let reduced =
+            c.vision_model.configured() && !vlm::memory_available(cancel).unwrap_or(false);
+        let local_model = (c.vision_model.configured() && !reduced)
+            .then(|| vlm::LocalModel::read(&c.vision_model, cancel))
+            .transpose();
         safety::check_cancel(cancel)?;
-        Ok(Self{helper_hash,ffmpeg_hash,probe_hash,os_build,reduced,local_model})
+        Ok(Self {
+            helper_hash,
+            ffmpeg_hash,
+            probe_hash,
+            os_build,
+            reduced,
+            local_model,
+        })
     }
-    pub fn fingerprint(&self,c:&Config,media:&Media,source_hash:&Option<String>) -> Result<String> {
-        Ok(safety::hash_bytes(&serde_json::to_vec(&("apple-vision-six-frames-v3",&self.ffmpeg_hash,&self.probe_hash,&self.helper_hash,
-            source_hash,&media.revision,&c.sf_source_folder,&c.non_sf_source_folder,c.vision_model.contact_sheet,self.reduced,
-            self.local_model.as_ref().ok().and_then(|m|m.as_ref()).map(|m|&m.fingerprint),self.os_build.trim()))?))
+    pub fn fingerprint(
+        &self,
+        c: &Config,
+        media: &Media,
+        source_hash: &Option<String>,
+    ) -> Result<String> {
+        Ok(safety::hash_bytes(&serde_json::to_vec(&(
+            "apple-vision-six-frames-v3",
+            &self.ffmpeg_hash,
+            &self.probe_hash,
+            &self.helper_hash,
+            source_hash,
+            &media.revision,
+            &c.sf_source_folder,
+            &c.non_sf_source_folder,
+            c.vision_model.contact_sheet,
+            self.reduced,
+            self.local_model
+                .as_ref()
+                .ok()
+                .and_then(|m| m.as_ref())
+                .map(|m| &m.fingerprint),
+            self.os_build.trim(),
+        ))?))
     }
 }
 /// Selected-frame pipeline: bounded samples, native Vision, optional Qwen review, immutable report.
@@ -135,17 +171,27 @@ pub fn analyze(
         );
     }
     progress(0.26, "Checking local Vision configuration");
-    let profile=VisionProfile::read(c,cancel)?;
-    let fingerprint=profile.fingerprint(c,media,&source_hash)?;
-    let VisionProfile{helper_hash,ffmpeg_hash,probe_hash,os_build,reduced,local_model}=profile;
+    let profile = VisionProfile::read(c, cancel)?;
+    let fingerprint = profile.fingerprint(c, media, &source_hash)?;
+    let VisionProfile {
+        helper_hash,
+        ffmpeg_hash,
+        probe_hash,
+        os_build,
+        reduced,
+        local_model,
+    } = profile;
     if !force {
         if let Some(saved) =
             pipeline::reusable(root, media, Stage::Vision, None, &fingerprint, cancel)?
         {
-            if local_model.is_ok() && !reduced && !matches!(
-                saved.artifact.detail["local_model_status"].as_str(),
-                Some("failed" | "deferred")
-            ) {
+            if local_model.is_ok()
+                && !reduced
+                && !matches!(
+                    saved.artifact.detail["local_model_status"].as_str(),
+                    Some("failed" | "deferred")
+                )
+            {
                 return Ok(saved);
             }
         }
@@ -187,7 +233,10 @@ pub fn analyze(
         .context("Cannot determine the video duration for sampling")?;
     let mut arguments = vec!["vision".to_string()];
     let mut frames = Vec::new();
-    let mut names = crate::inventory::VISION.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    let mut names = crate::inventory::VISION
+        .iter()
+        .map(|name| name.to_string())
+        .collect::<Vec<_>>();
     let fractions: &[f64] = if reduced {
         &[0.05, 0.35, 0.65, 0.95]
     } else {
@@ -324,6 +373,7 @@ pub fn analyze(
                 let images = prepare_images(c, &run, &run, &frames, &indices, cancel)?;
                 let evaluation = vlm::evaluate(
                     &model,
+                    &c.native_helper,
                     &images,
                     &timestamps,
                     c.vision_model.contact_sheet,
@@ -735,14 +785,21 @@ pub fn benchmark(
         let prep = Instant::now();
         let images = prepare_images(&config, &saved.path, &output, &frames, &indices, cancel)?;
         let preprocessing_ms = prep.elapsed().as_millis();
-        let results_for_mode =
-            vlm::benchmark(&model, &images, &timestamps, contact_sheet, cancel, || {
+        let results_for_mode = vlm::benchmark(
+            &model,
+            &c.native_helper,
+            &images,
+            &timestamps,
+            contact_sheet,
+            cancel,
+            || {
                 completed += 1;
                 progress(
                     completed as f32 / 12.,
                     "Benchmarking the local vision model",
                 );
-            })?;
+            },
+        )?;
         let fused: Vec<_> = results_for_mode
             .cold
             .iter()

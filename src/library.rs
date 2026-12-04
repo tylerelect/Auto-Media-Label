@@ -96,6 +96,50 @@ impl Sort {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Processing {
+    #[default]
+    All,
+    Unprocessed,
+    Partial,
+    Complete,
+}
+
+pub fn known_source_bytes<'a>(media: impl IntoIterator<Item = &'a Media>) -> (u128, usize) {
+    media
+        .into_iter()
+        .fold((0, 0), |(total, missing), item| match item.bytes {
+            Some(bytes) => (total + u128::from(bytes), missing),
+            None => (total, missing + 1),
+        })
+}
+
+pub fn decimal_units(bytes: u128, unit: u128) -> String {
+    let thousandths = ((bytes % unit) * 1_000 + unit / 2) / unit;
+    let whole = bytes / unit + u128::from(thousandths == 1_000);
+    let fraction = thousandths % 1_000;
+    format!("{whole}.{fraction:03}")
+}
+
+pub fn source_size(bytes: u128) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{} GB", decimal_units(bytes, 1_000_000_000))
+    } else {
+        format!("{} MB", decimal_units(bytes, 1_000_000))
+    }
+}
+impl Processing {
+    pub const ALL: [Self; 4] = [Self::All, Self::Unprocessed, Self::Partial, Self::Complete];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Unprocessed => "Unprocessed",
+            Self::Partial => "Partial",
+            Self::Complete => "All stages saved",
+        }
+    }
+}
+
 #[derive(Default, PartialEq)]
 pub struct Search {
     pub text: String,
@@ -281,5 +325,39 @@ mod tests {
         assert!(!filter.matches(&media, None, false, false));
         media.bytes = None;
         assert!(!filter.matches(&media, date, false, false));
+    }
+
+    #[test]
+    fn totals_known_source_bytes_without_treating_missing_sizes_as_zero_files() {
+        let mut first = Media {
+            relative: "a.mp4".into(),
+            bytes: Some(u64::MAX),
+            url: String::new(),
+            etag: String::new(),
+            modified: String::new(),
+            key: String::new(),
+            revision: String::new(),
+            reliable: false,
+        };
+        let mut second = first.clone();
+        second.bytes = Some(1);
+        let mut missing = first.clone();
+        missing.bytes = None;
+        let (bytes, unknown) = known_source_bytes([&first, &second, &missing]);
+        assert_eq!(bytes, u128::from(u64::MAX) + 1);
+        assert_eq!(unknown, 1);
+
+        first.bytes = None;
+        let (bytes, unknown) = known_source_bytes([&first]);
+        assert_eq!(bytes, 0);
+        assert_eq!(unknown, 1);
+    }
+
+    #[test]
+    fn formats_decimal_storage_units_from_exact_bytes() {
+        assert_eq!(decimal_units(1_234_567, 1_000_000), "1.235");
+        assert_eq!(decimal_units(1_000_000_000, 1_000_000_000), "1.000");
+        assert_eq!(source_size(999_999_999), "1000.000 MB");
+        assert_eq!(source_size(1_000_000_000), "1.000 GB");
     }
 }

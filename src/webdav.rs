@@ -499,20 +499,39 @@ struct CacheReceipt {
 }
 /// Read-only cache lookup shared by the preview and real media preparation.
 /// Never creates a directory or contacts PhotoPrism.
-pub(crate) fn existing_cached_input(root:&Path,m:&Media,cancel:&AtomicBool)->Result<Option<PathBuf>> {
+pub(crate) fn existing_cached_input(
+    root: &Path,
+    m: &Media,
+    cancel: &AtomicBool,
+) -> Result<Option<PathBuf>> {
     safety::validate_media(m)?;
-    if !m.reliable { return Ok(None); }
-    let Some(parent)=safety::existing_dir(root,&Path::new("cache").join(&m.key))? else {return Ok(None)};
-    let mut entries=std::fs::read_dir(parent)?.collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|e|e.file_name());
+    if !m.reliable {
+        return Ok(None);
+    }
+    let Some(parent) = safety::existing_dir(root, &Path::new("cache").join(&m.key))? else {
+        return Ok(None);
+    };
+    let mut entries = std::fs::read_dir(parent)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
     for e in entries {
         safety::check_cancel(cancel)?;
-        if !e.file_type()?.is_dir() {continue;}
-        let p=e.path();
-        let Ok(receipt)=safety::read_json::<CacheReceipt>(&p.join("receipt.json")) else {continue};
-        if receipt.key!=m.key || receipt.revision!=m.revision {continue;}
-        let input=p.join("source.video");
-        if std::fs::symlink_metadata(&input).is_ok_and(|meta|meta.is_file() && !meta.file_type().is_symlink() && m.bytes.is_none_or(|n|n==meta.len())) && safety::hash_artifact(&input,cancel).is_ok_and(|h|h==receipt.sha256) {
+        if !e.file_type()?.is_dir() {
+            continue;
+        }
+        let p = e.path();
+        let Ok(receipt) = safety::read_json::<CacheReceipt>(&p.join("receipt.json")) else {
+            continue;
+        };
+        if receipt.key != m.key || receipt.revision != m.revision {
+            continue;
+        }
+        let input = p.join("source.video");
+        if std::fs::symlink_metadata(&input).is_ok_and(|meta| {
+            meta.is_file()
+                && !meta.file_type().is_symlink()
+                && m.bytes.is_none_or(|n| n == meta.len())
+        }) && safety::hash_artifact(&input, cancel).is_ok_and(|h| h == receipt.sha256)
+        {
             return Ok(Some(input));
         }
         safety::check_cancel(cancel)?;
@@ -527,7 +546,7 @@ pub fn cached_input(
     cancel: &AtomicBool,
     progress: impl FnMut(f32),
 ) -> Result<PathBuf> {
-    if let Some(input)=existing_cached_input(root,m,cancel)? {
+    if let Some(input) = existing_cached_input(root, m, cancel)? {
         dav.verify(m)?;
         return Ok(input);
     }

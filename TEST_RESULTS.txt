@@ -1,3 +1,16 @@
+Latest verification — 2026-12-04, macOS arm64
+PASS cargo fmt --all -- --check
+PASS cargo test --locked --all-targets: 66 passed, 0 failed, 8 ignored. Ten sandbox-restricted tests passed outside the sandbox.
+PASS ORGANIZER_LIVE_CONFIG="$HOME/Library/Application Support/PhotoPrism Organizer/config.toml" cargo test --locked integration_tests::live_read_only_webdav_library_scan -- --ignored --exact --nocapture: 1 passed.
+     Read-only live scan: 6,282 videos; 587852915936 B; 587852.916 MB; 587.853 GB; 0 unknown sizes.
+PASS ./launch_build_release: ARM64 release built and launched through Launch Services. App closed after verification.
+PASS git diff --check
+WARN cargo test reports unused `bail` import in src/stream.rs.
+INFO Screenshot snapshot was older: 6,269 videos, 586453221777 B. Refresh Library to update the app snapshot.
+INFO Listed source bytes are exact WebDAV metadata. Future generated output sizes remain unknown until processing.
+
+Historical source-merge verification below does not describe the latest checkout.
+
 v0.4.3 revision-specific checks (Linux; not a macOS build)
 - PASS Swift frontend syntax, Python syntax, shell syntax, Cargo/lock/plist version metadata.
 - PASS FFmpeg transport for MP4, MKV, VFR, subsecond and verified rotated MOV.
@@ -119,3 +132,5 @@ Swift syntax parse: PASS (not Apple SDK type check).
 Rust lexical delimiter balance and explicit destructive-call scan: PASS (not compilation).
 Rust compilation, Rust unit tests, and actual macOS integration: NOT RUN.
 Codex / Light Astra: unavailable in this session.
+
+2026-12-04: Current verification and unresolved release gates are recorded in docs/FINAL_AUDIT.md.

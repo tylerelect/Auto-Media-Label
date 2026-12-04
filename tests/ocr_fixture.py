@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 
 
 def run(*args):
@@ -16,8 +17,42 @@ def capture(*args):
     return subprocess.check_output([str(a) for a in args], text=True)
 
 
+def caption_images(out):
+    """Render text with macOS when FFmpeg lacks its optional drawtext filter."""
+    source = r'''
+import AppKit
+import Foundation
+let labels = ["ALPHA 100", "ALPHA 101", "FLASH"]
+for (index, label) in labels.enumerated() {
+    let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 960, pixelsHigh: 540,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+    NSColor.clear.setFill()
+    NSRect(x: 0, y: 0, width: 960, height: 540).fill()
+    let attributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont(name: "Arial", size: 70)!, .foregroundColor: NSColor.white]
+    let size = (label as NSString).size(withAttributes: attributes)
+    (label as NSString).draw(at: NSPoint(x: (960-size.width)/2, y: (540-size.height)/2),
+                            withAttributes: attributes)
+    NSGraphicsContext.restoreGraphicsState()
+    try bitmap.representation(using: .png, properties: [:])!.write(
+        to: URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("caption-\(index).png"))
+}
+'''
+    with tempfile.TemporaryDirectory() as temporary:
+        source_path = Path(temporary) / 'captions.swift'
+        source_path.write_text(source, encoding='utf-8')
+        binary = Path(temporary) / 'captions'
+        run('swiftc', '-module-cache-path', Path(temporary) / 'cache', source_path, '-o', binary)
+        run(binary, out)
+
+
 def fixture(out):
-    out.mkdir(parents=True, exist_ok=False)
+    out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        raise RuntimeError('Fixture output directory must be empty')
     font = next((p for p in [Path('/System/Library/Fonts/Supplemental/Arial.ttf'),
                              Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf')] if p.is_file()), None)
     if font is None:
@@ -30,16 +65,29 @@ def fixture(out):
         run('espeak', '-w', speech, 'Spoken message. Spoken message.')
     else:
         raise RuntimeError('Install/use local macOS say or espeak to generate actual speech')
+    has_drawtext = ' drawtext ' in capture('ffmpeg', '-hide_banner', '-filters')
+    captions = [('ALPHA 100', 'lt(t,2)+gte(t,4)'), ('ALPHA 101', 'gte(t,2)*lt(t,3)'),
+                ('FLASH', 'gte(t,3.2)*lt(t,3.5)')]
     style = f'fontfile={font}:fontsize=70:fontcolor=white:x=(w-tw)/2:y=(h-th)/2'
-    text = ','.join(f"drawtext={style}:text={caption}:enable='{enable}'" for caption, enable in [
-        ('ALPHA 100', 'lt(t,2)+gte(t,4)'), ('ALPHA 101', 'gte(t,2)*lt(t,3)'),
-        ('FLASH', 'gte(t,3.2)*lt(t,3.5)')])
+    text = ','.join(f"drawtext={style}:text={caption}:enable='{enable}'" for caption, enable in captions)
+    extra_inputs = []
+    video_filter = ['-vf', text, '-map', '0:v']
+    audio_filter = '[1:a]adelay=1000:all=1,apad=whole_dur=6[s];[2:a]volume=0.2[m];[s][m]amix=inputs=2:duration=longest[a]'
+    if not has_drawtext:
+        if not shutil.which('swiftc'):
+            raise RuntimeError('FFmpeg drawtext or macOS Swift is required for captions')
+        caption_images(out)
+        extra_inputs = [item for i in range(3) for item in ('-loop', '1', '-i', out / f'caption-{i}.png')]
+        for i, (_, enable) in enumerate(captions):
+            previous = '0:v' if i == 0 else f'v{i}'
+            audio_filter += f";[{previous}][{i+3}:v]overlay=enable='{enable}':shortest=1[v{i+1}]"
+        video_filter = ['-map', '[v3]']
     # Delayed speech overlaps the first caption and number change. A synthesized
     # three-note tone tests sound timing, not guaranteed classifier taxonomy.
     run('ffmpeg', '-v', 'error', '-n', '-f', 'lavfi', '-i', 'color=c=black:s=960x540:r=30:d=6',
         '-i', speech, '-f', 'lavfi', '-i', 'aevalsrc=0.08*(sin(2*PI*261.63*t)+sin(2*PI*329.63*t)+sin(2*PI*392*t)):s=48000:d=6',
-        '-filter_complex', '[1:a]adelay=1000:all=1,apad=whole_dur=6[s];[2:a]volume=0.2[m];[s][m]amix=inputs=2:duration=longest[a]',
-        '-vf', text, '-map', '0:v', '-map', '[a]', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-t', '6', out / 'captions.mp4')
+        *extra_inputs, '-filter_complex', audio_filter,
+        *video_filter, '-map', '[a]', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-t', '6', out / 'captions.mp4')
     run('ffmpeg', '-v', 'error', '-n', '-i', out / 'captions.mp4', '-map', '0:v:0', '-an', '-c:v', 'copy', out / 'captions.mkv')
     run('ffmpeg', '-v', 'error', '-n', '-i', out / 'captions.mp4', '-t', '0.4', '-an', '-c:v', 'libx264', out / 'short.mp4')
     run('ffmpeg', '-v', 'error', '-n', '-i', out / 'captions.mp4', '-an', '-vf', "select='if(lt(t,3),not(mod(n,3)),not(mod(n,7)))'", '-fps_mode', 'vfr', '-c:v', 'libx264', out / 'vfr.mp4')

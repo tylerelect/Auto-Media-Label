@@ -1,3 +1,7 @@
+# v0.4.4 verification handoff
+
+Build with `cargo check --locked --all-targets` and run `cargo test --locked`, then opt-in native tests. Verify `legacy_ocr_is_searchable_and_corrupt_saved_results_are_not_complete`, `smb_required_rejects_local_test_root`, named presets, LM Studio discovery, Qwen mock flags/prompt and deferred-model behavior. On the Mac use a dedicated test SMB share outside originals; verify diagnostics, immutable writes, locks, refresh, disconnect and reconnection. Copy a test existing root and compare saved status and search. Check selected/mixed/all stage counts, no-audio N/A, force and filters. Keep all older test results labeled historical.
+
 # v0.4.3 verification handoff
 
 Read `docs/SOURCE_AUDIT_v0.4.3.md`. Rebuild the native helper; OCR diagnostics require raw-frame protocol 2. Execute Rust tests, native worker protocol test (`python3 tests/ocr_worker.py HELPER FIXTURES/captions.mp4`), native OCR fixtures, external FFmpeg transport, and the Examples isolation/UI matrix. Check cancellation while writing/recognizing, clean EOF, truncated and oversized frames, direct-stream failure/retry, rotated VFR, and audio/video timeline alignment. Benchmark each decoder and OCR mode on the target Mac, using the same video and reporting actual measurements separately from estimates. Preserve all file safety and read-only guarantees. The tests added in this revision are not yet executed on macOS.

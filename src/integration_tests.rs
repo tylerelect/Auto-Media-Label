@@ -924,11 +924,21 @@ fn lock_and_manifests_reject_linked_files() {
 
 #[test]
 #[ignore = "requires an explicitly supplied PhotoPrism config and cached credentials"]
-fn live_read_only_webdav_collection_probe() {
+fn live_read_only_webdav_library_scan() {
     let path = std::env::var_os("ORGANIZER_LIVE_CONFIG").expect("Set ORGANIZER_LIVE_CONFIG");
     let config: Config = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
     let cancel = AtomicBool::new(false);
-    Dav::connect(&config, &cancel).unwrap().probe().unwrap();
+    let media = Dav::connect(&config, &cancel)
+        .unwrap()
+        .scan(&cancel, |_| {})
+        .unwrap();
+    let (bytes, unknown) = crate::library::known_source_bytes(media.iter());
+    println!(
+        "Read-only WebDAV scan: {} videos; {}; {unknown} sizes unknown",
+        media.len(),
+        crate::library::source_size(bytes),
+    );
+    assert!(!media.is_empty(), "Live source contains no videos");
 }
 
 #[cfg(target_os = "macos")]
@@ -1129,6 +1139,10 @@ fn real_vision_analyzes_silent_video_from_cache_and_direct_stream() {
     let config = Config {
         min_free_gib: 0,
         native_helper: std::env::var("ORGANIZER_NATIVE_HELPER").unwrap(),
+        vision_model: crate::config::VisionModel {
+            disabled: true,
+            ..Default::default()
+        },
         ..Config::default()
     };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1214,6 +1228,7 @@ import sys
 key = sys.argv[sys.argv.index('--api-key') + 1]
 port = int(sys.argv[sys.argv.index('--port') + 1])
 assert '--offline' in sys.argv and sys.argv[sys.argv.index('--reasoning') + 1] == 'off'
+assert sys.argv[sys.argv.index('--image-min-tokens') + 1] == '1024'
 
 class Handler(BaseHTTPRequestHandler):
     def reply(self, code, body):
@@ -1232,6 +1247,7 @@ class Handler(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         assert request['chat_template_kwargs'] == {'enable_thinking': False}
         content = request['messages'][0]['content']
+        assert 'blank, obscured, or ambiguous frame is not evidence' in content[0]['text']
         images = [item for item in content if item['type'] == 'image_url']
         assert 1 <= len(images) <= 3
         assert all(item['image_url']['url'].startswith('data:image/png;base64,') for item in images)
@@ -1255,10 +1271,12 @@ HTTPServer(('127.0.0.1', port), Handler).serve_forever()
     let model_config = Config {
         sf_source_folder: ".".into(),
         vision_model: crate::config::VisionModel {
+            disabled: false,
             server: mock.to_str().unwrap().into(),
             weights: weights.to_str().unwrap().into(),
             projector: projector.to_str().unwrap().into(),
             contact_sheet: false,
+            gpu_layers: 12,
         },
         ..stream_config
     };
@@ -1273,6 +1291,13 @@ HTTPServer(('127.0.0.1', port), Handler).serve_forever()
     )
     .unwrap();
     let report: serde_json::Value = safety::read_json(&visual.path.join("vision.json")).unwrap();
+    if report["local_model_status"] == "deferred" {
+        assert_eq!(report["frames"].as_array().unwrap().len(), 4);
+        assert_eq!(report["local_model"], serde_json::Value::Null);
+        pipeline::validate_saved(&stream_root, &visual, &cancel).unwrap();
+        eprintln!("Low memory: verified Apple Vision fallback; model checks skipped.");
+        return;
+    }
     assert_eq!(report["local_model_status"], "complete", "{report}");
     assert_eq!(
         report["local_model"]["result"]["timestamps_ms"]
@@ -1381,17 +1406,143 @@ fn real_native_video_ocr_webdav_reuse() {
         ocr_language_correction: false,
         ..Config::default()
     };
-    let first = crate::ocr::analyze(&config, &root, &dav, &media, &cancel, false, |_, _| {}).unwrap();
+    let first =
+        crate::ocr::analyze(&config, &root, &dav, &media, &cancel, false, |_, _| {}).unwrap();
     pipeline::validate_saved(&root, &first, &cancel).unwrap();
-    let second = crate::ocr::analyze(&config, &root, &dav, &media, &cancel, false, |_, _| {}).unwrap();
+    let second =
+        crate::ocr::analyze(&config, &root, &dav, &media, &cancel, false, |_, _| {}).unwrap();
     assert_eq!(first.artifact.id, second.artifact.id);
-    assert!(pipeline::artifacts(&root, &media, pipeline::Stage::Vision).unwrap().is_empty());
-    let direct = Config {direct_stream:true,..config.clone()};
-    let streamed = crate::ocr::analyze(&direct, &root, &dav, &media, &cancel, true, |_, _| {}).unwrap();
-    assert_eq!(streamed.artifact.detail["verification"], "strong-etag-conditional-range");
+    assert!(pipeline::artifacts(&root, &media, pipeline::Stage::Vision)
+        .unwrap()
+        .is_empty());
+    let direct = Config {
+        direct_stream: true,
+        ..config.clone()
+    };
+    let streamed =
+        crate::ocr::analyze(&direct, &root, &dav, &media, &cancel, true, |_, _| {}).unwrap();
+    assert_eq!(
+        streamed.artifact.detail["verification"],
+        "strong-etag-conditional-range"
+    );
     assert!(streamed.artifact.detail["source_sha256"].is_null());
     cancel.store(true, Ordering::Relaxed);
     assert!(crate::ocr::analyze(&config, &root, &dav, &media, &cancel, true, |_, _| {}).is_err());
-    assert_eq!(pipeline::artifacts(&root,&media,pipeline::Stage::Ocr).unwrap().len(),2);
-    assert!(server.requests.lock().unwrap().iter().all(|r| ["GET", "HEAD", "PROPFIND"].iter().any(|m| r.starts_with(m))));
+    assert_eq!(
+        pipeline::artifacts(&root, &media, pipeline::Stage::Ocr)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| ["GET", "HEAD", "PROPFIND"].iter().any(|m| r.starts_with(m))));
+}
+
+#[test]
+fn named_whisper_preset_round_trips_without_replacing_existing_files() {
+    let root = output();
+    let mut config = Config {
+        output: root.to_str().unwrap().into(),
+        min_free_gib: 0,
+        ..Config::default()
+    };
+    config.whisper_settings.beam = 3;
+    crate::whisper_preset(&mut config, "Journal 1", true).unwrap();
+    config.whisper_settings.beam = 7;
+    assert!(crate::whisper_preset(&mut config, "Journal 1", true).is_err());
+    assert!(crate::whisper_preset(&mut config, "../escape", true).is_err());
+    crate::whisper_preset(&mut config, "Journal 1", false).unwrap();
+    assert_eq!(config.whisper_settings.beam, 3);
+}
+
+#[test]
+fn legacy_ocr_is_searchable_and_corrupt_saved_results_are_not_complete() {
+    use crate::{
+        index::{self, Scope},
+        library::Processing,
+        pipeline::Stage,
+    };
+    let root = output();
+    let media = seed_audio(&root);
+    let cancel = AtomicBool::new(false);
+    let config = Config::default();
+    let profiles = crate::reuse_preview::Profiles::default();
+    let before = crate::media_row(&config, &root, &media, &profiles, &cancel).unwrap();
+    assert_eq!(before.processing(), Processing::Partial);
+    assert_eq!(before.saved_stages(), [false, false, false, false, false]);
+    let path = safety::new_media_run(&root, Stage::Vision.folder(), &media).unwrap();
+    safety::write_new(&path.join("vision.json"), b"{}").unwrap();
+    safety::write_new(&path.join("ocr.jsonl"), b"{\"timestamp_ms\":0,\"text\":[{\"label\":\"Legacy_User123\",\"score\":0.9}]}\n{\"timestamp_ms\":1000,\"text\":[]}\n").unwrap();
+    let saved = pipeline::commit(
+        &root,
+        path,
+        &media,
+        Stage::Vision,
+        "legacy".into(),
+        String::new(),
+        2.,
+        &["vision.json", "ocr.jsonl"],
+        serde_json::json!({"frames_examined":1,"ocr_frames_examined":2}),
+        &cancel,
+    )
+    .unwrap();
+    let row = crate::media_row(&config, &root, &media, &profiles, &cancel).unwrap();
+    assert_eq!(row.legacy_ocr_samples, Some(2));
+    assert_eq!(row.saved_stages(), [false, false, false, false, false]);
+    let query = || {
+        index::search_evidence(
+            &root,
+            std::slice::from_ref(&media),
+            Scope::Ocr,
+            "legacy_user123",
+            None,
+            None,
+            [true; 3],
+            0,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap()
+    };
+    let (matches, total) = query();
+    assert_eq!(total, 1);
+    assert_eq!(matches[0].source, "ocr_legacy");
+    assert_eq!(matches[0].time_basis, "legacy_sample");
+    assert_eq!(matches[0].start, 0);
+    fs::write(saved.path.join("ocr.jsonl"), b"damaged test output").unwrap();
+    assert_eq!(query().1, 0);
+    let row = crate::media_row(&config, &root, &media, &profiles, &cancel).unwrap();
+    assert_eq!(row.legacy_ocr_samples, None);
+    assert!(!row.saved_stages()[2]);
+    let mut changed = media.clone();
+    changed.revision = safety::hash_bytes(b"changed original");
+    assert_eq!(
+        crate::media_row(&config, &root, &changed, &profiles, &cancel)
+            .unwrap()
+            .processing(),
+        Processing::Unprocessed
+    );
+}
+
+#[test]
+fn smb_required_rejects_local_test_root() {
+    let path = output();
+    let c = Config {
+        output: path.to_string_lossy().into_owned(),
+        output_require_smb: true,
+        ..Config::default()
+    };
+    assert!(crate::root(&c).is_err());
+    assert_eq!(
+        crate::root(&Config {
+            output_require_smb: false,
+            ..c
+        })
+        .unwrap(),
+        path
+    );
 }

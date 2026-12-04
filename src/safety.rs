@@ -92,6 +92,49 @@ pub fn existing_root(p: &Path) -> Result<PathBuf> {
     );
     Ok(p.canonicalize()?)
 }
+/// Refuse a disconnected share even if its old mountpoint still exists on disk.
+#[cfg(target_os = "macos")]
+pub fn require_smb(root: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(root.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // statfs initializes the structure only on success.
+    if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("Check SMB output mount");
+    }
+    let stat = unsafe { stat.assume_init() };
+    let kind: Vec<u8> = stat
+        .f_fstypename
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    ensure!(
+        kind.as_slice() == b"smbfs",
+        "Output folder is not on a mounted SMB share; reconnect in Finder or choose local storage"
+    );
+    Ok(())
+}
+#[cfg(not(target_os = "macos"))]
+pub fn require_smb(_root: &Path) -> Result<()> {
+    bail!("SMB output verification requires macOS")
+}
+
+/// Detect a replaced output root before starting another operation.
+pub(crate) fn verify_root(root: &Path, pinned: &File, smb: bool) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let current = pinned_directory(root)?.metadata()?;
+    let expected = pinned.metadata()?;
+    ensure!(
+        current.dev() == expected.dev() && current.ino() == expected.ino(),
+        "Output root changed; reconnect the original storage and resume"
+    );
+    if smb {
+        require_smb(root)?;
+    }
+    Ok(())
+}
+
 pub fn safe_relative(p: &Path) -> Result<()> {
     ensure!(!p.as_os_str().is_empty(), "Empty relative path");
     for c in p.components() {
@@ -392,6 +435,17 @@ pub fn lock_root(root: &Path) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn detects_replaced_output_root() {
+        let parent = std::env::temp_dir().join(id());
+        let root = parent.join("output");
+        fs::create_dir_all(&root).unwrap();
+        let pinned = pinned_directory(&root).unwrap();
+        verify_root(&root, &pinned, false).unwrap();
+        fs::rename(&root, parent.join("old")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(verify_root(&root, &pinned, false).is_err());
+    }
     #[test]
     fn refuses_linked_artifact_ancestors() {
         let root = std::env::temp_dir().join(id());

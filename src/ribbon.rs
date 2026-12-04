@@ -88,6 +88,16 @@ pub fn stage_checkbox(
     label: &str,
     checked: &mut bool,
 ) {
+    stage_checkbox_saved(ui, stage, label, checked, false);
+}
+
+pub fn stage_checkbox_saved(
+    ui: &mut egui::Ui,
+    stage: crate::pipeline::Stage,
+    label: &str,
+    checked: &mut bool,
+    saved: bool,
+) {
     use crate::pipeline::Stage;
     let bytes: &[u8] = match stage {
         Stage::Audio => include_bytes!("../assets/lucide/audio-lines.png"),
@@ -98,9 +108,18 @@ pub fn stage_checkbox(
     };
     let icon = texture(ui, label, bytes);
     let font = egui::TextStyle::Button.resolve(ui.style());
-    let width = ui.painter().layout_no_wrap(label.to_owned(), font, ui.visuals().text_color()).size().x + 30.;
-    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(width.max(106.), 56.), egui::Sense::click());
-    if response.clicked() || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Space))) {
+    let width = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, ui.visuals().text_color())
+        .size()
+        .x
+        + 30.;
+    let (rect, mut response) =
+        ui.allocate_exact_size(egui::vec2(width.max(106.), 56.), egui::Sense::click());
+    if ui.is_enabled()
+        && (response.clicked()
+            || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Space))))
+    {
         *checked = !*checked;
         response.mark_changed();
     }
@@ -115,17 +134,20 @@ pub fn stage_checkbox(
         style.bg_stroke,
         egui::StrokeKind::Inside,
     );
+    let tint = if saved {
+        ui.visuals().weak_text_color()
+    } else {
+        style.text_color()
+    };
     let center = rect.center_top() + egui::vec2(0., 17.);
     ui.painter().image(
         icon.id(),
         egui::Rect::from_center_size(center, egui::Vec2::splat(22.)),
         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-        style.text_color(),
+        tint,
     );
     let font = egui::TextStyle::Button.resolve(ui.style());
-    let caption = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, style.text_color());
+    let caption = ui.painter().layout_no_wrap(label.to_owned(), font, tint);
     let start = rect.center().x - (caption.size().x + 18.) / 2.;
     let line_y = rect.bottom() - 13.;
     let check =
@@ -133,7 +155,7 @@ pub fn stage_checkbox(
     ui.painter().rect_stroke(
         check,
         2.,
-        egui::Stroke::new(1.0_f32, style.text_color()),
+        egui::Stroke::new(1.0_f32, tint),
         egui::StrokeKind::Inside,
     );
     if *checked {
@@ -143,16 +165,19 @@ pub fn stage_checkbox(
                 check.center() + egui::vec2(-1., 3.),
                 check.center() + egui::vec2(4., -3.),
             ],
-            egui::Stroke::new(1.6_f32, style.text_color()),
+            egui::Stroke::new(1.6_f32, tint),
         ));
     }
     ui.painter().galley(
         egui::pos2(start + 18., line_y - caption.size().y / 2.),
         caption,
-        style.text_color(),
+        tint,
     );
-    if stage == Stage::Ocr { response.on_hover_text("Apple Vision OCR, one sample per second. Direct WebDAV streaming requires a strong ETag and byte ranges."); }
-    else if stage == Stage::Vision { response.on_hover_text("Analyze a small selection of frames for objects and text; optional local vision model."); }
+    if stage == Stage::Ocr {
+        response.on_hover_text("Apple Vision OCR, one sample per second. Direct WebDAV streaming requires a strong ETag and byte ranges.");
+    } else if stage == Stage::Vision {
+        response.on_hover_text("Analyze a small selection of frames for objects and text; optional local vision model.");
+    }
 }
 
 pub fn navigation(ui: &mut egui::Ui, current: &mut usize) {
@@ -200,7 +225,12 @@ pub fn navigation(ui: &mut egui::Ui, current: &mut usize) {
 }
 
 pub fn refresh(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
-    let icon = texture(ui, "Refresh", include_bytes!("../assets/lucide/refresh-cw.png"));
-    let image = egui::Image::new((icon.id(), egui::Vec2::splat(16.))).tint(ui.visuals().text_color());
+    let icon = texture(
+        ui,
+        "Refresh",
+        include_bytes!("../assets/lucide/refresh-cw.png"),
+    );
+    let image =
+        egui::Image::new((icon.id(), egui::Vec2::splat(16.))).tint(ui.visuals().text_color());
     ui.add_enabled(enabled, egui::Button::image_and_text(image, label))
 }

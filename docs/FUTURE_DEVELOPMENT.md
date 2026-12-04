@@ -1,3 +1,7 @@
+# v0.4.4 outstanding verification
+
+Verify the merged Rust build, native OCR sandbox and SMB behavior on the target Mac. Exercise existing partial/full libraries, cancelled or damaged artifacts, root migration, disconnected SMB, settings changes, legacy OCR fallback and modern OCR preference. Standalone image discovery and processing are not implemented. Measure real-world runtime, peak memory and output growth on approved clips; no benchmark is claimed here. VoiceOver, LFM3 comparison and older macOS compatibility remain unverified. Historical entries below are not current implementation claims.
+
 # v0.4.3 status (supersedes historical entries)
 
 Source audit, Examples header parity, persistent fallback Vision worker, native buffer optimization, timestamp fixes and code documentation delivered. Remaining: Mac-side compile/type check and tests, verify actual UI and OCR results, benchmark native and fallback on Apple Silicon, evaluate NV12/decoder-native format and sampled-only fallback transport without compromising PTS/gaps/accuracy, and verify exact audio offset handling for discontinuous/edit-list media. No claim of exhaustive line-by-line verification or absolute fastest performance. See `SOURCE_AUDIT_v0.4.3.md`. Earlier sections are historical acceptance criteria, not current limitations unless repeated here.
@@ -50,3 +54,5 @@ Current behavior: Transcribe alone requires an existing validated WAV; a notice 
 4. Verify new run paths against actual `new_media_run` in a temporary test root; check cache paths, conditional files, cancellation, source read-only behavior, hash validation and no model downloads. Verify no writes or jobs occur from preview interactions.
 5. Review v0.3 OCR acceptance tests in `docs/video-ocr.md`, including VFR, subsecond flashes, fallback, speech/source labels, immutable manifests and search. Measure Apple Silicon performance; never report estimates as actual timings.
 6. Run rustfmt, cargo check, clippy, cargo test, native integration, UI smoke/accessibility tests on a Mac. Test long paths and small windows. This Linux source update did not compile or execute Rust or render the native UI.
+
+Current outstanding release gates include stalled WebDAV cancellation and mid-stage SMB disconnection; see [FINAL_AUDIT.md](FINAL_AUDIT.md).

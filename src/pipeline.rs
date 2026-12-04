@@ -131,7 +131,8 @@ pub fn validate_saved(root: &Path, s: &Saved, cancel: &AtomicBool) -> Result<()>
             p.display()
         );
     }
-    let required = crate::inventory::required(&s.artifact.stage).context("Invalid artifact stage")?;
+    let required =
+        crate::inventory::required(&s.artifact.stage).context("Invalid artifact stage")?;
     ensure!(
         required.iter().all(|n| s.artifact.files.contains_key(*n)),
         "Required artifact files missing"
@@ -166,8 +167,16 @@ pub(crate) fn latest(
 /// Only reuse the current valid run for the relevant lineage. Selecting an
 /// older compatible run would leave downstream stages using a different, newer
 /// parent and leave the library/timeline showing the wrong result.
-pub(crate) fn reusable(root: &Path, m: &Media, stage: Stage, parent: Option<&str>, fingerprint: &str, cancel: &AtomicBool) -> Result<Option<Saved>> {
-    Ok(latest(root,m,stage,parent,None,cancel)?.filter(|s| s.artifact.fingerprint == fingerprint))
+pub(crate) fn reusable(
+    root: &Path,
+    m: &Media,
+    stage: Stage,
+    parent: Option<&str>,
+    fingerprint: &str,
+    cancel: &AtomicBool,
+) -> Result<Option<Saved>> {
+    Ok(latest(root, m, stage, parent, None, cancel)?
+        .filter(|s| s.artifact.fingerprint == fingerprint))
 }
 /// Publish a success manifest only after stage outputs are complete and hashed.
 pub(crate) fn commit(
@@ -319,14 +328,19 @@ pub(crate) fn audio_profile(c: &Config, cancel: &AtomicBool) -> Result<(String, 
         .stdout;
     let fp = safety::hash_bytes(&serde_json::to_vec(&(
         "pcm16-mono-16k-v3",
-        &ffmpeg, &ffprobe,
+        &ffmpeg,
+        &ffprobe,
         &version,
         &probe_version,
         &c.mounted_source,
         c.direct_stream,
     ))?);
-    ensure!(safety::executable_hash(&c.ffmpeg, cancel)? == ffmpeg && safety::executable_hash(&c.ffprobe, cancel)? == ffprobe, "Audio tools changed during capability checks");
-    Ok((version,fp))
+    ensure!(
+        safety::executable_hash(&c.ffmpeg, cancel)? == ffmpeg
+            && safety::executable_hash(&c.ffprobe, cancel)? == ffprobe,
+        "Audio tools changed during capability checks"
+    );
+    Ok((version, fp))
 }
 /// Extract the first audio stream to validated PCM WAV. No audio is distinct from a decoder error.
 pub fn audio(
@@ -491,7 +505,10 @@ pub fn audio(
         b.finish()?;
     }
     dav.verify(m)?;
-    ensure!(audio_profile(c,cancel)?.1 == fp, "Audio tools changed during processing");
+    ensure!(
+        audio_profile(c, cancel)?.1 == fp,
+        "Audio tools changed during processing"
+    );
     commit(
         root,
         path,
@@ -617,6 +634,33 @@ pub fn gpu_confirmed(log: &str) -> bool {
     selected && !main.contains("no gpu found") && !main.contains("failed to initialize metal")
 }
 
+fn thermal_cpu_fallback(
+    helper: &str,
+    cancel: &AtomicBool,
+    mut paused: impl FnMut(),
+) -> Result<bool> {
+    let state = crate::thermal::state(helper, cancel)?;
+    if !matches!(
+        state,
+        crate::thermal::State::Serious | crate::thermal::State::Critical
+    ) {
+        return Ok(false);
+    }
+    paused();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        safety::check_cancel(cancel)?;
+        std::thread::sleep(Duration::from_secs(2));
+        if !matches!(
+            crate::thermal::state(helper, cancel)?,
+            crate::thermal::State::Serious | crate::thermal::State::Critical
+        ) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod gpu_tests {
     use super::gpu_confirmed;
@@ -683,7 +727,14 @@ fn prepare_transcript(
     let existing = if force {
         None
     } else {
-        reusable(root,m,Stage::Transcript,Some(&audio.artifact.id),fingerprint,cancel)?
+        reusable(
+            root,
+            m,
+            Stage::Transcript,
+            Some(&audio.artifact.id),
+            fingerprint,
+            cancel,
+        )?
     };
     Ok((audio, existing))
 }
@@ -763,12 +814,31 @@ pub fn transcripts(
                 .map_err(|_| anyhow::anyhow!("Whisper worker lock failed"))?;
             let mut combined = String::new();
             for (index, item) in pending.iter().enumerate() {
+                let cpu_fallback = c.whisper_settings.gpu
+                    && thermal_cpu_fallback(&c.native_helper, cancel, || {
+                        progress(item.index, 0., "Paused: high thermal pressure");
+                    })?;
+                let thermal_args = if cpu_fallback {
+                    let mut args = worker_args.clone();
+                    args.push("--no-gpu".into());
+                    args
+                } else {
+                    worker_args.clone()
+                };
+                let worker_key = if cpu_fallback {
+                    format!("{fingerprint}:thermal-cpu")
+                } else {
+                    fingerprint.clone()
+                };
+                if cpu_fallback {
+                    progress(item.index, 0., "Thermal pressure: CPU fallback");
+                }
                 progress(item.index, 0., "Transcribing");
                 let (txt, srt, log, reused) = session.transcribe(
                     crate::whisper_worker::Profile {
                         exe: &exe,
-                        args: &worker_args,
-                        key: &fingerprint,
+                        args: &thermal_args,
+                        key: &worker_key,
                     },
                     &item.wav,
                     cancel,
@@ -779,7 +849,7 @@ pub fn transcripts(
                     log.contains("whisper_print_timings")
                         && !log.to_lowercase().contains("error:")
                         && !log.to_lowercase().contains("failed to")
-                        && (!c.whisper_settings.gpu || gpu_confirmed(&log)),
+                        && (cpu_fallback || !c.whisper_settings.gpu || gpu_confirmed(&log)),
                     "Whisper backend or timing verification failed"
                 );
                 safety::write_new(&item.output.join("transcript.txt"), &txt)?;
@@ -798,6 +868,13 @@ pub fn transcripts(
             }
         } else {
             crate::whisper_worker::release()?;
+            if c.whisper_settings.gpu
+                && thermal_cpu_fallback(&c.native_helper, cancel, || {
+                    progress(pending[0].index, 0., "Paused: high thermal pressure");
+                })?
+            {
+                args_out.push("--no-gpu".into());
+            }
             let result = MediaSandbox {
                 outputs: &allowed.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
                 ..Default::default()
@@ -1027,14 +1104,42 @@ fn sound_markers(sounds: &[crate::classification::Sound]) -> Vec<crate::subtitle
     markers
 }
 
-pub(crate) fn classification_fingerprint(c:&Config, audio:Option<&Saved>, vision:Option<&Saved>, model_digest:&str, cancel:&AtomicBool) -> Result<(String,String)> {
-    let sound_enabled=c.sound && audio.is_some();
-    if sound_enabled { c.sound_settings.validate()?; }
-    let helper_hash=if sound_enabled { safety::executable_hash(&c.native_helper,cancel)? } else { String::new() };
-    let os=if sound_enabled { MediaSandbox::default().short("/usr/bin/sw_vers", &["-buildVersion"],cancel)?.stdout } else {String::new()};
-    let fp=safety::hash_bytes(&serde_json::to_vec(&(sound_enabled,&c.ollama_model,&helper_hash,model_digest,
-        audio.map(|a|&a.artifact.id),vision.map(|v|&v.artifact.id),&c.sound_settings,c.estimate_tone,os.trim(),"classification-v8"))?);
-    Ok((helper_hash,fp))
+pub(crate) fn classification_fingerprint(
+    c: &Config,
+    audio: Option<&Saved>,
+    vision: Option<&Saved>,
+    model_digest: &str,
+    cancel: &AtomicBool,
+) -> Result<(String, String)> {
+    let sound_enabled = c.sound && audio.is_some();
+    if sound_enabled {
+        c.sound_settings.validate()?;
+    }
+    let helper_hash = if sound_enabled {
+        safety::executable_hash(&c.native_helper, cancel)?
+    } else {
+        String::new()
+    };
+    let os = if sound_enabled {
+        MediaSandbox::default()
+            .short("/usr/bin/sw_vers", &["-buildVersion"], cancel)?
+            .stdout
+    } else {
+        String::new()
+    };
+    let fp = safety::hash_bytes(&serde_json::to_vec(&(
+        sound_enabled,
+        &c.ollama_model,
+        &helper_hash,
+        model_digest,
+        audio.map(|a| &a.artifact.id),
+        vision.map(|v| &v.artifact.id),
+        &c.sound_settings,
+        c.estimate_tone,
+        os.trim(),
+        "classification-v8",
+    ))?);
+    Ok((helper_hash, fp))
 }
 /// Consume validated audio/transcript/selected-frame evidence. OCR does not become speech or an approved tag.
 pub fn classify(
@@ -1096,10 +1201,15 @@ pub fn classify(
         crate::vision::VisualEvidence::default()
     };
     let model_lookup = use_ollama.then(|| ollama_digest(c)).transpose();
-    let model_digest = model_lookup.as_ref().ok().and_then(|result| result.as_deref()).unwrap_or("");
-    let (helper_hash,fp)=classification_fingerprint(c,audio.as_ref(),vision.as_ref(),model_digest,cancel)?;
+    let model_digest = model_lookup
+        .as_ref()
+        .ok()
+        .and_then(|result| result.as_deref())
+        .unwrap_or("");
+    let (helper_hash, fp) =
+        classification_fingerprint(c, audio.as_ref(), vision.as_ref(), model_digest, cancel)?;
     if !force && model_lookup.is_ok() {
-        if let Some(s) = reusable(root,m,Stage::Classification,Some(&parent),&fp,cancel)? {
+        if let Some(s) = reusable(root, m, Stage::Classification, Some(&parent), &fp, cancel)? {
             if s.artifact.detail["semantic_status"] != "unavailable" {
                 return Ok(s);
             }

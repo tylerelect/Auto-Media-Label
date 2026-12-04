@@ -29,9 +29,20 @@ fn default_approval() -> bool {
 }
 
 pub(crate) fn current_classification(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Saved> {
-    let audio=pipeline::latest(root,m,Stage::Audio,None,None,cancel)?;
-    let vision=pipeline::latest(root,m,Stage::Vision,None,None,cancel)?;
-    let transcript=if let Some(audio)=&audio {pipeline::latest(root,m,Stage::Transcript,Some(&audio.artifact.id),None,cancel)?}else{None};
+    let audio = pipeline::latest(root, m, Stage::Audio, None, None, cancel)?;
+    let vision = pipeline::latest(root, m, Stage::Vision, None, None, cancel)?;
+    let transcript = if let Some(audio) = &audio {
+        pipeline::latest(
+            root,
+            m,
+            Stage::Transcript,
+            Some(&audio.artifact.id),
+            None,
+            cancel,
+        )?
+    } else {
+        None
+    };
     let parent = transcript
         .as_ref()
         .or(audio.as_ref())
@@ -39,17 +50,23 @@ pub(crate) fn current_classification(root: &Path, m: &Media, cancel: &AtomicBool
         .context("Extract audio or analyze frames first")?;
     // Match current audio/speech and selected-frame lineage, then validate the
     // bytes. A damaged newer run must not hide an intact matching older run.
-    for s in pipeline::artifacts(root, m, Stage::Classification)?.into_iter().rev() {
+    for s in pipeline::artifacts(root, m, Stage::Classification)?
+        .into_iter()
+        .rev()
+    {
         safety::check_cancel(cancel)?;
         if s.artifact.parent == parent.artifact.id
-            && s.artifact.detail["vision_id"].as_str() == vision.as_ref().map(|v| v.artifact.id.as_str())
+            && s.artifact.detail["vision_id"].as_str()
+                == vision.as_ref().map(|v| v.artifact.id.as_str())
             && pipeline::validate_saved(root, &s, cancel).is_ok()
         {
             return Ok(s);
         }
     }
     safety::check_cancel(cancel)?;
-    anyhow::bail!("No validated classification for the latest audio, transcript or frames; classify again")
+    anyhow::bail!(
+        "No validated classification for the latest audio, transcript or frames; classify again"
+    )
 }
 
 fn classification_tags(saved: &Saved) -> Result<Vec<Tag>> {

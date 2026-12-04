@@ -144,8 +144,13 @@ fn serve(
     let mut header = Vec::new();
     let header_started = Instant::now();
     loop {
-        if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) { return Ok(()); }
-        ensure!(header_started.elapsed() < Duration::from_secs(10), "HTTP request header timed out");
+        if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        ensure!(
+            header_started.elapsed() < Duration::from_secs(10),
+            "HTTP request header timed out"
+        );
         ensure!(header.len() < 16384, "HTTP request too large");
         let mut byte = [0u8; 1];
         reader.read_exact(&mut byte)?;
@@ -190,42 +195,91 @@ fn serve(
     // Each connection buffers at most 4 MiB and retains no file on disk.
     const CHUNK: u64 = 4 * 1024 * 1024;
     let head = method == "HEAD";
-    let first_end=b.min(a.saturating_add(CHUNK-1));
-    let mut upstream = Some(dav.range_get(m, if head && !partial {None} else {Some((a,if head {b}else{first_end}))}, head)?);
-    let status = if partial {"206 Partial Content"} else {"200 OK"};
+    let first_end = b.min(a.saturating_add(CHUNK - 1));
+    let mut upstream = Some(dav.range_get(
+        m,
+        if head && !partial {
+            None
+        } else {
+            Some((a, if head { b } else { first_end }))
+        },
+        head,
+    )?);
+    let status = if partial {
+        "206 Partial Content"
+    } else {
+        "200 OK"
+    };
     write!(socket,"HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {count}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n")?;
-    if partial {write!(socket,"Content-Range: bytes {a}-{b}/{size}\r\n")?;}
+    if partial {
+        write!(socket, "Content-Range: bytes {a}-{b}/{size}\r\n")?;
+    }
     socket.write_all(b"\r\n")?;
-    if head {return Ok(())}
+    if head {
+        return Ok(());
+    }
     socket.set_write_timeout(Some(Duration::from_secs(1)))?;
-    let mut offset=a;
-    while offset<=b {
-        if stop.load(Ordering::Relaxed)||cancel.load(Ordering::Relaxed){return Ok(())}
-        let end=b.min(offset.saturating_add(CHUNK-1));
-        let length=(end-offset+1) as usize;
-        let mut response=match upstream.take(){Some(r)=>r,None=>dav.range_get(m,Some((offset,end)),false)?};
-        let mut data=vec![0u8;length];
-        let mut read=0;
-        while read<length {
-            if stop.load(Ordering::Relaxed)||cancel.load(Ordering::Relaxed){return Ok(())}
-            let n=response.read(&mut data[read..])?;
-            ensure!(n>0,"Truncated upstream range");read+=n;
+    let mut offset = a;
+    while offset <= b {
+        if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let end = b.min(offset.saturating_add(CHUNK - 1));
+        let length = (end - offset + 1) as usize;
+        let mut response = match upstream.take() {
+            Some(r) => r,
+            None => dav.range_get(m, Some((offset, end)), false)?,
+        };
+        let mut data = vec![0u8; length];
+        let mut read = 0;
+        while read < length {
+            if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let n = response.read(&mut data[read..])?;
+            ensure!(n > 0, "Truncated upstream range");
+            read += n;
         }
         drop(response);
-        let mut written=0;let mut last_progress=Instant::now();
-        while written<data.len() {
-            if stop.load(Ordering::Relaxed)||cancel.load(Ordering::Relaxed){return Ok(())}
+        let mut written = 0;
+        let mut last_progress = Instant::now();
+        while written < data.len() {
+            if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             match socket.write(&data[written..]) {
-                Ok(0)=>return Ok(()),
-                Ok(n)=>{written+=n;last_progress=Instant::now();},
-                Err(e) if matches!(e.kind(),std::io::ErrorKind::BrokenPipe|std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::ConnectionAborted)=>return Ok(()),
-                Err(e) if matches!(e.kind(),std::io::ErrorKind::TimedOut|std::io::ErrorKind::WouldBlock|std::io::ErrorKind::Interrupted)=>{
-                    ensure!(last_progress.elapsed()<Duration::from_secs(180),"Decoder stopped consuming range data");
-                },
-                Err(e)=>return Err(e.into()),
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    written += n;
+                    last_progress = Instant::now();
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    return Ok(())
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    ensure!(
+                        last_progress.elapsed() < Duration::from_secs(180),
+                        "Decoder stopped consuming range data"
+                    );
+                }
+                Err(e) => return Err(e.into()),
             }
         }
-        offset=end+1;
+        offset = end + 1;
     }
     Ok(())
 }

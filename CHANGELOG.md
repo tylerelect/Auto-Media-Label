@@ -1,3 +1,11 @@
+# v0.4.4 — Codex parity, saved-results workflow and SMB output
+
+- Restore named Whisper presets, Apple Vision-only mode, PATH-first LM Studio discovery, 1024 image-token requirement, abstention prompt, and model fingerprint invalidation.
+- Search validated legacy Vision OCR at scheduled timestamps when no modern OCR is valid; preserve old outputs.
+- Validate library artifact status off the UI thread; add progress filters, select unfinished and dimmed saved-stage counts.
+- Central output root supports local storage or explicitly required SMB mount; guard disconnected mountpoints at job startup.
+- Preserve read-only PhotoPrism and independent OCR. New regression tests written; Rust and native macOS verification remain open.
+
 # v0.4.3 — macOS installation documentation refresh
 
 - Restored the release launcher and optional `build-prod.sh --launch` from the separately supplied v0.3 checkout, preserving v0.4.3 native framework linkage.
@@ -108,3 +116,8 @@ This is a source revision, not a verified Rust build.
 - Added external range streaming, RF64, truncated WAV, no-audio and locking tests, additional Rust unit tests (not executed), CI and Codex handoff.
 
 Decisions: direct streaming opt-in; API preview HTTPS same origin and read-only, no label changes; no automatic cleanup; retained hash-keyed directories; no automatic restart of interrupted job (re-run stage to reuse committed artifacts). No compiled product or live server verification. Earlier artifacts are not modified by this source revision; v0.2 snapshots need a recovery scan if encountered.
+
+## Unreleased audit fixes
+
+- Check saved-stage compatibility and output-root identity, and support independent automatic OCR and vision.
+- Support a durable local model folder and synthetic OCR fixtures without FFmpeg drawtext.

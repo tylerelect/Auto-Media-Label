@@ -1,4 +1,4 @@
-# Media Label v0.4.3 — build, install and run on macOS
+# Media Label v0.4.4 — build, install and run on macOS
 
 This is a full source checkout, not a compiled installer. Build once on your Mac,
 then install **Media Label.app** in Applications and launch it normally from Finder,
@@ -62,7 +62,7 @@ head -n 5 Cargo.toml
 ls scripts/build-prod.sh native/diagnostics.swift
 ```
 
-Cargo.toml should report `version = "0.4.3"`. Preserve existing configuration,
+Cargo.toml should report `version = "0.4.4"`. Preserve existing configuration,
 model files, and exported data when updating the checkout.
 
 ## 3. Prepare full functionality
@@ -111,11 +111,12 @@ redistribution.
 ### Optional Qwen local vision
 
 Provide compatible local `llama-server`, model and projector paths under
-**Options → Application Settings → Vision**. Existing development defaults use
-`models/Qwen3.5-4B-Q4_K_M.gguf` and
-`models/mmproj-Qwen3.5-4B-Q8_0.gguf` in the original build checkout. For an installed
-app, prefer explicit absolute paths to durable files (e.g. under your home
-folder), so moving or deleting the checkout does not break inference. Select
+**Options → Application Settings → Vision**. With both model paths blank, the app
+first looks for `Qwen3.5-4B-Q4_K_M.gguf` and `mmproj-Qwen3.5-4B-Q8_0.gguf` in
+`~/Library/Application Support/PhotoPrism Organizer/models/`. It then checks
+`models/` in the original build checkout for compatibility. Place both files
+in the first folder to keep defaults working after moving the checkout, or set
+explicit absolute paths. Select
 **Use Apple Vision only** if Qwen is not provisioned. No model files are bundled.
 
 ## 4. Create or reuse the Finder configuration
@@ -140,7 +141,7 @@ open -e "$config_dir/config.toml"
 ```
 
 Set `source` to your actual WebDAV originals folder URL, `username` to your
-read-only account, and `output` to an existing absolute local directory. Create
+read-only account, and `output` to an existing absolute output directory. Create
 the directory separately if needed. Prefer HTTPS; `allow_http = true` permits
 unencrypted credentials and should only be considered on a trusted LAN. Do not
 embed credentials in the URL or TOML. In Keychain Access, use the existing matching
@@ -157,6 +158,61 @@ If an older config has absolute paths into a previous checkout, review them.
 The Options UI saves a **new** configuration file, never overwrites the old one.
 To make that file the Finder default, quit the app, back up the old config, and
 move the newly saved file into the exact `config.toml` location yourself.
+
+### Centralized output folder and resuming existing processing
+
+All saved media artifacts, retained download caches, job receipts, discovery snapshots,
+review decisions, Whisper presets, logs and derived search indexes live under the
+single `output` folder. Models and the application configuration remain separate.
+Choose a dedicated export folder outside PhotoPrism originals. Do not make the
+PhotoPrism originals share writable by the application.
+
+**Local disk:** create `~/Movies/Auto-Media-Label Output` in Finder (or choose any
+existing separate absolute directory). In Options → Application Settings, choose
+Local / other storage, then Use local default path or enter the existing folder.
+
+**NAS (SMB):** Finder → Go → Connect to Server (Cmd+K), connect to your existing
+`smb://<nas>/<exports-share>`, then create a dedicated Media Label folder on the
+share. In Options, set Output root to the actual Finder-mounted path (e.g.
+`/Volumes/MediaExports/Media Label`) and choose Require SMB share. Equivalently:
+
+```toml
+output = "/Volumes/MediaExports/Media Label"
+output_require_smb = true
+```
+
+The SMB guard checks the mounted filesystem at job startup and rejects a local
+mountpoint left behind by a disconnected share. It does not connect, mount or
+repair shares automatically. Run Diagnostics to check space, read/write and locking.
+Do not disconnect the NAS during processing; interrupted runs remain incomplete.
+Keep the same output root for the same library. Use separate read-only source and
+writable output shares. When changing roots, quit Media Label and **copy** the
+whole existing root (including `scans`, `jobs`, manifests and indexes) to the new
+folder, preserving its directory structure. Keep the original as a backup. Select
+the new root, run Diagnostics and Refresh Local Results; if no snapshot exists,
+use Refresh Library (no processing). The app does not migrate or delete your data.
+The app's existing config save policy is unchanged; save a new config and follow
+the Finder default configuration steps above to persist the chosen folder.
+
+Library → Processing offers All, Unprocessed, Partial and All stages saved.
+Select unfinished selects only incomplete matching videos. Saved results are
+validated by media key/revision, checksums and dependency lineage off the UI thread.
+Dimmed stage tiles indicate all selected videos have a saved result or known
+no-audio N/A. This is not a guarantee that current model/settings fingerprints
+match. Run rechecks compatibility; Create a new version forces a rerun. No
+selection still means all discovered videos, regardless of filters. Older OCR
+inside vision/ is searchable without a rerun, but new Text from Video exports
+are required for the modern CSV/interval schema. The app currently discovers
+videos, not standalone images.
+
+Whisper Configuration → Custom presets saves or loads named TOML profiles in
+`whisper-presets/` under the same output root. Existing names cannot be overwritten.
+Apple Vision only preserves Qwen paths while skipping local multimodal inference.
+When server is blank, PATH and Homebrew take priority over installed compatible
+LM Studio backends; the app selects the highest numeric backend version. Qwen
+requires a compatible `--image-min-tokens` option, uses 1024 minimum image tokens,
+and instructs the model to abstain on ambiguous frames. Older model fingerprints
+are invalidated without deleting their artifacts.
 
 ## 5. Build the complete release application
 

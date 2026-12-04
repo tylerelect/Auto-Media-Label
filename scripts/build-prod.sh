@@ -74,5 +74,5 @@ printf 'Production build: %s\n' "$dist"
 printf 'Run from that directory: ./photoprism-organizer /absolute/path/to/config.toml\n'
 
 if [[ ${1:-} == --launch ]]; then
-    /usr/bin/open "$app"
+    /usr/bin/open -n "$app"
 fi
