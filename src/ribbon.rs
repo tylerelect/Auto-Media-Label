@@ -2,7 +2,7 @@
 
 use eframe::egui;
 
-const MENUS: [(&str, &str, &[u8]); 4] = [
+const MENUS: [(&str, &str, &[u8]); 8] = [
     (
         "System Diagnostics",
         "Diagnostics",
@@ -22,6 +22,26 @@ const MENUS: [(&str, &str, &[u8]); 4] = [
         "PhotoPrism Integration",
         "PhotoPrism",
         include_bytes!("../assets/lucide/network.png"),
+    ),
+    (
+        "Storage",
+        "Storage",
+        include_bytes!("../assets/lucide/layers.png"),
+    ),
+    (
+        "Qwen",
+        "Qwen",
+        include_bytes!("../assets/lucide/scan-eye.png"),
+    ),
+    (
+        "OCR",
+        "OCR",
+        include_bytes!("../assets/lucide/captions.png"),
+    ),
+    (
+        "Thermal & GPU",
+        "Thermal & GPU",
+        include_bytes!("../assets/lucide/activity.png"),
     ),
 ];
 
@@ -174,7 +194,7 @@ pub fn stage_checkbox_saved(
         tint,
     );
     if stage == Stage::Ocr {
-        response.on_hover_text("Apple Vision OCR, one sample per second. Direct WebDAV streaming requires a strong ETag and byte ranges.");
+        response.on_hover_text("Apple Vision OCR at the configured sampling interval. Direct WebDAV streaming requires a strong ETag and byte ranges.");
     } else if stage == Stage::Vision {
         response.on_hover_text("Analyze a small selection of frames for objects and text; optional local vision model.");
     }
@@ -182,7 +202,8 @@ pub fn stage_checkbox_saved(
 
 pub fn navigation(ui: &mut egui::Ui, current: &mut usize) {
     ui.horizontal_wrapped(|ui| {
-        for (index, (name, caption, bytes)) in MENUS.iter().enumerate() {
+        for index in [2, 4, 1, 5, 6, 7, 3, 0] {
+            let (name, caption, bytes) = &MENUS[index];
             let icon = texture(ui, name, bytes);
             let selected = *current == index;
             let (rect, response) =

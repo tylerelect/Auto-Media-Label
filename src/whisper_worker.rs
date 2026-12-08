@@ -137,6 +137,8 @@ impl Session {
             !wav.contains(['\n', '\r']),
             "Unsupported newline in WAV path"
         );
+        safety::check_cancel(cancel)?;
+        guard()?;
         let mut cached = self.worker.take();
         if let Some(worker) = &mut cached {
             if worker.key != profile.key
@@ -151,6 +153,8 @@ impl Session {
             Some(worker) => worker,
             None => Worker::start(profile.exe, profile.args, profile.key)?,
         };
+        safety::check_cancel(cancel)?;
+        guard()?;
         writeln!(worker.input, "{wav}")?;
         worker.input.flush()?;
         let started = Instant::now();

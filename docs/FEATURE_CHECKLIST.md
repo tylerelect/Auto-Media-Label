@@ -1,3 +1,21 @@
+> **macOS development continuation:** ARM64 build and synthetic checks passed. Review the [current audit](FINAL_AUDIT.md) and [requirements matrix](REQUIREMENTS_TRACEABILITY.md) before using the app unattended.
+
+> **Round 5 development checkpoint (2026-12-04):** Per-revision OCR intervals, immutable forecast/observed receipts, retained-byte aggregation, identity fault latching and opt-in selected-frame PNG encoding added in source. Portable transport and scoring tests passed; Rust and macOS checks blocked. All five priority gates remain open. See [current audit](DEVELOPMENT_ROUND5_AUDIT.md) and [Codex continuation prompt](CODEX_MAC_NEXT.md). Earlier results below are historical; acceptance requirements remain unchanged.
+
+> **2026-12-04 round 4:** Cancellation-aware WebDAV transport and per-attempt retained-storage observations implemented in source; new Rust tests not run. No priority release gate accepted. See [round 4 audit](DEVELOPMENT_ROUND4_AUDIT.md) and current `TEST_RESULTS.txt`. Previous results below are historical.
+
+
+> **2026-12-04 round 3 development status:** See [current implementation audit](DEVELOPMENT_ROUND3_AUDIT.md) and the current `TEST_RESULTS.txt` at the repository root. New cumulative logical write controls, saved output identity, opt-in still-image OCR, advisory OCR rules and configurable thermal dispatch are implemented in source but not Rust-compiled or native-verified. Earlier results below are historical. All detailed acceptance requirements remain in force; 0/5 priority release gates accepted.
+
+> **2026-12-04 continuation checkpoint (not a release):** Subsequent source edits add partial storage write guards, an optional per-artifact cap, expanded forecasts, thermal dispatch checkpoints and experimental FFmpeg screenshot-file OCR/retention. Independent portable tests passed; Rust compilation and native macOS verification remain blocked. None of the five priority release gates is accepted. See the [continuation audit](DEVELOPMENT_CONTINUATION_AUDIT.md) and root `TEST_RESULTS.txt` for current status. Historical descriptions/results below are retained; acceptance requirements remain in force. Do not enable unattended processing.
+
+# Current outstanding requirements (2026-12-04)
+
+> **2026-12-04 development status (unverified):** Historical checklist below must not be treated as verification of the current revision. See current audit for partial implementations and open acceptance gates. [Current implementation audit](IMPLEMENTATION_AUDIT_2026-12-04.md).
+
+
+See [PRIORITY_HANDOFF.md](PRIORITY_HANDOFF.md) for current priority and test gates. Generated output forecast, complete thermal control, optional per-second screenshot export and standalone image OCR are not complete. Existing 1 Hz video OCR remains implemented; runtime validation is separate.
+
 # v0.4.4 source additions
 
 Named Whisper presets, Apple Vision-only switch, PATH-first LM Studio discovery, minimum 1024 image tokens and abstention prompt restored from the separately tested Mac branch. Independent OCR remains intact; validated legacy OCR is searchable with scheduled timestamps. Library status filters, select unfinished, and dimmed saved-stage indicators use validated current-revision artifacts. One local or mounted SMB output root with optional SMB startup guard. Native runtime verification pending; older checklist below is historical.
@@ -44,3 +62,6 @@ Native vision samples at 5%, 23%, 41%, 59%, 77%, and 95% of the duration. It rec
 The integration test uses a synthetic silent video, actual FFmpeg and Apple Vision, and a simulated local model server. It verifies direct streaming, artifact reuse, silent classification, and the two benchmark image formats. Benchmarks record the sampled peak sum of the Organizer and local vision server physical footprints. The sum excludes external processes. Real Qwen and LFM3 results, accuracy on the approved clips, and measured combined Whisper and vision memory remain open.
 
 Current release verification is incomplete; see [FINAL_AUDIT.md](FINAL_AUDIT.md).
+
+
+**Next implementation (proposed, not current behavior):** see [Video/Image OCR and tagging design](VIDEO_IMAGE_OCR_AND_TAGGING.md) for the authoritative configurable frame extraction, tag-first workflow, UI order, and file modification map. See the priority handoff for storage and thermal gates.

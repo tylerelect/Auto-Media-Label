@@ -17,6 +17,43 @@ pub struct Output {
     pub truncated: bool,
 }
 type Line = std::result::Result<(bool, String), String>;
+const MAX_PNG: usize = 128 * 1024 * 1024;
+
+fn read_png(stream: &mut impl Read) -> Result<Option<Vec<u8>>> {
+    let mut signature = [0; 8];
+    if stream.read(&mut signature[..1])? == 0 {
+        return Ok(None);
+    }
+    stream.read_exact(&mut signature[1..])?;
+    ensure!(
+        &signature == b"\x89PNG\r\n\x1a\n",
+        "Invalid PNG stream signature"
+    );
+    let mut data = signature.to_vec();
+    loop {
+        let mut header = [0; 8];
+        stream.read_exact(&mut header)?;
+        let len = u32::from_be_bytes(header[..4].try_into()?) as usize;
+        let end = data
+            .len()
+            .checked_add(12)
+            .and_then(|n| n.checked_add(len))
+            .context("PNG length overflow")?;
+        ensure!(end <= MAX_PNG, "PNG frame exceeds 128 MiB");
+        if data.len() == 8 {
+            ensure!(&header[4..] == b"IHDR" && len == 13, "PNG missing IHDR");
+        }
+        data.extend_from_slice(&header);
+        let offset = data.len();
+        data.resize(end, 0);
+        stream.read_exact(&mut data[offset..])?;
+        if &header[4..] == b"IEND" {
+            ensure!(len == 0, "Invalid PNG IEND");
+            return Ok(Some(data));
+        }
+    }
+}
+
 // Bound both individual lines and the queue; never allocate an unlimited child-output line.
 fn drain<R: Read>(stream: R, is_stdout: bool, tx: mpsc::SyncSender<Line>) {
     let mut r = BufReader::new(stream);
@@ -107,6 +144,7 @@ impl MediaSandbox<'_> {
         guard: G,
     ) -> Result<Output> {
         let guard = self.guard_directories(guard)?;
+        let _reservation = crate::safety::reserve_external(self.outputs)?;
         run_command(
             self.command(exe, args)?,
             exe,
@@ -128,6 +166,7 @@ impl MediaSandbox<'_> {
         guard: impl FnMut() -> Result<()>,
     ) -> Result<Output> {
         let guard = self.guard_directories(guard)?;
+        let _reservation = crate::safety::reserve_external(self.outputs)?;
         run_command(
             self.command(exe, args)?,
             exe,
@@ -146,6 +185,7 @@ impl MediaSandbox<'_> {
         exe: &str,
         args: &[String],
         frame_bytes: usize,
+        png: bool,
         cancel: &AtomicBool,
         timeout: Duration,
         mut sink: impl FnMut(&str, &str, Vec<u8>) -> Result<()>,
@@ -157,6 +197,7 @@ impl MediaSandbox<'_> {
         );
         check_cancel(cancel)?;
         guard()?;
+        let _reservation = crate::safety::reserve_external(self.outputs)?;
         let mut cmd = self.command(exe, args)?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -182,6 +223,21 @@ impl MediaSandbox<'_> {
         let (ftx, frx) = mpsc::sync_channel::<Result<Vec<u8>>>(1);
         let (ltx, lrx) = mpsc::sync_channel::<Line>(128);
         thread::spawn(move || loop {
+            if png {
+                match read_png(&mut stdout) {
+                    Ok(Some(data)) => {
+                        if ftx.send(Ok(data)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = ftx.send(Err(error));
+                        break;
+                    }
+                }
+                continue;
+            }
             let mut data = vec![0; frame_bytes];
             match stdout.read(&mut data[..1]) {
                 Ok(0) => break,
@@ -315,25 +371,18 @@ impl MediaSandbox<'_> {
         &self,
         mut guard: G,
     ) -> Result<impl FnMut() -> Result<()>> {
-        use std::os::unix::fs::MetadataExt;
         let mut parents = std::collections::BTreeMap::new();
         for output in self.outputs {
             let path = output.parent().context("Missing output directory")?;
             if !parents.contains_key(path) {
-                parents.insert(path.to_owned(), crate::safety::pinned_directory(path)?);
+                let pinned = crate::safety::pinned_directory(path)?;
+                crate::safety::check_directory_identity(path, &pinned)?;
+                parents.insert(path.to_owned(), pinned);
             }
         }
         Ok(move || {
             for (path, pinned) in &parents {
-                let named = crate::safety::pinned_directory(path)
-                    .with_context(|| format!("Output directory changed: {}", path.display()))?
-                    .metadata()?;
-                let original = pinned.metadata()?;
-                ensure!(
-                    original.dev() == named.dev() && original.ino() == named.ino(),
-                    "Output directory changed: {}",
-                    path.display()
-                );
+                crate::safety::check_directory_identity(path, pinned)?;
             }
             guard()
         })
@@ -379,21 +428,262 @@ impl MediaSandbox<'_> {
             cmd.args(["-D", &definition]);
         }
         cmd.arg(crate::safety::resolve_executable(exe)?).args(args);
+        if let Some(cap) = crate::safety::artifact_cap(self.outputs)? {
+            use std::os::unix::process::CommandExt;
+            let cap: libc::rlim_t = cap
+                .try_into()
+                .context("Artifact limit exceeds platform range")?;
+            // Child only; never alter the parent process's limits. Do not raise an inherited limit.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+                    if libc::getrlimit(libc::RLIMIT_FSIZE, limit.as_mut_ptr()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let mut limit = limit.assume_init();
+                    limit.rlim_cur = limit.rlim_cur.min(cap);
+                    limit.rlim_max = limit.rlim_max.min(cap);
+                    if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         Ok(cmd)
     }
 }
+/// Encode only selected raw frames using one sandboxed FFmpeg process per
+/// frame layout. One request in flight, bounded PNG output, cancellable wait.
+enum PngEvent {
+    Image(Vec<u8>),
+    Error(String),
+}
+pub(crate) struct PngEncoder {
+    child: std::process::Child,
+    input: Option<mpsc::SyncSender<Vec<u8>>>,
+    events: mpsc::Receiver<PngEvent>,
+    pub dimensions: (u32, u32),
+    frame_bytes: usize,
+}
+impl PngEncoder {
+    pub fn start(exe: &str, width: u32, height: u32, cancel: &AtomicBool) -> Result<Self> {
+        check_cancel(cancel)?;
+        let frame_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .context("PNG encoder dimensions overflow")?;
+        ensure!(
+            width > 0 && height > 0 && width <= 16384 && height <= 16384 && frame_bytes <= MAX_PNG,
+            "Unsupported PNG encoder dimensions"
+        );
+        let dimensions = format!("{width}x{height}");
+        let args = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-xerror",
+            "-protocol_whitelist",
+            "pipe",
+            "-f",
+            "rawvideo",
+            "-pixel_format",
+            "bgra",
+            "-video_size",
+            &dimensions,
+            "-framerate",
+            "1",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
+            "-i",
+            "pipe:0",
+            "-an",
+            "-threads:v",
+            "1",
+            "-c:v",
+            "png",
+            "-pix_fmt",
+            "rgba",
+            "-f",
+            "image2pipe",
+            "-flush_packets",
+            "1",
+            "pipe:1",
+        ]
+        .map(str::to_owned);
+        let mut cmd = MediaSandbox::default().command(exe, &args)?;
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn().context("Start selected-frame PNG encoder")?;
+        let mut stdin = child.stdin.take().expect("piped PNG input");
+        let mut stdout = child.stdout.take().expect("piped PNG output");
+        let stderr = child.stderr.take().expect("piped PNG diagnostics");
+        let (input, requests) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (tx, events) = mpsc::sync_channel::<PngEvent>(2);
+        let write_tx = tx.clone();
+        thread::spawn(move || {
+            use std::io::Write;
+            while let Ok(frame) = requests.recv() {
+                if let Err(error) = stdin.write_all(&frame).and_then(|_| stdin.flush()) {
+                    let _ = write_tx.send(PngEvent::Error(format!("PNG encoder input: {error}")));
+                    break;
+                }
+            }
+        });
+        let image_tx = tx.clone();
+        thread::spawn(move || loop {
+            match read_png(&mut stdout) {
+                Ok(Some(image)) => {
+                    if image_tx.send(PngEvent::Image(image)).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let _ =
+                        image_tx.send(PngEvent::Error(format!("PNG encoder output: {error:#}")));
+                    break;
+                }
+            }
+        });
+        thread::spawn(move || {
+            // Error-only FFmpeg stderr. Reject any bytes, even on exit 0.
+            let mut reader = BufReader::new(stderr);
+            let mut data = Vec::new();
+            match reader.by_ref().take(4097).read_until(b'\n', &mut data) {
+                Ok(0) => (),
+                Ok(_) => {
+                    let _ = tx.send(PngEvent::Error(format!(
+                        "PNG encoder diagnostic: {}",
+                        String::from_utf8_lossy(&data)
+                    )));
+                }
+                Err(error) => {
+                    let _ = tx.send(PngEvent::Error(format!(
+                        "PNG encoder diagnostic pipe: {error}"
+                    )));
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            input: Some(input),
+            events,
+            dimensions: (width, height),
+            frame_bytes,
+        })
+    }
+    pub fn encode(&mut self, pixels: Vec<u8>, cancel: &AtomicBool) -> Result<Vec<u8>> {
+        check_cancel(cancel)?;
+        ensure!(
+            pixels.len() == self.frame_bytes,
+            "Unexpected PNG input frame length"
+        );
+        self.input
+            .as_ref()
+            .context("Closed PNG encoder")?
+            .try_send(pixels)
+            .map_err(|_| anyhow::anyhow!("PNG encoder busy or closed"))?;
+        let started = Instant::now();
+        loop {
+            check_cancel(cancel)?;
+            ensure!(
+                started.elapsed() < Duration::from_secs(120),
+                "Selected-frame PNG encoding timed out"
+            );
+            match self.events.recv_timeout(Duration::from_millis(25)) {
+                Ok(PngEvent::Image(image)) => {
+                    check_cancel(cancel)?;
+                    ensure!(
+                        image.len() >= 33
+                            && (
+                                u32::from_be_bytes(image[16..20].try_into()?),
+                                u32::from_be_bytes(image[20..24].try_into()?)
+                            ) == self.dimensions,
+                        "PNG encoder dimensions mismatch"
+                    );
+                    return Ok(image);
+                }
+                Ok(PngEvent::Error(error)) => bail!("{error}"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("PNG encoder closed before response")
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(status) = self.child.try_wait()? {
+                        bail!("PNG encoder exited {status}");
+                    }
+                }
+            }
+        }
+    }
+    pub fn finish(mut self, cancel: &AtomicBool) -> Result<()> {
+        self.input.take();
+        let started = Instant::now();
+        loop {
+            check_cancel(cancel)?;
+            ensure!(
+                started.elapsed() < Duration::from_secs(10),
+                "PNG encoder shutdown timed out"
+            );
+            match self.events.recv_timeout(Duration::from_millis(25)) {
+                Ok(PngEvent::Image(_)) => bail!("Unexpected extra PNG encoder frame"),
+                Ok(PngEvent::Error(error)) => bail!("{error}"),
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if let Some(status) = self.child.try_wait()? {
+                        ensure!(status.success(), "PNG encoder exited {status}");
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+}
+impl Drop for PngEncoder {
+    fn drop(&mut self) {
+        self.input.take();
+        if self.child.try_wait().ok().flatten().is_none() {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 /// One persistent OCR helper per fallback attempt. The channel carries one
 /// request, avoiding both unbounded image queues and per-frame process startup.
+enum OcrInput {
+    Raw(u32, u32, Vec<u8>),
+    Image(String),
+}
 pub(crate) struct RawOcrWorker {
     child: std::process::Child,
-    input: Option<mpsc::SyncSender<(u32, u32, Vec<u8>)>>,
+    input: Option<mpsc::SyncSender<OcrInput>>,
     events: mpsc::Receiver<Line>,
 }
 impl RawOcrWorker {
     pub fn start(exe: &str, mode: &str, cancel: &AtomicBool) -> Result<Self> {
+        Self::start_protocol(exe, mode, "ocr-raw-stream", cancel)
+    }
+    pub fn start_images(exe: &str, mode: &str, cancel: &AtomicBool) -> Result<Self> {
+        Self::start_protocol(exe, mode, "ocr-image-stream", cancel)
+    }
+    fn start_protocol(exe: &str, mode: &str, protocol: &str, cancel: &AtomicBool) -> Result<Self> {
         check_cancel(cancel)?;
-        let mut cmd =
-            MediaSandbox::default().command(exe, &["ocr-raw-stream".into(), mode.into()])?;
+        let mut cmd = MediaSandbox::default().command(exe, &[protocol.into(), mode.into()])?;
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -406,17 +696,22 @@ impl RawOcrWorker {
         let mut stdin = child.stdin.take().expect("piped OCR input");
         let stdout = child.stdout.take().expect("piped OCR output");
         let stderr = child.stderr.take().expect("piped OCR diagnostics");
-        let (input, requests) = mpsc::sync_channel::<(u32, u32, Vec<u8>)>(1);
+        let (input, requests) = mpsc::sync_channel::<OcrInput>(1);
         let (events_tx, events) = mpsc::sync_channel::<Line>(32);
         let writer_events = events_tx.clone();
         thread::spawn(move || {
             use std::io::Write;
-            while let Ok((w, h, pixels)) = requests.recv() {
-                let sent = stdin
-                    .write_all(&w.to_be_bytes())
-                    .and_then(|_| stdin.write_all(&h.to_be_bytes()))
-                    .and_then(|_| stdin.write_all(&pixels))
-                    .and_then(|_| stdin.flush());
+            while let Ok(request) = requests.recv() {
+                let sent = match request {
+                    OcrInput::Raw(w, h, pixels) => stdin
+                        .write_all(&w.to_be_bytes())
+                        .and_then(|_| stdin.write_all(&h.to_be_bytes()))
+                        .and_then(|_| stdin.write_all(&pixels)),
+                    OcrInput::Image(path) => stdin
+                        .write_all(path.as_bytes())
+                        .and_then(|_| stdin.write_all(b"\n")),
+                }
+                .and_then(|_| stdin.flush());
                 if let Err(e) = sent {
                     let _ = writer_events.send(Err(format!("OCR frame pipe: {e}")));
                     break;
@@ -439,6 +734,7 @@ impl RawOcrWorker {
         height: u32,
         pixels: Vec<u8>,
         cancel: &AtomicBool,
+        guard: impl FnMut() -> Result<()>,
     ) -> Result<String> {
         check_cancel(cancel)?;
         ensure!(
@@ -453,12 +749,32 @@ impl RawOcrWorker {
                     == Some(pixels.len()),
             "Invalid OCR frame layout"
         );
+        self.request(OcrInput::Raw(width, height, pixels), cancel, guard)
+    }
+    pub fn recognize_file(
+        &mut self,
+        path: &Path,
+        cancel: &AtomicBool,
+        guard: impl FnMut() -> Result<()>,
+    ) -> Result<String> {
+        let path = path.to_str().context("Non-UTF8 screenshot path")?;
+        ensure!(path.len() <= 16_384, "Screenshot path too long");
+        self.request(OcrInput::Image(serde_json::to_string(path)?), cancel, guard)
+    }
+    fn request(
+        &mut self,
+        input: OcrInput,
+        cancel: &AtomicBool,
+        mut guard: impl FnMut() -> Result<()>,
+    ) -> Result<String> {
+        check_cancel(cancel)?;
         self.input
             .as_ref()
             .context("Closed OCR worker")?
-            .try_send((width, height, pixels))
+            .try_send(input)
             .map_err(|_| anyhow::anyhow!("OCR worker is busy or closed"))?;
         let started = Instant::now();
+        let mut last_guard = started;
         let mut tail = String::new();
         loop {
             check_cancel(cancel)?;
@@ -466,6 +782,10 @@ impl RawOcrWorker {
                 started.elapsed() < Duration::from_secs(120),
                 "OCR recognition timed out"
             );
+            if last_guard.elapsed() >= Duration::from_secs(1) {
+                guard()?;
+                last_guard = Instant::now();
+            }
             match self.events.recv_timeout(Duration::from_millis(25)) {
                 Ok(Ok((true, line))) => {
                     check_cancel(cancel)?;
@@ -697,6 +1017,33 @@ mod tests {
         )
         .is_err());
         assert!(now.elapsed() < Duration::from_secs(5));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod selected_png_native_tests {
+    use super::*;
+    /// Uses the actual sandboxed FFmpeg helper; no originals or output paths.
+    #[test]
+    #[ignore = "requires macOS sandbox and installed FFmpeg"]
+    fn real_selected_png_encoder_roundtrip_and_cancel() {
+        let cancel = AtomicBool::new(false);
+        let ffmpeg = std::env::var("ORGANIZER_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+        let mut worker = PngEncoder::start(&ffmpeg, 96, 54, &cancel).unwrap();
+        for pixel in [[17u8, 23, 199, 255], [88u8, 11, 42, 128]] {
+            let raw = pixel.repeat(96 * 54);
+            let png = worker.encode(raw, &cancel).unwrap();
+            let image = image::load_from_memory(&png).unwrap().to_rgba8();
+            assert_eq!(image.dimensions(), (96, 54));
+            assert!(image
+                .pixels()
+                .all(|p| p.0 == [pixel[2], pixel[1], pixel[0], pixel[3]]));
+        }
+        worker.finish(&cancel).unwrap();
+        let mut worker = PngEncoder::start(&ffmpeg, 96, 54, &cancel).unwrap();
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(worker.encode(vec![0; 96 * 54 * 4], &cancel).is_err());
+        drop(worker);
     }
 }
 

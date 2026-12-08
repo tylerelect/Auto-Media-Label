@@ -10,7 +10,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct Server {
@@ -28,6 +28,7 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let (records, done) = (requests.clone(), stop.clone());
         let worker = thread::spawn(move || {
+            let mut stalled_once = false;
             while !done.load(Ordering::Relaxed) {
                 let (mut socket, _) = match listener.accept() {
                     Ok(v) => v,
@@ -63,6 +64,9 @@ impl Server {
                     .unwrap_or(0);
                 reader.read_exact(&mut vec![0; length]).unwrap();
                 records.lock().unwrap().push(header.clone());
+                if header.is_empty() {
+                    continue;
+                }
                 let mut words = header.split_whitespace();
                 let method = words.next().unwrap();
                 let path = words.next().unwrap();
@@ -70,6 +74,11 @@ impl Server {
                     ["PROPFIND", "GET", "HEAD"].contains(&method),
                     "Unexpected mutation: {method}"
                 );
+                if fault == "stall-propfind" && method == "PROPFIND" && !stalled_once {
+                    stalled_once = true;
+                    wait_for_disconnect(&mut socket, &done);
+                    continue;
+                }
                 let (status, headers, body) = if path.starts_with("/api/v1/") {
                     use serde_json::json;
                     use sha1::{Digest, Sha1};
@@ -160,6 +169,12 @@ impl Server {
                     "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
+                if fault == "stall-body" && method == "GET" && !stalled_once {
+                    stalled_once = true;
+                    let _ = socket.write_all(&body[..body.len().min(2)]);
+                    wait_for_disconnect(&mut socket, &done);
+                    continue;
+                }
                 if method != "HEAD" {
                     let body =
                         if fault == "truncated" && method == "GET" && path.starts_with("/dav/") {
@@ -188,6 +203,133 @@ impl Drop for Server {
         self.worker.take().unwrap().join().unwrap();
     }
 }
+// Keep a deliberately incomplete response open until the client closes it.
+// A deadline and server stop flag prevent a broken test from hanging forever.
+fn wait_for_disconnect(socket: &mut std::net::TcpStream, stop: &AtomicBool) {
+    socket
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let start = Instant::now();
+    let mut byte = [0];
+    while !stop.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(10) {
+        match socket.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn wait_for_request(records: &Mutex<Vec<String>>, prefix: &str) {
+    let start = Instant::now();
+    loop {
+        if records
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with(prefix))
+        {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "mock did not receive request"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn stalled_discovery_cancels_and_reconnects() {
+    let server = Server::new(b"synthetic source".to_vec(), "stall-propfind");
+    let dav = server.dav();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let records = server.requests.clone();
+    let trigger = thread::spawn(move || {
+        wait_for_request(&records, "PROPFIND ");
+        thread::sleep(Duration::from_millis(150));
+        flag.store(true, Ordering::Relaxed);
+        Instant::now()
+    });
+    let error = dav.scan(&cancel, |_| {}).unwrap_err();
+    let cancelled_at = trigger.join().unwrap();
+    assert!(cancelled_at.elapsed() < Duration::from_secs(2));
+    assert!(error.to_string().contains("Cancelled"), "{error:#}");
+    cancel.store(false, Ordering::Relaxed);
+    assert_eq!(dav.scan(&cancel, |_| {}).unwrap().len(), 1);
+}
+
+#[test]
+fn stalled_download_cancels_without_publishing_cache_receipt() {
+    let server = Server::new(b"synthetic source bytes".to_vec(), "stall-body");
+    let dav = server.dav();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let media = dav.scan(&cancel, |_| {}).unwrap().remove(0);
+    let root = output();
+    let mut c = Config::default();
+    c.min_free_gib = 0;
+    let flag = cancel.clone();
+    let records = server.requests.clone();
+    let trigger = thread::spawn(move || {
+        wait_for_request(&records, "GET ");
+        thread::sleep(Duration::from_millis(250));
+        flag.store(true, Ordering::Relaxed);
+        Instant::now()
+    });
+    let result = crate::webdav::cached_input(&c, &root, &dav, &media, &cancel, |_| {});
+    let cancelled_at = trigger.join().unwrap();
+    assert!(cancelled_at.elapsed() < Duration::from_secs(2));
+    assert!(result.unwrap_err().to_string().contains("Cancelled"));
+    cancel.store(false, Ordering::Relaxed);
+    assert!(crate::webdav::existing_cached_input(&root, &media, &cancel)
+        .unwrap()
+        .is_none());
+    let fresh = crate::webdav::cached_input(&c, &root, &dav, &media, &cancel, |_| {}).unwrap();
+    assert_eq!(fs::read(fresh).unwrap(), b"synthetic source bytes");
+}
+
+#[test]
+fn stalled_range_bridge_finish_interrupts_body_and_idle_client() {
+    let server = Server::new(b"synthetic source bytes".to_vec(), "stall-body");
+    let dav = server.dav();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let media = dav.scan(&cancel, |_| {}).unwrap().remove(0);
+    let bridge = Bridge::start(&dav, &media, cancel.clone()).unwrap();
+    // This connection sends nothing; shutdown must also interrupt header reads.
+    let _idle = std::net::TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
+    let path = reqwest::Url::parse(&bridge.url).unwrap();
+    write!(
+        client,
+        "GET {} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-4\r\n\r\n",
+        path.path()
+    )
+    .unwrap();
+    wait_for_request(&server.requests, "GET ");
+    let started = Instant::now();
+    bridge.finish().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let mut response = dav
+        .range_get(&media, Some((0, 4)), false, &cancel, None)
+        .unwrap();
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk(&cancel, None).unwrap() {
+        data.extend_from_slice(&chunk);
+    }
+    assert_eq!(data, b"synth");
+}
+
 fn output() -> PathBuf {
     let p = std::env::temp_dir().join(format!("organizer-integration-{}", safety::id()));
     fs::create_dir(&p).unwrap();
@@ -198,8 +340,8 @@ fn dav_scan_bridge_and_revision_validation() {
     let blob = b"synthetic source bytes".to_vec();
     let server = Server::new(blob.clone(), "");
     let dav = server.dav();
-    dav.probe().unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
+    dav.probe(&cancel).unwrap();
     let media = dav.scan(&cancel, |_| {}).unwrap();
     assert_eq!(media[0].relative, "organ %.wav");
     let bridge = Bridge::start(&dav, &media[0], cancel).unwrap();
@@ -258,7 +400,7 @@ fn dav_rejects_incomplete_listing_and_bad_range_responses() {
             assert!(media.is_err());
         } else {
             assert!(
-                dav.range_get(&media.unwrap()[0], Some((0, 2)), false)
+                dav.range_get(&media.unwrap()[0], Some((0, 2)), false, &cancel, None)
                     .is_err(),
                 "{fault}"
             );
@@ -306,6 +448,63 @@ fn default_whisper_arguments_match_requested_command() {
     assert!(!custom.whisper_settings.vad);
 }
 #[test]
+#[ignore = "requires FFmpeg, FFprobe and loopback"]
+fn real_media_storage_probe_only_reads_bounded_ranges() {
+    let root = output();
+    let source = root.join("probe.mp4");
+    let c = Config::default();
+    let cancel = Arc::new(AtomicBool::new(false));
+    crate::process::short(
+        &c.ffmpeg,
+        &[
+            "-nostdin",
+            "-n",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=640x360:r=24:d=2",
+            "-c:v",
+            "mpeg4",
+            "-movflags",
+            "+faststart",
+            source.to_str().unwrap(),
+        ],
+        &cancel,
+    )
+    .unwrap();
+    let original = fs::read(&source).unwrap();
+    let server = Server::new(original.clone(), "");
+    let dav = server.dav();
+    let media = dav.scan(&cancel, |_| {}).unwrap().remove(0);
+    let meta = crate::storage_plan::probe_video(&c, &dav, &media, &cancel).unwrap();
+    assert_eq!(meta.video_seconds, Some(2.));
+    assert_eq!(meta.audio_seconds, None);
+    let requested: u64 = server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.starts_with("GET "))
+        .map(|request| {
+            let range = request
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("range: bytes=")
+                        .map(str::to_owned)
+                })
+                .expect("metadata GET must use a byte range");
+            let (start, end) = range.split_once('-').unwrap();
+            end.parse::<u64>().unwrap() - start.parse::<u64>().unwrap() + 1
+        })
+        .sum();
+    assert!(requested > 0 && requested < original.len() as u64 && requested <= 4 * 1024 * 1024);
+    assert_eq!(fs::read(&source).unwrap(), original);
+}
+
+#[test]
 #[ignore = "requires real FFmpeg and FFprobe; run cargo test real_media -- --ignored"]
 fn real_media_audio_cache_and_direct_stream() {
     let root = output();
@@ -349,16 +548,43 @@ fn real_media_audio_cache_and_direct_stream() {
             direct_stream: direct,
             ..c.clone()
         };
-        let saved =
-            pipeline::audio(&config, &dest, &dav, &media, false, &cancel, |_, _| {}).unwrap();
+        let saved = pipeline::audio(
+            &config,
+            &dest,
+            &dav,
+            &media,
+            false,
+            &cancel,
+            |_, _| {},
+            || Ok(()),
+        )
+        .unwrap();
         pipeline::validate_saved(&dest, &saved, &cancel).unwrap();
         assert!((saved.artifact.duration - 1.).abs() < 0.25);
         let hash = safety::hash_file(&saved.path.join("audio.wav"), &cancel).unwrap();
-        let reused =
-            pipeline::audio(&config, &dest, &dav, &media, false, &cancel, |_, _| {}).unwrap();
+        let reused = pipeline::audio(
+            &config,
+            &dest,
+            &dav,
+            &media,
+            false,
+            &cancel,
+            |_, _| {},
+            || Ok(()),
+        )
+        .unwrap();
         assert_eq!(saved.path, reused.path);
-        let forced =
-            pipeline::audio(&config, &dest, &dav, &media, true, &cancel, |_, _| {}).unwrap();
+        let forced = pipeline::audio(
+            &config,
+            &dest,
+            &dav,
+            &media,
+            true,
+            &cancel,
+            |_, _| {},
+            || Ok(()),
+        )
+        .unwrap();
         assert_ne!(saved.path, forced.path);
         assert_eq!(
             safety::hash_file(&saved.path.join("audio.wav"), &cancel).unwrap(),
@@ -372,6 +598,7 @@ fn real_media_audio_cache_and_direct_stream() {
 fn seed_audio(root: &std::path::Path) -> crate::webdav::Media {
     let url = "http://127.0.0.1/synthetic/silence.wav".to_owned();
     let m = crate::webdav::Media {
+        kind: crate::webdav::MediaKind::Video,
         key: safety::hash_bytes(url.as_bytes()),
         url,
         relative: "silence.wav".into(),
@@ -436,6 +663,17 @@ fn whisper_without_version_transcribes_and_detects_executable_changes() {
     c.whisper_settings.model = model.to_str().unwrap().into();
     c.whisper_settings.vad_model = model.to_str().unwrap().into();
     c.whisper_settings.gpu = false; // Explicit CPU selection for this synthetic executable.
+    let thermal = root.join("thermal-helper");
+    safety::write_new(
+        &thermal,
+        br#"#!/bin/sh
+[ "$1" = thermal ] || exit 1
+printf 'nominal\n'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&thermal, fs::Permissions::from_mode(0o700)).unwrap();
+    c.native_helper = thermal.to_str().unwrap().into();
     let flags = c.whisper_settings.args().unwrap().join(" ");
     let script = format!(
         r#"#!/bin/sh
@@ -459,6 +697,10 @@ printf 'whisper_print_timings\n' >&2
     let cancel = AtomicBool::new(false);
     // Startup should succeed without running inference or hashing the model.
     // This fixture only writes output when an explicit output path is supplied.
+    assert_eq!(
+        crate::thermal::state(&c.native_helper, &cancel).unwrap(),
+        crate::thermal::State::Nominal
+    );
     assert!(pipeline::whisper_preflight(&c, &cancel).is_ok());
     assert!(!pipeline::whisper_batch_supported(&c, &cancel).unwrap());
     let mut wrong_checksum = c.clone();
@@ -520,9 +762,18 @@ fn real_whisper_batch_matches_isolated_speech_followed_by_silence() {
     let root = output();
     let config = Config {
         min_free_gib: 0,
+        native_helper: std::env::var("ORGANIZER_NATIVE_HELPER")
+            .expect("Set compiled Swift helper path"),
         ..Config::default()
     };
     let cancel = AtomicBool::new(false);
+    assert!(
+        matches!(
+            crate::thermal::state(&config.native_helper, &cancel).unwrap(),
+            crate::thermal::State::Nominal | crate::thermal::State::Fair
+        ),
+        "Run the synthetic Whisper comparison after the Mac cools"
+    );
     let voice = root.join("spoken.aiff");
     let wav = root.join("spoken.wav");
     crate::process::short(
@@ -707,6 +958,41 @@ fn real_native_transcription_classification_and_review() {
 }
 
 #[test]
+fn stage_storage_observation_counts_only_new_runs_and_retained_files() {
+    let root = output();
+    let media = seed_audio(&root);
+    let existing = safety::new_run(&root, "cache", &media.key).unwrap();
+    safety::write_new(&existing.join("source.video"), b"previous cache").unwrap();
+    let snapshot = crate::storage_observation::Snapshot::capture(&root, &media, "ocr").unwrap();
+    let run = safety::new_media_run(&root, "ocr", &media).unwrap();
+    safety::write_new(&run.join("samples.jsonl"), b"12345").unwrap();
+    let frames = safety::dir(&root, &run.strip_prefix(&root).unwrap().join("frames")).unwrap();
+    safety::write_new(&frames.join("retained.png"), b"123").unwrap();
+    let cache = safety::new_run(&root, "cache", &media.key).unwrap();
+    safety::write_new(&cache.join("source.video"), b"1234567").unwrap();
+    let observation = snapshot.finish().unwrap();
+    assert_eq!(observation.stage_new_runs, 1);
+    assert_eq!(observation.stage_retained.files, 2);
+    assert_eq!(observation.stage_retained.logical, 8);
+    assert_eq!(observation.cache_new_runs, 1);
+    assert_eq!(observation.cache_retained.logical, 7);
+    assert_eq!(
+        fs::read(existing.join("source.video")).unwrap(),
+        b"previous cache"
+    );
+    let reuse = crate::storage_observation::Snapshot::capture(&root, &media, "ocr")
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert_eq!(reuse.stage_retained.logical, 0);
+    assert_eq!(reuse.cache_retained.logical, 0);
+    // Old terminal records must deserialize without supplemental measurements.
+    let end: crate::journal::End =
+        serde_json::from_str(r#"{"attempt":"legacy","state":"validated","detail":"old"}"#).unwrap();
+    assert!(end.storage.is_none());
+}
+
+#[test]
 fn scan_and_job_recovery_preserve_prior_records() {
     let root = output();
     let media = seed_audio(&root);
@@ -847,10 +1133,11 @@ fn real_media_detects_output_directory_rotation() {
         || Ok(()),
     );
     assert!(rotated);
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains("Output directory changed"));
+    let error = result.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Output directory identity changed"),
+        "{error:#}"
+    );
     assert_eq!(fs::read_dir(&active).unwrap().count(), 0);
     assert!(archived.join("output.wav").is_file());
 }
@@ -959,7 +1246,7 @@ fn mounted_audio_rejects_a_same_length_source_mismatch() {
         ..Config::default()
     };
     // The mount identity check runs before any conversion or output allocation.
-    let result = pipeline::audio(&c, &out, &dav, &media, false, &cancel, |_, _| {});
+    let result = pipeline::audio(&c, &out, &dav, &media, false, &cancel, |_, _| {}, || Ok(()));
     assert!(result
         .unwrap_err()
         .to_string()
@@ -1088,7 +1375,7 @@ fn review_exports_music_transcripts_from_existing_classifications() {
     {
         use std::os::unix::fs::PermissionsExt;
         let helper = root.join("sound-helper.sh");
-        let script = format!("#!/bin/sh\nprintf '%s' '{events}'\n");
+        let script = format!("#!/bin/sh\nif [ \"$1\" = thermal ]; then echo nominal; exit 0; fi\nprintf '%s' '{events}'\n");
         safety::write_new(&helper, script.as_bytes()).unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
         let config = Config {
@@ -1129,6 +1416,33 @@ fn review_exports_music_transcripts_from_existing_classifications() {
             fresh.path
         );
     }
+}
+
+#[test]
+#[ignore = "requires a locally installed Qwen model/projector, llama-server and the native helper"]
+fn real_qwen_blank_frame_abstains() {
+    let root = output();
+    let image = root.join("blank.png");
+    image::RgbImage::from_pixel(640, 640, image::Rgb([128, 128, 128]))
+        .save(&image)
+        .unwrap();
+    let helper = std::env::var("ORGANIZER_NATIVE_HELPER").expect("Set compiled Swift helper path");
+    let cancel = AtomicBool::new(false);
+    let config = Config::default().vision_model.with_local_defaults();
+    let model = crate::vlm::LocalModel::read(&config, &cancel).unwrap();
+    let report = crate::vlm::evaluate(
+        &model,
+        &helper,
+        &crate::thermal::Policy::default(),
+        &[image],
+        &[0],
+        false,
+        &cancel,
+    )
+    .unwrap();
+    assert!(report.answer.observations.is_empty(), "{:?}", report.answer);
+    assert!(report.answer.subject.is_none());
+    println!("{}", serde_json::to_string(&report).unwrap());
 }
 
 #[test]
@@ -1434,12 +1748,93 @@ fn real_native_video_ocr_webdav_reuse() {
             .len(),
         2
     );
+    cancel.store(false, Ordering::Relaxed);
+    let mut baseline: Option<(Vec<u8>, Vec<serde_json::Value>, PathBuf)> = None;
+    for selected_png in [false, true] {
+        let file_config = Config {
+            ocr_file_extraction: true,
+            ocr_selected_png_encoding: selected_png,
+            ocr_keep_screenshots: true,
+            sample_interval_ms: 700,
+            ..config.clone()
+        };
+        let started = Instant::now();
+        let saved =
+            crate::ocr::analyze(&file_config, &root, &dav, &media, &cancel, false, |_, _| {})
+                .unwrap();
+        pipeline::validate_saved(&root, &saved, &cancel).unwrap();
+        let samples = fs::read(saved.path.join("samples.jsonl")).unwrap();
+        let frames: Vec<_> = fs::read_to_string(saved.path.join("frames.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let mut frame: serde_json::Value = serde_json::from_str(line).unwrap();
+                let record = frame.as_object_mut().unwrap();
+                record.remove("image_bytes");
+                record.remove("image_sha256");
+                frame
+            })
+            .collect();
+        assert_eq!(frames.len(), 9);
+        if let Some((expected_samples, expected_frames, baseline_path)) = &baseline {
+            assert!(samples == *expected_samples, "OCR recognition changed");
+            assert!(
+                frames == *expected_frames,
+                "Frame timing or retention changed"
+            );
+            for frame in &frames {
+                let slot = frame["requested_ms"].as_u64().unwrap();
+                let name = format!("frames/{slot:012}ms.png");
+                let first = image::open(baseline_path.join(&name)).unwrap().to_rgba8();
+                let second = image::open(saved.path.join(&name)).unwrap().to_rgba8();
+                assert!(first == second, "Decoded pixels changed at {slot} ms");
+            }
+        } else {
+            baseline = Some((samples, frames, saved.path.clone()));
+        }
+        let elapsed = started.elapsed();
+        let reused_start = Instant::now();
+        let reused =
+            crate::ocr::analyze(&file_config, &root, &dav, &media, &cancel, false, |_, _| {})
+                .unwrap();
+        assert_eq!(reused.artifact.id, saved.artifact.id);
+        println!(
+            "File OCR selected_png={selected_png}: 6 s video, 9 slots, wall={elapsed:.2?}, reuse={:.2?}, screenshots={}",
+            reused_start.elapsed(), saved.artifact.detail["screenshot_storage"]
+        );
+    }
     assert!(server
         .requests
         .lock()
         .unwrap()
         .iter()
         .all(|r| ["GET", "HEAD", "PROPFIND"].iter().any(|m| r.starts_with(m))));
+}
+
+#[test]
+#[ignore = "requires macOS Vision helper, FFmpeg and generated OCR fixtures"]
+fn real_video_ocr_rejects_variable_frame_dimensions_without_committing() {
+    let root = output();
+    let fixtures = PathBuf::from(std::env::var("ORGANIZER_OCR_FIXTURES").unwrap());
+    let server = Server::new(
+        fs::read(fixtures.join("changing-dimensions.mkv")).unwrap(),
+        "",
+    );
+    let dav = server.dav();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let media = dav.scan(&cancel, |_| {}).unwrap().remove(0);
+    let config = Config {
+        native_helper: std::env::var("ORGANIZER_NATIVE_HELPER").unwrap(),
+        ffmpeg: "ffmpeg".into(),
+        ffprobe: "ffprobe".into(),
+        min_free_gib: 0,
+        ..Config::default()
+    };
+    let result = crate::ocr::analyze(&config, &root, &dav, &media, &cancel, false, |_, _| {});
+    assert!(result.is_err());
+    assert!(pipeline::artifacts(&root, &media, pipeline::Stage::Ocr)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -1545,4 +1940,102 @@ fn smb_required_rejects_local_test_root() {
         .unwrap(),
         path
     );
+}
+
+#[test]
+fn revision_scoped_ocr_intervals_and_preflight_receipts() {
+    let root = output();
+    let server = Server::new(vec![0; 16], "");
+    let cancel = AtomicBool::new(false);
+    let media = server.dav().scan(&cancel, |_| {}).unwrap().remove(0);
+    let mut c = Config::default();
+    let profile = crate::ocr::ToolProfile {
+        helper: "synthetic".into(),
+        ffmpeg: "synthetic".into(),
+        ffprobe: "synthetic".into(),
+        os: "synthetic".into(),
+        revision: serde_json::json!({"revision": 1}),
+    };
+    let source = Some(safety::hash_bytes(b"source"));
+    let original_fp = profile.fingerprint(&c, &media, &source).unwrap();
+    let mut file = c.clone();
+    file.ocr_file_extraction = true;
+    let file_fp = profile.fingerprint(&file, &media, &source).unwrap();
+    file.ocr_selected_png_encoding = true;
+    assert_ne!(
+        file_fp,
+        profile.fingerprint(&file, &media, &source).unwrap()
+    );
+    assert!(!toml::to_string(&c)
+        .unwrap()
+        .contains("ocr_selected_png_encoding"));
+    let stages = [pipeline::Stage::Ocr];
+    let batch = crate::queue::Batch::schedule(&root, &c, false, &stages, &[&media]).unwrap();
+    assert!(c.set_ocr_interval(&media, Some(99)).is_err());
+    c.set_ocr_interval(&media, Some(700)).unwrap();
+    assert_ne!(
+        profile.fingerprint(&c, &media, &source).unwrap(),
+        original_fp
+    );
+    assert!(crate::queue::Batch::resume(&root, &c, &[media.clone()]).is_err());
+    let c: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+    assert_eq!(c.ocr_interval(&media), 700);
+    let mut changed = media.clone();
+    changed.revision = safety::hash_bytes(b"changed");
+    assert_eq!(c.ocr_interval(&changed), 1000);
+    changed.kind = crate::webdav::MediaKind::StillImage;
+    assert_eq!(c.ocr_interval(&changed), 1000);
+    let input = crate::storage_plan::Input {
+        bounded_probe: false,
+        kind: media.kind,
+        source_bytes: media.bytes,
+        duration_seconds: Some(2.1),
+        audio_duration_seconds: None,
+        known_silent: false,
+        interval_ms: Some(700),
+        saved: [false; 5],
+    };
+    let forecast = crate::storage_plan::forecast(&c, &stages, false, [input]);
+    let plan = [(media.key.clone(), media.revision.clone(), input)];
+    let active = crate::queue::Batch::schedule(&root, &c, false, &stages, &[&media]).unwrap();
+    let receipt = active
+        .record_preflight(&c, 1 << 30, &stages, false, &plan, &forecast)
+        .unwrap();
+    let saved: serde_json::Value = safety::read_json(&receipt.join("forecast.json")).unwrap();
+    assert_eq!(saved["forecast"]["ocr_slots"], 3);
+    assert_eq!(saved["items"][0][2]["interval_ms"], 700);
+    let mut totals = crate::storage_observation::Totals::default();
+    totals.record("ocr", None);
+    active
+        .record_preflight_end(
+            &receipt,
+            Some(1 << 29),
+            Some((1024, 2048)),
+            &totals,
+            1,
+            0,
+            false,
+            false,
+        )
+        .unwrap();
+    let observed: serde_json::Value = safety::read_json(&receipt.join("observed.json")).unwrap();
+    assert_eq!(
+        observed["retained"]["by_stage"]["ocr"]["unavailable_attempts"],
+        1
+    );
+    assert!(active
+        .record_preflight_end(&receipt, None, None, &totals, 0, 0, false, false)
+        .is_err());
+    let mut c = c;
+    c.set_ocr_interval(&media, None).unwrap();
+    assert_eq!(
+        profile.fingerprint(&c, &media, &source).unwrap(),
+        original_fp
+    );
+    // Empty override map must not change old config fingerprint or serialization.
+    assert!(!toml::to_string(&c)
+        .unwrap()
+        .contains("ocr_interval_overrides"));
+    drop(batch);
+    assert!(crate::queue::Batch::resume(&root, &c, &[media]).is_ok());
 }

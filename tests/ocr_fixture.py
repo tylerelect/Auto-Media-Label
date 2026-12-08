@@ -89,6 +89,23 @@ def fixture(out):
         *extra_inputs, '-filter_complex', audio_filter,
         *video_filter, '-map', '[a]', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-t', '6', out / 'captions.mp4')
     run('ffmpeg', '-v', 'error', '-n', '-i', out / 'captions.mp4', '-map', '0:v:0', '-an', '-c:v', 'copy', out / 'captions.mkv')
+    for name, codec in (('captions.avi', 'mpeg4'), ('captions.webm', 'libvpx-vp9')):
+        run('ffmpeg', '-v', 'error', '-n', '-i', out / 'captions.mp4',
+            '-map', '0:v:0', '-an', '-c:v', codec, out / name)
+    run('ffmpeg', '-v', 'error', '-n', '-i', out / 'captions.mp4', '-f', 'lavfi',
+        '-i', 'anullsrc=d=8', '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy',
+        '-c:a', 'aac', out / 'audio-tail.mp4')
+    run('ffmpeg', '-v', 'error', '-n', '-itsoffset', '2', '-i', out / 'captions.mp4',
+        '-map', '0:v:0', '-an', '-c:v', 'copy', out / 'offset-positive.mov')
+    run('ffmpeg', '-v', 'error', '-n', '-i', out / 'captions.mp4', '-map', '0:v:0', '-an',
+        '-vf', 'scale=640:360', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', out / 'small.mp4')
+    (out / 'dimensions.txt').write_text(
+        f"file '{out / 'captions.mp4'}'\nfile '{out / 'small.mp4'}'\n", encoding='utf-8')
+    run('ffmpeg', '-v', 'error', '-n', '-f', 'concat', '-safe', '0', '-i', out / 'dimensions.txt',
+        '-c', 'copy', out / 'changing-dimensions.mkv')
+    sizes = json.loads(capture('ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_frames',
+                               '-show_entries', 'frame=width,height', '-of', 'json', out / 'changing-dimensions.mkv'))
+    assert {(frame['width'], frame['height']) for frame in sizes['frames']} == {(960, 540), (640, 360)}, sizes
     run('ffmpeg', '-v', 'error', '-n', '-i', out / 'captions.mp4', '-t', '0.4', '-an', '-c:v', 'libx264', out / 'short.mp4')
     run('ffmpeg', '-v', 'error', '-n', '-i', out / 'captions.mp4', '-an', '-vf', "select='if(lt(t,3),not(mod(n,3)),not(mod(n,7)))'", '-fps_mode', 'vfr', '-c:v', 'libx264', out / 'vfr.mp4')
     # New FFmpeg builds require the input display-rotation override. Verify that
@@ -103,12 +120,13 @@ def fixture(out):
     print(f'Fixtures: {out}')
 
 
-def check(helper, path, expected=None):
-    rows = [json.loads(line) for line in capture(helper, 'video-ocr', path, 'raw').splitlines()]
+def check(helper, path, expected=None, interval=1000):
+    rows = [json.loads(line) for line in capture(helper, 'video-ocr', path, 'raw', str(interval)).splitlines()]
     profile, samples, finish = rows[0], rows[1:-1], rows[-1]
     assert finish['completed'] is True and finish['decode_ms'] >= 0 and finish['recognition_ms'] >= 0
     assert len(samples) == profile['expected_samples']
-    assert [s['requested_ms'] for s in samples] == [i * 1000 for i in range(len(samples))]
+    assert profile['sample_interval_ms'] == interval
+    assert [s['requested_ms'] for s in samples] == [i * interval for i in range(len(samples))]
     for s in samples:
         if s['status'] == 'ok':
             assert s['timestamp_ms'] <= s['requested_ms']
@@ -130,6 +148,12 @@ if __name__ == '__main__':
     if args.helper:
         helper = args.helper.resolve()
         check(helper, args.out / 'captions.mp4', ['ALPHA 100','ALPHA 100','ALPHA 101','','ALPHA 100','ALPHA 100'])
+        check(helper, args.out / 'audio-tail.mp4', ['ALPHA 100','ALPHA 100','ALPHA 101','','ALPHA 100','ALPHA 100'])
+        check(helper, args.out / 'offset-positive.mov', ['ALPHA 100','ALPHA 100','ALPHA 101','','ALPHA 100','ALPHA 100'])
         check(helper, args.out / 'short.mp4', ['ALPHA 100'])
         check(helper, args.out / 'vfr.mp4')
         check(helper, args.out / 'rotated.mov')
+
+        for interval in (500, 700, 2000, 333):
+            check(helper, args.out / 'captions.mp4', interval=interval)
+            check(helper, args.out / 'short.mp4', interval=interval)

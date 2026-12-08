@@ -1,8 +1,24 @@
+> **Round 5 development checkpoint (2026-12-04):** Per-revision OCR intervals, immutable forecast/observed receipts, retained-byte aggregation, identity fault latching and opt-in selected-frame PNG encoding added in source. Portable transport and scoring tests passed; Rust and macOS checks blocked. All five priority gates remain open. See [current audit](docs/DEVELOPMENT_ROUND5_AUDIT.md) and [Codex continuation prompt](docs/CODEX_MAC_NEXT.md). Earlier results below are historical; acceptance requirements remain unchanged.
+
+> **2026-12-04 round 4:** Cancellation-aware WebDAV transport and per-attempt retained-storage observations implemented in source; new Rust tests not run. No priority release gate accepted. See [round 4 audit](docs/DEVELOPMENT_ROUND4_AUDIT.md) and current `TEST_RESULTS.txt`. Previous results below are historical.
+
+
+> **2026-12-04 round 3 development status:** See [current implementation audit](docs/DEVELOPMENT_ROUND3_AUDIT.md) and the current `TEST_RESULTS.txt` at the repository root. New cumulative logical write controls, saved output identity, opt-in still-image OCR, advisory OCR rules and configurable thermal dispatch are implemented in source but not Rust-compiled or native-verified. Earlier results below are historical. All detailed acceptance requirements remain in force; 0/5 priority release gates accepted.
+
+> **2026-12-04 continuation checkpoint (not a release):** Subsequent source edits add partial storage write guards, an optional per-artifact cap, expanded forecasts, thermal dispatch checkpoints and experimental FFmpeg screenshot-file OCR/retention. Independent portable tests passed; Rust compilation and native macOS verification remain blocked. None of the five priority release gates is accepted. See the [continuation audit](docs/DEVELOPMENT_CONTINUATION_AUDIT.md) and root `TEST_RESULTS.txt` for current status. Historical descriptions/results below are retained; acceptance requirements remain in force. Do not enable unattended processing.
+
+## Next development priorities
+
+> **2026-12-04 development status (unverified):** Development handoff: four-tab UI, preliminary storage estimates, shared thermal dispatch, configurable timestamped OCR and tag-first selection have partial source implementations. The production application is unverified; standalone images and actual screenshot-file extraction remain open. [Current implementation audit](docs/IMPLEMENTATION_AUDIT_2026-12-04.md).
+
+
+See [priority implementation handoff](docs/PRIORITY_HANDOFF.md): storage forecasting, GPU-first thermal protection, OCR screenshot retention and standalone image OCR. These are proposed completion tasks; the current code has not changed in this documentation update. Use a small pilot, not an unattended full-library run.
+
 # Media Label 0.4.4 — existing results and local/NAS output
 
 Library processing filters separate unprocessed, partial and all-stages-saved videos. Stages show saved/N/A counts and dim when all selected videos have a validated saved result; current settings are rechecked during Run. Select unfinished videos to continue existing work. In Options, use one dedicated output root on the local disk or a Finder-mounted SMB share. See [development and install guide](docs/DEVELOPMENT.md). Legacy Vision OCR exports remain searchable with explicitly labeled scheduled timestamps. Named Whisper presets and the Apple Vision-only toggle are restored, with optional LM Studio runtime discovery and Qwen image/prompt safeguards. Source-only merge; Mac tests are required.
 
-Examples can explicitly verify saved files and compare local processing fingerprints and prerequisite lineage, reporting reuse candidates, new runs, blocked stages and conditional cases. FFmpeg OCR streams decoded frames in memory to a persistent Apple Vision worker, without intermediate image files or repeated batch decoding. The native path avoids extra image conversion for unrotated frames. See [source audit and performance notes](docs/SOURCE_AUDIT_v0.4.3.md). Examples shows synthetic and selected-library projected export paths, expandable file descriptions, support files and reuse/force policy. Enable **Include required WAV** to explicitly add audio extraction before speech or sound classification, including automatic jobs. No preview creates media artifacts or starts processing jobs. Explicit verification reads local files and checks local tool capabilities; execution still rechecks source identity and runtime readiness. See [future development](docs/FUTURE_DEVELOPMENT.md) for outstanding validation.
+Examples can explicitly verify saved files and compare local processing fingerprints and prerequisite lineage, reporting reuse candidates, new runs, blocked stages and conditional cases. By default, FFmpeg OCR streams decoded frames in memory to a persistent Apple Vision worker, without intermediate image files or repeated batch decoding. An opt-in file workflow (`ocr_file_extraction`) creates PNG screenshots with timestamp mappings and optional retention (`ocr_keep_screenshots`). Synthetic native parity passed; the release acceptance matrix remains open. The native path avoids extra image conversion for unrotated frames. See [source audit and performance notes](docs/SOURCE_AUDIT_v0.4.3.md). Examples shows synthetic and selected-library projected export paths, expandable file descriptions, support files and reuse/force policy. Enable **Include required WAV** to explicitly add audio extraction before speech or sound classification, including automatic jobs. No preview creates media artifacts or starts processing jobs. Explicit verification reads local files and checks local tool capabilities; execution still rechecks source identity and runtime readiness. See [future development](docs/FUTURE_DEVELOPMENT.md) for outstanding validation.
 
 > **New in v0.3:** optional per-second on-screen text recognition, local evidence search and refresh controls. See [Text from Video](docs/video-ocr.md) for behavior, limitations and verification.
 
@@ -49,7 +65,7 @@ For development, pass the same configuration to the launcher:
 
 Without an argument, the development launcher looks for `config.toml` in the repository. An explicit path overrides the Finder configuration. The launcher builds the Swift helper as needed.
 
-In the app, run diagnostics and scan the network. Select recordings in **Stages**, check the desired stages, and click **Run**. With no recordings selected, the app processes all discovered recordings. Use **Options** to adjust settings. Open **Examples** to preview the configured output paths and artifact descriptions for three synthetic videos without starting processing. See [future development](docs/FUTURE_DEVELOPMENT.md) for remaining stage-dependency and preview work.
+In the app, run diagnostics and scan the network. Select recordings in **Stages**, check the desired stages, and click **Run**. With no recordings selected, Run requires explicit confirmation for the entire library. Use **Options** to adjust settings. Open **Examples** to preview the configured output paths and artifact descriptions for three synthetic videos without starting processing. See [future development](docs/FUTURE_DEVELOPMENT.md) for remaining stage-dependency and preview work.
 
 ## Search, progress, and music
 
@@ -182,3 +198,6 @@ The worker keeps one model for the active profile across files and jobs. It exit
 For a release configured with your Apple credentials, run `scripts/sign-release.sh "target/prod/Media Label.app"` with `DEVELOPER_ID_APPLICATION` and `NOTARY_PROFILE` set. This signs the bundle, submits it to Apple, staples the ticket and checks Gatekeeper. Local builds require no submission.
 
 References: https://github.com/ggml-org/whisper.cpp/blob/master/examples/cli/README.md ; https://developer.apple.com/documentation/soundanalysis/ ; https://docs.photoprism.app/user-guide/sync/webdav/ ; https://docs.photoprism.app/developer-guide/api/search/ ; https://docs.photoprism.app/user-guide/search/filters/
+
+
+**Next implementation (proposed, not current behavior):** see [Video/Image OCR and tagging design](docs/VIDEO_IMAGE_OCR_AND_TAGGING.md) for the authoritative configurable frame extraction, tag-first workflow, UI order, and file modification map. See the priority handoff for storage and thermal gates.

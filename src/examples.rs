@@ -22,6 +22,7 @@ fn media(relative: &str) -> Media {
         relative.replace(' ', "%20")
     );
     Media {
+        kind: crate::webdav::MediaKind::Video,
         key: safety::hash_bytes(url.as_bytes()),
         url,
         relative: relative.into(),
@@ -197,7 +198,7 @@ pub fn show<'a>(
         egui::CollapsingHeader::new(format!("{title} — {relative}"))
             .id_salt(relative).default_open(true).show(ui, |ui| {
                 ui.label(if audio { "Audio and video" } else { "Video without audio" });
-                if c.direct_stream { ui.label("Direct stream: no local source cache; OCR uses the range bridge and in-memory FFmpeg frames."); }
+                if c.direct_stream { ui.label("Direct stream: no local source cache; OCR uses the range bridge and the configured decoder."); }
                 else if c.mounted_source.is_empty() {
                     let root = if c.output.trim().is_empty() { PathBuf::from("<output-folder>") } else { c.root() };
                     let path = root.join("cache").join(&m.key).join(RUN);
@@ -209,8 +210,9 @@ pub fn show<'a>(
                         path_label(ui, &path.join("receipt.json"));
                     });
                 } else { ui.label("Mounted input: read original in place after verification; no source cache."); }
-                for ((stage, label), checked) in crate::RUNNABLE_STAGES.into_iter().zip(selected) {
-                    if !checked { continue; }
+                for n in [0, 1, 2, 4, 3] {
+                    let (stage, label) = crate::RUNNABLE_STAGES[n];
+                    if !selected[n] { continue; }
                     egui::CollapsingHeader::new(label).id_salt((relative, stage.folder())).default_open(true).show(ui, |ui| {
                         if !audio && matches!(stage, Stage::Audio | Stage::Transcript) { ui.label("No audio stream: no successful audio or speech artifact."); return; }
                         if stage == Stage::Ocr && c.direct_stream { ui.label("Requires strong ETag, known size and working byte ranges."); }
@@ -234,7 +236,7 @@ pub fn show<'a>(
     ui.separator();
     let real: Vec<_> = real.collect();
     verification.update(ui, c, &real, &plan, force);
-    egui::CollapsingHeader::new("Selected library videos — saved and projected paths").show(ui, |ui| {
+    egui::CollapsingHeader::new("Selected library media — saved and projected paths").show(ui, |ui| {
         let mut count = 0;
         for m in real {
             count += 1;
@@ -247,6 +249,7 @@ pub fn show<'a>(
                     egui::CollapsingHeader::new("Verified local source cache").show(ui,|ui|{path_label(ui,cache);if let Some(parent)=cache.parent(){path_label(ui,&parent.join("receipt.json"));}});
                 }
                 for stage in &plan {
+                    if !stage.applies_to(m.kind) { ui.label(format!("{} — not applicable to still images", stage.folder())); continue; }
                     if *stage == Stage::Ocr && c.direct_stream { ui.label("Direct OCR requires strong ETag, known size and byte ranges."); }
                     if let Some((_,saved,decision))=preview.and_then(|p|p.stages.iter().find(|(s,_,_)|s==stage)) {
                         ui.label(format!("{} — {}",stage.folder(),decision.label()));
@@ -254,7 +257,7 @@ pub fn show<'a>(
                             egui::CollapsingHeader::new(format!("{} — verified saved run",stage.folder())).id_salt((stage.folder(),"verified")).show(ui,|ui|{
                                 path_label(ui,&saved.path);
                                 for name in saved.artifact.files.keys(){egui::CollapsingHeader::new(name).id_salt(name).show(ui,|ui|{
-                                    if let Some(output)=outputs(*stage,true,c).into_iter().find(|o|o.name==name.as_str()){ui.label(output.description);}else{ui.label("Additional file recorded and checksum-validated by the manifest.");}
+                                    if let Some(output)=crate::inventory::outputs_for(*stage,true,c,m.kind).into_iter().find(|o|o.name==name.as_str()){ui.label(output.description);}else{ui.label("Additional file recorded and checksum-validated by the manifest.");}
                                     path_label(ui,&saved.path.join(name));
                                 });}path_label(ui,&saved.path.join("manifest.json"));
                             });
@@ -271,7 +274,7 @@ pub fn show<'a>(
                     } else {ui.label(format!("{} — projected; verify to check compatibility",stage.folder()));}
                     if let Ok(path) = directory(c, m, *stage) {
                         path_label(ui, &path);
-                        for output in outputs(*stage, true, c) {
+                        for output in crate::inventory::outputs_for(*stage, true, c,m.kind) {
                             egui::CollapsingHeader::new(output.name).id_salt((stage.folder(), output.name)).show(ui, |ui| {
                                 ui.label(output.description);
                                 if !output.name.contains(['*', '…', '/']) { path_label(ui, &path.join(output.name)); }

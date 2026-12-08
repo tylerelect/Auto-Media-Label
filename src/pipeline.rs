@@ -43,6 +43,9 @@ pub enum Stage {
     Ocr,
 }
 impl Stage {
+    pub fn applies_to(self, kind: crate::webdav::MediaKind) -> bool {
+        kind == crate::webdav::MediaKind::Video || self == Self::Ocr
+    }
     pub fn folder(self) -> &'static str {
         match self {
             Self::Audio => "audio",
@@ -63,6 +66,9 @@ fn args(items: &[&str]) -> Vec<String> {
 pub fn artifacts(root: &Path, m: &Media, stage: Stage) -> Result<Vec<Saved>> {
     safety::validate_media(m)?;
     let mut out = Vec::new();
+    if !stage.applies_to(m.kind) {
+        return Ok(out);
+    }
     for relative in [
         Path::new(stage.folder()).join(&m.key),
         safety::mirrored_parent(stage.folder(), m)?,
@@ -83,6 +89,9 @@ pub fn artifacts(root: &Path, m: &Media, stage: Stage) -> Result<Vec<Saved>> {
                 if a.key == m.key
                     && a.revision == m.revision
                     && a.stage == stage.folder()
+                    && (stage != Stage::Ocr
+                        || (a.detail["algorithm"].as_str() == Some(crate::still_ocr::VERSION))
+                            == m.is_still())
                     && e.file_name().to_string_lossy() == a.id
                 {
                     out.push(Saved {
@@ -131,14 +140,23 @@ pub fn validate_saved(root: &Path, s: &Saved, cancel: &AtomicBool) -> Result<()>
             p.display()
         );
     }
-    let required =
-        crate::inventory::required(&s.artifact.stage).context("Invalid artifact stage")?;
+    let still = s.artifact.stage == "ocr"
+        && s.artifact.detail["algorithm"].as_str() == Some(crate::still_ocr::VERSION);
+    let required = if still {
+        crate::still_ocr::FILES
+    } else {
+        crate::inventory::required(&s.artifact.stage).context("Invalid artifact stage")?
+    };
     ensure!(
         required.iter().all(|n| s.artifact.files.contains_key(*n)),
         "Required artifact files missing"
     );
     if s.artifact.stage == "ocr" {
-        crate::ocr::validate_saved(s, cancel)?;
+        if still {
+            crate::still_ocr::validate_saved(s, cancel)?;
+        } else {
+            crate::ocr::validate_saved(s, cancel)?;
+        }
     }
     Ok(())
 }
@@ -191,6 +209,7 @@ pub(crate) fn commit(
     detail: Value,
     cancel: &AtomicBool,
 ) -> Result<Saved> {
+    safety::check_output_path(&path, None)?;
     let mut files = BTreeMap::new();
     for n in names {
         let p = path.join(n);
@@ -210,6 +229,7 @@ pub(crate) fn commit(
     let s = Saved { path, artifact };
     validate_saved(root, &s, cancel)?;
     safety::check_cancel(cancel)?;
+    safety::check_output_path(&s.path, None)?;
     safety::json_new(&s.path.join("manifest.json"), &s.artifact)?;
     Ok(s)
 }
@@ -268,6 +288,7 @@ pub fn validate_wav(
     p: &Path,
     expected: Option<f64>,
     cancel: &AtomicBool,
+    guard: impl FnMut() -> Result<()>,
 ) -> Result<f64> {
     let samples = crate::wav::samples(p)?;
     let v = probe(c, p, cancel)?;
@@ -290,7 +311,7 @@ pub fn validate_wav(
             "WAV duration mismatch: expected {x:.3}s, got {d:.3}s"
         );
     }
-    let decoded = MediaSandbox::default().run(
+    let decoded = MediaSandbox::default().run_guarded(
         &c.ffmpeg,
         &args(&[
             "-nostdin",
@@ -309,6 +330,8 @@ pub fn validate_wav(
         ]),
         cancel,
         Duration::from_secs(86400),
+        |_| {},
+        guard,
     )?;
     ensure!(
         decoded.stderr.trim().is_empty(),
@@ -351,13 +374,14 @@ pub fn audio(
     force: bool,
     cancel: &Arc<AtomicBool>,
     mut progress: impl FnMut(f32, &str),
+    mut guard: impl FnMut() -> Result<()>,
 ) -> Result<Saved> {
     ensure!(
         !c.direct_stream || c.mounted_source.is_empty(),
         "Select one source mode"
     );
     let (version, fp) = audio_profile(c, cancel)?;
-    dav.verify(m)?;
+    dav.verify(m, cancel)?;
     let mounted = if c.mounted_source.is_empty() {
         None
     } else {
@@ -486,7 +510,10 @@ pub fn audio(
                 );
             }
         },
-        || safety::free(root, c.min_free_gib, 0).map(|_| ()),
+        || {
+            guard()?;
+            safety::free(root, c.min_free_gib, 0).map(|_| ())
+        },
     )?;
     ensure!(
         converted.stderr.trim().is_empty(),
@@ -494,7 +521,7 @@ pub fn audio(
         converted.stderr
     );
     progress(0.87, "Full decoding and output validation");
-    let d = validate_wav(c, &output, expected, cancel)?;
+    let d = validate_wav(c, &output, expected, cancel, guard)?;
     if let Some(p) = &local {
         ensure!(
             Some(safety::hash_file(p, cancel)?) == source_hash,
@@ -504,7 +531,7 @@ pub fn audio(
     if let Some(b) = bridge {
         b.finish()?;
     }
-    dav.verify(m)?;
+    dav.verify(m, cancel)?;
     ensure!(
         audio_profile(c, cancel)?.1 == fp,
         "Audio tools changed during processing"
@@ -632,33 +659,6 @@ pub fn gpu_confirmed(log: &str) -> bool {
             && (line.contains("using mtl") || line.contains("using metal"))
     });
     selected && !main.contains("no gpu found") && !main.contains("failed to initialize metal")
-}
-
-fn thermal_cpu_fallback(
-    helper: &str,
-    cancel: &AtomicBool,
-    mut paused: impl FnMut(),
-) -> Result<bool> {
-    let state = crate::thermal::state(helper, cancel)?;
-    if !matches!(
-        state,
-        crate::thermal::State::Serious | crate::thermal::State::Critical
-    ) {
-        return Ok(false);
-    }
-    paused();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while std::time::Instant::now() < deadline {
-        safety::check_cancel(cancel)?;
-        std::thread::sleep(Duration::from_secs(2));
-        if !matches!(
-            crate::thermal::state(helper, cancel)?,
-            crate::thermal::State::Serious | crate::thermal::State::Critical
-        ) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -808,16 +808,28 @@ pub fn transcripts(
         let mut active = (pending.len() == 1).then_some(0);
         progress(pending[0].index, 0., "Loading Whisper model");
         let mut retained = vec![false; media.len()];
+        let mut thermal_cpu = vec![false; media.len()];
+        let using_worker = worker.is_some();
         let output = if let Some(exe) = worker {
             let mut session = crate::whisper_worker::SESSION
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Whisper worker lock failed"))?;
             let mut combined = String::new();
             for (index, item) in pending.iter().enumerate() {
-                let cpu_fallback = c.whisper_settings.gpu
-                    && thermal_cpu_fallback(&c.native_helper, cancel, || {
-                        progress(item.index, 0., "Paused: high thermal pressure");
-                    })?;
+                let cpu_fallback = crate::thermal::dispatch(
+                    &c.native_helper,
+                    &c.thermal_policy,
+                    cancel,
+                    c.whisper_settings.gpu,
+                    || {
+                        progress(
+                            item.index,
+                            0.,
+                            "Paused: thermal pressure or monitor unavailable",
+                        );
+                    },
+                )? == crate::thermal::Decision::CpuFallback;
+                thermal_cpu[item.index] = cpu_fallback;
                 let thermal_args = if cpu_fallback {
                     let mut args = worker_args.clone();
                     args.push("--no-gpu".into());
@@ -843,7 +855,15 @@ pub fn transcripts(
                     &item.wav,
                     cancel,
                     |fraction| progress(item.index, fraction, "Transcribing"),
-                    || safety::free(root, c.min_free_gib, 0).map(|_| ()),
+                    || {
+                        crate::thermal::check_active(
+                            &c.native_helper,
+                            &c.thermal_policy,
+                            cancel,
+                            cpu_fallback,
+                        )?;
+                        safety::free(root, c.min_free_gib, 0).map(|_| ())
+                    },
                 )?;
                 ensure!(
                     log.contains("whisper_print_timings")
@@ -868,12 +888,24 @@ pub fn transcripts(
             }
         } else {
             crate::whisper_worker::release()?;
-            if c.whisper_settings.gpu
-                && thermal_cpu_fallback(&c.native_helper, cancel, || {
-                    progress(pending[0].index, 0., "Paused: high thermal pressure");
-                })?
-            {
+            let cpu_fallback = crate::thermal::dispatch(
+                &c.native_helper,
+                &c.thermal_policy,
+                cancel,
+                c.whisper_settings.gpu,
+                || {
+                    progress(
+                        pending[0].index,
+                        0.,
+                        "Paused: thermal pressure or monitor unavailable",
+                    );
+                },
+            )? == crate::thermal::Decision::CpuFallback;
+            if cpu_fallback {
                 args_out.push("--no-gpu".into());
+                for item in &pending {
+                    thermal_cpu[item.index] = true;
+                }
             }
             let result = MediaSandbox {
                 outputs: &allowed.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
@@ -906,7 +938,15 @@ pub fn transcripts(
                         );
                     }
                 },
-                || safety::free(root, c.min_free_gib, 0).map(|_| ()),
+                || {
+                    crate::thermal::check_active(
+                        &c.native_helper,
+                        &c.thermal_policy,
+                        cancel,
+                        cpu_fallback,
+                    )?;
+                    safety::free(root, c.min_free_gib, 0).map(|_| ())
+                },
             )?;
             for item in &pending {
                 safety::write_new(&item.output.join("whisper.log"), result.stderr.as_bytes())?;
@@ -929,7 +969,7 @@ pub fn transcripts(
                 "Whisper did not confirm each batch input in order"
             );
         }
-        if c.whisper_settings.gpu {
+        if c.whisper_settings.gpu && !using_worker && !thermal_cpu[pending[0].index] {
             ensure!(
                 gpu_confirmed(&log),
                 "Metal execution not confirmed by logs; no silent CPU fallback accepted"
@@ -962,7 +1002,7 @@ pub fn transcripts(
                     item.audio.artifact.duration,
                     crate::inventory::SPEECH,
                     json!({"version":version,"settings":c.whisper_settings,"cue_count":cues,
-                        "empty_requires_review":cues==0,"model_load_group_size":group_size,"retained_context":retained[item.index]}),
+                        "empty_requires_review":cues==0,"model_load_group_size":group_size,"retained_context":retained[item.index],"thermal_cpu_fallback":thermal_cpu[item.index],"effective_gpu":c.whisper_settings.gpu && !thermal_cpu[item.index]}),
                     cancel,
                 )
             })();
@@ -1137,7 +1177,7 @@ pub(crate) fn classification_fingerprint(
         &c.sound_settings,
         c.estimate_tone,
         os.trim(),
-        "classification-v8",
+        "classification-v9-media-form",
     ))?);
     Ok((helper_hash, fp))
 }
@@ -1285,6 +1325,7 @@ pub fn classify(
     let primary_category = crate::classification::fuse_topic(&semantic, &visual);
     let apparent_tone = crate::classification::apparent_tone(&semantic);
     tags.extend(crate::classification::signal_tags(&sounds, &visual));
+    tags.push(crate::ocr_policy::propose(&semantic, &visual));
     for evidence in &semantic.evidence {
         for label in &evidence.tags {
             if !tags.iter().any(|tag| tag.label.eq_ignore_ascii_case(label)) {

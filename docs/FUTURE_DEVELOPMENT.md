@@ -1,3 +1,18 @@
+> **Current open gates:** Use the [requirements matrix](REQUIREMENTS_TRACEABILITY.md) and [development checkpoint](DEVELOPMENT_CHECKPOINT.md). Prior implementation descriptions and runtime results apply to their original revisions.
+
+# Latest requirements — supersedes historical design below
+
+> **2026-12-04 development status (unverified):** Current partial source update does not close the safety, screenshot/image, classifier accuracy or native verification requirements. [Current implementation audit](IMPLEMENTATION_AUDIT_2026-12-04.md).
+
+
+See [VIDEO_IMAGE_OCR_AND_TAGGING.md](VIDEO_IMAGE_OCR_AND_TAGGING.md) for the complete new feature requirements and exact source-file modification map. Stages, Examples, Video/Image OCR, Options in that order; distinct Options categories including Qwen. Classify before OCR, let approved/existing tags guide user decisions, validate 99% target before model-driven automation. Configurable screenshot extraction (1.0 s default, 0.7/0.5/custom), actual PTS and readable OCR TXT; extraction is part of OCR, retention is a separate option. Clarify WAV dependency and forced new-version controls. P0 [storage](STORAGE_PLANNING.md) and [thermal](THERMAL_PROTECTION.md) still block unattended full-library runs. All of these are proposed changes, not completed source features.
+
+---
+
+# Current prioritized backlog (2026-12-04)
+
+[PRIORITY_HANDOFF.md](PRIORITY_HANDOFF.md) supersedes earlier historical status. P0: generated-output storage forecast and mount safety, GPU-first thermal pause/fallback/recovery; P1: per-second video OCR completion, optional saved FFmpeg/native screenshots and standalone image OCR. See linked specs and acceptance gates. Existing code is unchanged in this documentation update.
+
 # v0.4.4 outstanding verification
 
 Verify the merged Rust build, native OCR sandbox and SMB behavior on the target Mac. Exercise existing partial/full libraries, cancelled or damaged artifacts, root migration, disconnected SMB, settings changes, legacy OCR fallback and modern OCR preference. Standalone image discovery and processing are not implemented. Measure real-world runtime, peak memory and output growth on approved clips; no benchmark is claimed here. VoiceOver, LFM3 comparison and older macOS compatibility remain unverified. Historical entries below are not current implementation claims.

@@ -28,9 +28,12 @@ pub const SUBJECTS: &[&str] = &[
 ];
 
 pub struct LocalModel {
-    server: PathBuf,
-    weights: PathBuf,
-    projector: PathBuf,
+    server: Option<PathBuf>,
+    weights: Option<PathBuf>,
+    projector: Option<PathBuf>,
+    backend: String,
+    base_url: String,
+    model_id: String,
     gpu_layers: u32,
     pub fingerprint: String,
 }
@@ -50,6 +53,15 @@ fn gguf(path: &str) -> Result<PathBuf> {
 
 pub fn diagnose(config: &VisionModel, cancel: &AtomicBool) -> Result<String> {
     let config = config.with_local_defaults();
+    if config.backend == "oMLX" {
+        let (client, models_url) = external_client(&config.base_url)?;
+        let response = client.get(models_url).send().context("oMLX unavailable; start oMLX")?.error_for_status().context("oMLX returned an error")?;
+        let models: Value = response.json()?;
+        let ids = model_ids(&models);
+        ensure!(!ids.is_empty(), "oMLX reachable; no compatible vision model found");
+        ensure!(choose_model(&ids, &config.model_id).is_some(), "oMLX reachable; configured model unavailable");
+        return Ok(format!("oMLX reachable; models: {}", ids.join(", ")));
+    }
     gguf(&config.weights)?;
     gguf(&config.projector)?;
     let help = MediaSandbox::default().short(&config.server, &["--help"], cancel)?;
@@ -74,6 +86,14 @@ impl LocalModel {
             config.gpu_layers <= 99,
             "Vision GPU layers must be between 0 and 99"
         );
+        if config.backend == "oMLX" {
+            let (client, models_url) = external_client(&config.base_url)?;
+            let models: Value = client.get(models_url).send().context("oMLX unavailable; start oMLX")?.error_for_status().context("oMLX returned an error")?.json()?;
+            let ids = model_ids(&models);
+            let model_id = choose_model(&ids, &config.model_id).context("oMLX reachable; no compatible vision model found")?;
+            let fingerprint = safety::hash_bytes(&serde_json::to_vec(&("visual-evidence-omlx-v1", &config.base_url, model_id))?);
+            return Ok(Self { server: None, weights: None, projector: None, backend: config.backend.clone(), base_url: config.base_url.trim_end_matches('/').into(), model_id, gpu_layers: config.gpu_layers, fingerprint });
+        }
         let server = safety::resolve_executable(&config.server)?;
         let weights = gguf(&config.weights)?;
         let projector = gguf(&config.projector)?;
@@ -101,9 +121,12 @@ impl LocalModel {
             safety::hash_bytes(&serde_json::to_vec(&(base_fingerprint, config.gpu_layers))?)
         };
         Ok(Self {
-            server,
-            weights,
-            projector,
+            server: Some(server),
+            weights: Some(weights),
+            projector: Some(projector),
+            backend: "llama.cpp".into(),
+            base_url: String::new(),
+            model_id: String::new(),
             gpu_layers: config.gpu_layers,
             fingerprint,
         })
@@ -205,6 +228,10 @@ struct Server {
     peak_bytes: u64,
     app_and_server_peak_bytes: u64,
     startup_ms: u128,
+    thermal_helper: String,
+    thermal_policy: crate::thermal::Policy,
+    configured_gpu_layers: u32,
+    requested_gpu_layers: u32,
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -213,14 +240,19 @@ impl Drop for Server {
     }
 }
 impl Server {
-    fn start(model: &LocalModel, helper: &str, cancel: &AtomicBool) -> Result<Self> {
+    fn start(
+        model: &LocalModel,
+        helper: &str,
+        policy: &crate::thermal::Policy,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
         crate::whisper_worker::release()?;
         safety::check_cancel(cancel)?;
         ensure!(
             memory_available(cancel)?,
             "Local vision deferred due to memory pressure"
         );
-        let gpu_layers = thermal_gpu_layers(helper, model.gpu_layers, cancel)?;
+        let gpu_layers = thermal_gpu_layers(helper, policy, model.gpu_layers, cancel)?;
         let binding = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = binding.local_addr()?.port();
         let host = format!("localhost:{port}");
@@ -283,11 +315,16 @@ impl Server {
             peak_bytes: 0,
             app_and_server_peak_bytes: 0,
             startup_ms: 0,
+            thermal_helper: helper.into(),
+            thermal_policy: policy.clone(),
+            configured_gpu_layers: model.gpu_layers,
+            requested_gpu_layers: gpu_layers,
         };
         let mut pressure_check = Instant::now();
         loop {
             server.check(cancel)?;
             if pressure_check.elapsed() >= Duration::from_secs(2) {
+                server.check_thermal(cancel)?;
                 ensure!(
                     memory_available(cancel)?,
                     "Local vision stopped due to memory pressure"
@@ -349,8 +386,18 @@ impl Server {
         Ok(())
     }
 
+    fn check_thermal(&self, cancel: &AtomicBool) -> Result<()> {
+        crate::thermal::check_active(
+            &self.thermal_helper,
+            &self.thermal_policy,
+            cancel,
+            self.configured_gpu_layers > 0 && self.requested_gpu_layers == 0,
+        )
+    }
+
     fn ask(&mut self, prompt: Value, cancel: &AtomicBool) -> Result<Value> {
         self.check(cancel)?;
+        self.check_thermal(cancel)?;
         let client = self.client.clone();
         let endpoint = format!("{}/v1/chat/completions", self.url);
         let key = self.key.clone();
@@ -374,6 +421,7 @@ impl Server {
         loop {
             self.check(cancel)?;
             if pressure_check.elapsed() >= Duration::from_secs(2) {
+                self.check_thermal(cancel)?;
                 ensure!(
                     memory_available(cancel)?,
                     "Local vision stopped due to memory pressure"
@@ -389,27 +437,18 @@ impl Server {
     }
 }
 
-fn thermal_gpu_layers(helper: &str, configured: u32, cancel: &AtomicBool) -> Result<u32> {
-    let state = crate::thermal::state(helper, cancel)?;
-    if !matches!(
-        state,
-        crate::thermal::State::Serious | crate::thermal::State::Critical
-    ) {
-        return Ok(configured);
-    }
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(10) {
-        safety::check_cancel(cancel)?;
-        thread::sleep(Duration::from_millis(500));
-        let state = crate::thermal::state(helper, cancel)?;
-        if !matches!(
-            state,
-            crate::thermal::State::Serious | crate::thermal::State::Critical
-        ) {
-            return Ok(configured);
-        }
-    }
-    Ok(0)
+fn thermal_gpu_layers(
+    helper: &str,
+    policy: &crate::thermal::Policy,
+    configured: u32,
+    cancel: &AtomicBool,
+) -> Result<u32> {
+    let decision = crate::thermal::dispatch(helper, policy, cancel, configured > 0, || {})?;
+    Ok(if decision == crate::thermal::Decision::CpuFallback {
+        0
+    } else {
+        configured
+    })
 }
 
 fn png_data(path: &Path) -> Result<String> {
@@ -429,6 +468,10 @@ pub struct Evaluation {
     pub answer: Answer,
     pub timestamps_ms: Vec<u64>,
     pub startup_ms: u128,
+    pub configured_gpu_layers: u32,
+    pub requested_gpu_layers: u32,
+    pub thermal_cpu_fallback: bool,
+    pub gpu_utilization_verified: bool,
     pub inference_ms: u128,
     pub peak_bytes: u64,
     pub app_and_server_peak_bytes: u64,
@@ -484,6 +527,10 @@ fn measure(
         answer: parse(&response, timestamps)?,
         timestamps_ms: timestamps.into(),
         startup_ms: server.startup_ms,
+        configured_gpu_layers: server.configured_gpu_layers,
+        requested_gpu_layers: server.requested_gpu_layers,
+        thermal_cpu_fallback: server.configured_gpu_layers > 0 && server.requested_gpu_layers == 0,
+        gpu_utilization_verified: false,
         inference_ms: start.elapsed().as_millis(),
         peak_bytes: server.peak_bytes,
         app_and_server_peak_bytes: server.app_and_server_peak_bytes,
@@ -493,13 +540,14 @@ fn measure(
 pub fn evaluate(
     model: &LocalModel,
     helper: &str,
+    policy: &crate::thermal::Policy,
     images: &[PathBuf],
     timestamps: &[u64],
     contact_sheet: bool,
     cancel: &AtomicBool,
 ) -> Result<Evaluation> {
     let prompt = request(images, timestamps, contact_sheet)?;
-    let mut server = Server::start(model, helper, cancel)?;
+    let mut server = Server::start(model, helper, policy, cancel)?;
     measure(&mut server, &prompt, timestamps, cancel)
 }
 
@@ -512,6 +560,7 @@ pub struct Benchmark {
 pub fn benchmark(
     model: &LocalModel,
     helper: &str,
+    policy: &crate::thermal::Policy,
     images: &[PathBuf],
     timestamps: &[u64],
     contact_sheet: bool,
@@ -524,14 +573,28 @@ pub fn benchmark(
         warm: vec![],
     };
     for run in 0..3 {
-        let mut server = Server::start(model, helper, cancel)?;
+        let mut server = Server::start(model, helper, policy, cancel)?;
         results
             .cold
             .push(measure(&mut server, &prompt, timestamps, cancel)?);
         completed();
         if run == 2 {
+            ensure!(
+                matches!(
+                    crate::thermal::state(helper, cancel)?,
+                    crate::thermal::State::Nominal | crate::thermal::State::Fair
+                ),
+                "Warm benchmark deferred under thermal pressure; retry when cool"
+            );
             measure(&mut server, &prompt, timestamps, cancel)?;
             for _ in 0..3 {
+                ensure!(
+                    matches!(
+                        crate::thermal::state(helper, cancel)?,
+                        crate::thermal::State::Nominal | crate::thermal::State::Fair
+                    ),
+                    "Warm benchmark deferred under thermal pressure; retry when cool"
+                );
                 results
                     .warm
                     .push(measure(&mut server, &prompt, timestamps, cancel)?);

@@ -299,6 +299,7 @@ mod tests {
     #[test]
     fn combines_filters_and_excludes_unknown_metadata_from_ranges() {
         let mut media = Media {
+            kind: crate::webdav::MediaKind::Video,
             relative: "Camera Roll/2026/20261128_230828000_iOS.MP4".into(),
             bytes: Some(2 * 1_048_576),
             url: String::new(),
@@ -330,6 +331,7 @@ mod tests {
     #[test]
     fn totals_known_source_bytes_without_treating_missing_sizes_as_zero_files() {
         let mut first = Media {
+            kind: crate::webdav::MediaKind::Video,
             relative: "a.mp4".into(),
             bytes: Some(u64::MAX),
             url: String::new(),

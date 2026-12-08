@@ -1,3 +1,16 @@
+> **Round 5 development checkpoint (2026-12-04):** Per-revision OCR intervals, immutable forecast/observed receipts, retained-byte aggregation, identity fault latching and opt-in selected-frame PNG encoding added in source. Portable transport and scoring tests passed; Rust and macOS checks blocked. All five priority gates remain open. See [current audit](DEVELOPMENT_ROUND5_AUDIT.md) and [Codex continuation prompt](CODEX_MAC_NEXT.md). Earlier results below are historical; acceptance requirements remain unchanged.
+
+> **2026-12-04 round 4:** Cancellation-aware WebDAV transport and per-attempt retained-storage observations implemented in source; new Rust tests not run. No priority release gate accepted. See [round 4 audit](DEVELOPMENT_ROUND4_AUDIT.md) and current `TEST_RESULTS.txt`. Previous results below are historical.
+
+> **2026-12-04 continuation checkpoint (not a release):** Subsequent source edits add partial storage write guards, an optional per-artifact cap, expanded forecasts, thermal dispatch checkpoints and experimental FFmpeg screenshot-file OCR/retention. Independent portable tests passed; Rust compilation and native macOS verification remain blocked. None of the five priority release gates is accepted. See the [continuation audit](DEVELOPMENT_CONTINUATION_AUDIT.md) and root `TEST_RESULTS.txt` for current status. Historical descriptions/results below are retained; acceptance requirements remain in force. Do not enable unattended processing.
+
+# Next development session
+
+> **2026-12-04 development status (unverified):** Partial source handoff: Rust toolchain and macOS runtime absent in this session; follow the current audit for tests, safety hold and next development steps. [Current implementation audit](IMPLEMENTATION_AUDIT_2026-12-04.md).
+
+
+Read [PRIORITY_HANDOFF.md](PRIORITY_HANDOFF.md) for prioritized missing features and acceptance tests. The installation instructions below remain applicable to the existing code; proposed features are not shipped by this documentation change.
+
 # Media Label v0.4.4 — build, install and run on macOS
 
 This is a full source checkout, not a compiled installer. Build once on your Mac,
@@ -276,7 +289,8 @@ for daily use. Do not delete external models or runtime libraries. Your config,
 Keychain credential and selected output folder are outside the app bundle and
 should be retained when upgrading.
 
-The build is for personal local use, not a signed/notarized public distribution.
+The build seals the bundle with an ad hoc signature for personal local use.
+Public distribution requires a Developer ID signature and notarization.
 Do not disable Gatekeeper or remove quarantine recursively. Inspect the source and
 use a trusted locally built copy; for distribution, use the existing signing
 script with a valid Developer ID and notarization profile. The current build
@@ -287,9 +301,12 @@ script does not perform Developer ID signing automatically.
 1. Open **Options** and inspect startup diagnostics; refresh them after changing
    tool paths. Verify the WebDAV connection, output permissions, native helper and
    only the optional model/runtime components you plan to use.
-2. Open **Stages** and **Refresh Library**. Select a single known video; no selection
-   can mean processing all discovered videos. Avoid **Run all** on a large library
-   until the single-video test succeeds.
+2. Open **Stages** and **Refresh Library**. Select a single known video.
+   Use **Estimate storage** on up to 32 selected videos to read bounded duration
+   metadata without processing or creating source cache files. Weak or absent
+   revisions and unsupported container layouts may leave estimates unknown.
+   WAV payload and OCR slots are estimates; total output and scratch need a pilot.
+   With no selection, Run requires explicit confirmation for the entire library.
 3. Choose **Extract WAV** and **Transcribe**, or opt into **Include required WAV**.
    Verify the WAV and original Whisper TXT/SRT locally. Silent clips cannot be
    transcribed; independent visual stages may still run.
@@ -327,7 +344,10 @@ in `target/prod` does not automatically update the installed copy.
   `target/swift-module-cache` folder to a backup location and rebuild. Do not
   remove saved artifacts or configuration.
 - **Missing model or worker libraries:** verify absolute paths and keep the local
-  whisper.cpp build. `otool -L` on the bundled worker can identify dylib paths.
+  whisper.cpp build. `otool -L` and `otool -l` on the bundled worker show loaded
+  libraries and search paths. A library built for a newer macOS can fail even
+  when the application deployment target is older. Build the dependency for the
+  oldest macOS you support. FFmpeg and FFprobe are external tools.
 - **App fails from Finder but works from Terminal:** check the Finder config path,
   absolute executable/model paths, and Keychain permissions. Use the command below
   to see startup output without changing the bundle:
@@ -349,3 +369,6 @@ From the checkout on macOS, run `cargo test --locked` and the native checks in
 accuracy, performance, and runtime verification. Test the actual installed bundle,
 not just the debug executable. A successful ZIP or shell syntax check is not proof
 that the full application builds or runs.
+
+
+**Next implementation (proposed, not current behavior):** see [Video/Image OCR and tagging design](VIDEO_IMAGE_OCR_AND_TAGGING.md) for the authoritative configurable frame extraction, tag-first workflow, UI order, and file modification map. See the priority handoff for storage and thermal gates.

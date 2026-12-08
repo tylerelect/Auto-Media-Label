@@ -141,6 +141,8 @@ impl Evidence {
         match self.source.as_str() {
             "ocr" => Scope::Ocr.label(),
             "ocr_alt" => "On-screen text — alternative reading",
+            "ocr_image" => "Still-image text",
+            "ocr_image_alt" => "Still-image text — alternative reading",
             "ocr_legacy" => "On-screen text — legacy Apple Vision",
             "speech" => Scope::Speech.label(),
             "sound" => Scope::Sound.label(),
@@ -183,6 +185,16 @@ fn audio_origin_ms(meta: &serde_json::Value) -> Option<u64> {
 }
 fn inputs<'a>(root: &Path, m: &'a Media, cancel: &AtomicBool) -> Result<Inputs<'a>> {
     let ocr = pipeline::latest(root, m, Stage::Ocr, None, None, cancel)?;
+    if m.is_still() {
+        return Ok(Inputs {
+            media: m,
+            ocr,
+            legacy_ocr: None,
+            speech: None,
+            sound: None,
+            audio: None,
+        });
+    }
     let legacy_ocr = if ocr.is_none() {
         ocr::latest_legacy(root, m, cancel)?
     } else {
@@ -228,7 +240,11 @@ fn content_db(
         progress(n + 1, media.len());
     }
     let fingerprint = safety::hash_bytes(&serde_json::to_vec(&(
-        "content-index-v4",
+        if media.iter().any(Media::is_still) {
+            "content-index-v5-images"
+        } else {
+            "content-index-v4"
+        },
         sources
             .iter()
             .map(|i| {
@@ -267,8 +283,23 @@ fn content_db(
     let dir = safety::new_run(root, "content-index", "snapshots")?;
     // new_run nests by key; reuse scans this same directory below.
     let db = dir.join("index.sqlite");
+    let _reservation = safety::reserve_external(&[db.as_path()])?;
     safety::create_new(&db)?;
     let mut connection = Connection::open(&db)?;
+    connection.execute_batch("PRAGMA journal_mode=MEMORY; PRAGMA temp_store=MEMORY;")?;
+    if let Some(cap) = safety::artifact_cap(&[db.as_path()])? {
+        let page_size: u64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        ensure!(
+            page_size > 0 && cap >= page_size,
+            "Artifact cap below one SQLite page"
+        );
+        let pages = (cap / page_size).min(4_294_967_294);
+        let effective: u64 =
+            connection.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |row| {
+                row.get(0)
+            })?;
+        ensure!(effective <= pages, "SQLite page cap could not be enforced");
+    }
     connection.execute_batch("PRAGMA journal_mode=MEMORY; PRAGMA synchronous=FULL; CREATE TABLE evidence(key TEXT NOT NULL, filename TEXT NOT NULL, source TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, requested_start INTEGER, requested_end INTEGER, text TEXT NOT NULL, folded TEXT NOT NULL, time_basis TEXT NOT NULL); CREATE INDEX by_media ON evidence(key,start);")?;
     let transaction = connection.transaction()?;
     {
@@ -276,6 +307,7 @@ fn content_db(
             transaction.prepare("INSERT INTO evidence VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?;
         for (n, i) in sources.iter().enumerate() {
             safety::check_cancel(cancel)?;
+            safety::check_output_path(&db, None)?;
             // Only the derived index is shifted; original Whisper/SoundAnalysis
             // artifacts retain their WAV-relative times and checksums.
             let audio_origin = i
@@ -298,6 +330,7 @@ fn content_db(
                         None => (0, "audio_relative"),
                     },
                     "ocr" | "ocr_alt" => (0, "video_sample"),
+                    "ocr_image" | "ocr_image_alt" => (0, "image"),
                     "ocr_legacy" => (0, "legacy_sample"),
                     _ => (0, "none"),
                 };
@@ -321,34 +354,45 @@ fn content_db(
             };
             add("filename", 0, 0, None, &i.media.relative)?;
             if let Some(s) = &i.ocr {
-                ocr::intervals(s, cancel, |v| {
-                    add(
-                        "ocr",
-                        v.first_observed_ms,
-                        v.last_observed_ms,
-                        Some((v.first_requested_ms, v.last_requested_ms)),
-                        &v.text,
-                    )
-                })?;
-                ocr::samples(s, cancel, |v| {
-                    if let Some(t) = v.timestamp_ms {
-                        let mut seen = std::collections::HashSet::new();
-                        for line in &v.text {
-                            for alt in &line.alternatives {
-                                if alt.label != line.label && seen.insert(alt.label.as_str()) {
-                                    add(
-                                        "ocr_alt",
-                                        t,
-                                        t,
-                                        Some((v.requested_ms, v.requested_ms)),
-                                        &alt.label,
-                                    )?;
-                                }
+                if i.media.is_still() {
+                    for line in crate::still_ocr::read(s)?.text {
+                        add("ocr_image", 0, 0, None, &line.label)?;
+                        for alt in line.alternatives {
+                            if alt.label != line.label {
+                                add("ocr_image_alt", 0, 0, None, &alt.label)?;
                             }
                         }
                     }
-                    Ok(())
-                })?;
+                } else {
+                    ocr::intervals(s, cancel, |v| {
+                        add(
+                            "ocr",
+                            v.first_observed_ms,
+                            v.last_observed_ms,
+                            Some((v.first_requested_ms, v.last_requested_ms)),
+                            &v.text,
+                        )
+                    })?;
+                    ocr::samples(s, cancel, |v| {
+                        if let Some(t) = v.timestamp_ms {
+                            let mut seen = std::collections::HashSet::new();
+                            for line in &v.text {
+                                for alt in &line.alternatives {
+                                    if alt.label != line.label && seen.insert(alt.label.as_str()) {
+                                        add(
+                                            "ocr_alt",
+                                            t,
+                                            t,
+                                            Some((v.requested_ms, v.requested_ms)),
+                                            &alt.label,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
             }
             if let Some(s) = &i.legacy_ocr {
                 ocr::legacy_samples(s, cancel, |sample| {
@@ -402,8 +446,16 @@ fn content_db(
             progress(n + 1, sources.len());
         }
     }
+    safety::check_output_path(&db, None)?;
     transaction.commit()?;
     drop(connection);
+    safety::check_output_path(&db, None)?;
+    if let Some(cap) = safety::artifact_cap(&[db.as_path()])? {
+        ensure!(
+            safety::open_artifact(&db)?.metadata()?.len() <= cap,
+            "SQLite artifact exceeds configured limit"
+        );
+    }
     safety::check_cancel(cancel)?;
     let sha256 = safety::hash_artifact(&db, cancel)?;
     safety::check_cancel(cancel)?;
@@ -438,7 +490,7 @@ pub fn search_evidence(
     let key = key.unwrap_or("");
     let scope = scope.key();
     let anchor = anchor.unwrap_or(0);
-    let filter="WHERE (?1='' OR source=?1 OR (?1='ocr' AND source IN ('ocr_alt','ocr_legacy'))) AND instr(folded,?2)>0 AND (?3='' OR (key=?3 AND source!='filename')) AND (end>=?4 OR requested_end>=?4 OR time_basis='audio_relative') AND (source!='ocr_alt' OR ?2!='') AND ((source IN ('ocr','ocr_alt','ocr_legacy') AND ?5) OR (source='speech' AND ?6) OR (source='sound' AND ?7) OR source='filename')";
+    let filter="WHERE (?1='' OR source=?1 OR (?1='ocr' AND source IN ('ocr_alt','ocr_legacy','ocr_image','ocr_image_alt'))) AND instr(folded,?2)>0 AND (?3='' OR (key=?3 AND source!='filename')) AND (end>=?4 OR requested_end>=?4 OR time_basis='audio_relative') AND (source NOT IN ('ocr_alt','ocr_image_alt') OR ?2!='') AND ((source IN ('ocr','ocr_alt','ocr_legacy','ocr_image','ocr_image_alt') AND ?5) OR (source='speech' AND ?6) OR (source='sound' AND ?7) OR source='filename')";
     // SQLite instr treats an empty needle as a match; underscores and percent are literal.
     let count: u64 = db.query_row(
         &format!("SELECT count(*) FROM evidence {filter}"),

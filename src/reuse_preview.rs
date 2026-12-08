@@ -43,6 +43,7 @@ pub struct Profiles {
     speech: OnceLock<Result<String, String>>,
     vision: OnceLock<Result<vision::VisionProfile, String>>,
     ocr: OnceLock<Result<ocr::ToolProfile, String>>,
+    still: OnceLock<Result<crate::still_ocr::Profile, String>>,
 }
 fn check<T>(result: &Result<T, String>) -> Result<&T> {
     result.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
@@ -132,6 +133,66 @@ fn evaluate_inner(
     status_only: bool,
 ) -> Result<Preview> {
     safety::check_cancel(cancel)?;
+    if m.is_still() {
+        let saved = pipeline::latest(root, m, Stage::Ocr, None, None, cancel)?;
+        let mut preview = Preview {
+            stages: vec![],
+            cache: None,
+            scratch: vec![],
+        };
+        for &stage in plan {
+            if stage != Stage::Ocr {
+                preview.stages.push((
+                    stage,
+                    None,
+                    Decision::Blocked("Not applicable to a still image".into()),
+                ));
+                continue;
+            }
+            let decision = if c.direct_stream {
+                Decision::Blocked("Still OCR needs mounted input or explicit cache mode".into())
+            } else if m
+                .bytes
+                .is_some_and(|n| n == 0 || n > webdav::MAX_STILL_BYTES)
+            {
+                Decision::Blocked("Unsupported still-image size".into())
+            } else if force || saved.is_none() {
+                Decision::New("No reusable image result requested")
+            } else {
+                match (|| -> Result<Decision> {
+                    let profile = check(
+                        profiles
+                            .still
+                            .get_or_init(|| capture(crate::still_ocr::Profile::read(c, cancel))),
+                    )?;
+                    let src = source(c, root, m, cancel)?;
+                    preview.cache = src.cache;
+                    Ok(match src.hash {
+                        Some(hash) => compare(
+                            saved.as_ref(),
+                            &profile.fingerprint(c, m, &hash)?,
+                            false,
+                            m.reliable || !c.mounted_source.is_empty(),
+                        ),
+                        None => Decision::Conditional(
+                            "Source bytes must be verified at execution".into(),
+                        ),
+                    })
+                })() {
+                    Ok(d) => d,
+                    Err(e) => Decision::Blocked(format!("{e:#}")),
+                }
+            };
+            if !status_only {
+                preview.scratch.push((
+                    stage,
+                    crate::inventory::extra_files(root, m, stage, saved.as_ref(), cancel)?,
+                ));
+            }
+            preview.stages.push((stage, saved.clone(), decision));
+        }
+        return Ok(preview);
+    }
     let audio = pipeline::latest(root, m, Stage::Audio, None, None, cancel)?;
     let vision = pipeline::latest(root, m, Stage::Vision, None, None, cancel)?;
     let speech = if let Some(a) = &audio {

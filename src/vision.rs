@@ -139,7 +139,7 @@ pub fn analyze(
 ) -> Result<Saved> {
     let started = Instant::now();
     safety::free(root, c.min_free_gib, 0)?;
-    dav.verify(media)?;
+    dav.verify(media, cancel)?;
     ensure!(
         !c.direct_stream
             || (c.mounted_source.is_empty()
@@ -243,6 +243,10 @@ pub fn analyze(
         &[0.05, 0.23, 0.41, 0.59, 0.77, 0.95]
     };
     for (index, fraction) in fractions.iter().enumerate() {
+        crate::thermal::dispatch(&c.native_helper, &c.thermal_policy, cancel, false, || {
+            progress(0.30, "Paused: thermal pressure or monitor unavailable")
+        })?;
+        safety::free(root, c.min_free_gib, 0)?;
         progress(0.30 + index as f32 * 0.08, "Extracting sample frames");
         let requested = duration * fraction;
         let name = format!("frame-{}.png", index + 1);
@@ -293,11 +297,13 @@ pub fn analyze(
             outputs: &[&path],
             bridge_port,
         }
-        .run(
+        .run_guarded(
             &c.ffmpeg,
             &args.into_iter().map(str::to_owned).collect::<Vec<_>>(),
             cancel,
             Duration::from_secs(45),
+            |_| {},
+            || crate::thermal::check_active(&c.native_helper, &c.thermal_policy, cancel, false),
         )?;
         if let Some(bridge) = &bridge {
             bridge.check()?;
@@ -342,12 +348,18 @@ pub fn analyze(
     ensure!(!frames.is_empty(), "No video frames could be sampled");
     let decode_ms = decoding.elapsed().as_millis();
     progress(0.8, "Analyzing sample frames with Apple Vision");
+    crate::thermal::dispatch(&c.native_helper, &c.thermal_policy, cancel, false, || {
+        progress(0.8, "Paused: thermal pressure or monitor unavailable")
+    })?;
+    safety::free(root, c.min_free_gib, 0)?;
     let native_started = Instant::now();
-    let output = MediaSandbox::default().run(
+    let output = MediaSandbox::default().run_guarded(
         &c.native_helper,
         &arguments,
         cancel,
         Duration::from_secs(180),
+        |_| {},
+        || crate::thermal::check_active(&c.native_helper, &c.thermal_policy, cancel, false),
     )?;
     safety::write_new(&run.join("vision.stdout"), output.stdout.as_bytes())?;
     let report: Report =
@@ -374,6 +386,7 @@ pub fn analyze(
                 let evaluation = vlm::evaluate(
                     &model,
                     &c.native_helper,
+                    &c.thermal_policy,
                     &images,
                     &timestamps,
                     c.vision_model.contact_sheet,
@@ -399,6 +412,7 @@ pub fn analyze(
                         "contact_sheet":c.vision_model.contact_sheet,"result":result});
                     local_status = "complete";
                 }
+                Err(error) if error.is::<crate::thermal::Interrupted>() => return Err(error),
                 Err(error) => {
                     local_status = "failed";
                     local_detail = serde_json::json!({"error":error.to_string()});
@@ -438,7 +452,7 @@ pub fn analyze(
         safety::executable_hash(&c.native_helper, cancel)? == helper_hash,
         "Native helper changed during vision analysis"
     );
-    dav.verify(media)?;
+    dav.verify(media, cancel)?;
     safety::check_cancel(cancel)?;
     safety::json_new(
         &run.join("vision.json"),
@@ -788,6 +802,7 @@ pub fn benchmark(
         let results_for_mode = vlm::benchmark(
             &model,
             &c.native_helper,
+            &c.thermal_policy,
             &images,
             &timestamps,
             contact_sheet,

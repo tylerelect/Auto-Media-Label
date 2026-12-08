@@ -6,6 +6,8 @@ use_internet_keychain = false
 allow_http = false
 mounted_source = ""
 direct_stream = false
+# Opt in to still-image discovery; rescan after changing.
+discover_still_images = false
 output = ""
 # Set true for a Finder-mounted NAS share (e.g. /Volumes/MediaExports/Media Label).
 output_require_smb = false
@@ -16,6 +18,11 @@ ffprobe = "ffprobe"
 native_helper = "native/diagnostics"
 fixture = "fixtures/silence.wav"
 min_free_gib = 5
+# Optional logical cap per newly written artifact; 0 preserves prior behavior.
+max_artifact_mib = 0
+# Cumulative guarded logical writes and reserved child ceilings per job (0 = disabled).
+# Requires max_artifact_mib > 0 and <= max_job_mib.
+max_job_mib = 0
 auto_scan = false
 scan_minutes = 15
 auto_audio = false
@@ -28,6 +35,13 @@ auto_vision = false
 auto_ocr = false
 # Accurate OCR runs both literal and language-corrected recognition when enabled.
 ocr_language_correction = true
+# OCR slot interval, 100–60000 ms.
+sample_interval_ms = 1000
+# Experimental file OCR: FFmpeg PNG stream, original PTS sidecar, Vision file worker.
+ocr_file_extraction = false
+# Optional persistent PNG encoder for selected frames only. Requires file extraction.
+ocr_selected_png_encoding = false
+ocr_keep_screenshots = false
 sf_source_folder = ""
 non_sf_source_folder = ""
 ollama_model = ""
@@ -92,3 +106,10 @@ suppress_regex = ""
 grammar = ""
 grammar_rule = ""
 grammar_penalty = 100.0
+
+[thermal_policy]
+# Serious cooldown and Nominal/Fair recovery dwell, each 10–300 seconds.
+# Critical or unavailable telemetry always holds new processing.
+allow_cpu_fallback = true
+serious_seconds = 10
+recovery_seconds = 10

@@ -109,6 +109,7 @@ private struct OCRSample: Encodable {
 private struct OCRProfile: Encodable {
     let duration_ms: Double
     let expected_samples: Int64
+    let sample_interval_ms: Int64
     let revision: Int
     let os_version: String
     let decoder: String
@@ -183,15 +184,13 @@ private func pixelDigest(_ pixel: CVPixelBuffer) -> SHA256.Digest? {
     return hash.finalize()
 }
 private enum VideoOCRError: Error { case unsupportedVideo, invalidTiming, decodeFailed }
-private func recognizeVideo(_ path: String, correction: Bool) throws {
+private func recognizeVideo(_ path: String, correction: Bool, interval: Int64) throws {
     let asset = AVURLAsset(url: URL(fileURLWithPath: path), options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
     guard let track = asset.tracks(withMediaType: .video).first else { throw VideoOCRError.unsupportedVideo }
-    let duration = CMTimeGetSeconds(asset.duration)
-    guard duration.isFinite, duration > 0, duration <= 31_536_000 else { throw VideoOCRError.invalidTiming }
-    let count = Int64(ceil((duration * 1000) / 1000))
+    // The video timeline ends with the video track, even when audio runs longer.
+    let trackEnd = CMTimeRangeGetEnd(track.timeRange)
     // Track metadata is constant for this reader; never reload it per sample.
     let transform = track.preferredTransform
-    let trackEnd = CMTimeRangeGetEnd(track.timeRange)
     let reader = try AVAssetReader(asset: asset)
     let output = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
     output.alwaysCopiesSampleData = false
@@ -200,8 +199,6 @@ private func recognizeVideo(_ path: String, correction: Bool) throws {
     guard reader.startReading() else { throw reader.error ?? VideoOCRError.decodeFailed }
     let request = ocrRequest()
     let corrected = correction ? ocrRequest(corrected: true) : nil
-    try emit(OCRProfile(duration_ms: duration * 1000, expected_samples: count, revision: request.revision,
-                        os_version: ProcessInfo.processInfo.operatingSystemVersionString, decoder: "avfoundation"))
     var current: CMSampleBuffer? = nil
     var decodeTime = 0.0
     var recognitionTime = 0.0
@@ -212,6 +209,16 @@ private func recognizeVideo(_ path: String, correction: Bool) throws {
         return frame
     }
     var next = readFrame()
+    guard let firstPTS = next.map({ CMSampleBufferGetPresentationTimeStamp($0) }), firstPTS.isNumeric else {
+        throw VideoOCRError.invalidTiming
+    }
+    let origin = track.segments.first(where: { !$0.isEmpty })
+        .flatMap { $0.timeMapping.target.start.isNumeric ? $0.timeMapping.target.start : nil } ?? firstPTS
+    let duration = CMTimeGetSeconds(trackEnd.isNumeric ? CMTimeSubtract(trackEnd, origin) : asset.duration)
+    guard duration.isFinite, duration > 0, duration <= 31_536_000 else { throw VideoOCRError.invalidTiming }
+    let count = Int64(ceil((duration * 1000) / Double(interval)))
+    try emit(OCRProfile(duration_ms: duration * 1000, expected_samples: count, sample_interval_ms: interval, revision: request.revision,
+                        os_version: ProcessInfo.processInfo.operatingSystemVersionString, decoder: "avfoundation"))
     var frameId: Int64 = -1
     var cachedId: Int64 = -2
     var cached: [OCRLine] = []
@@ -219,7 +226,8 @@ private func recognizeVideo(_ path: String, correction: Bool) throws {
     var lastPTS: CMTime? = nil
     for slot in 0..<count {
         try autoreleasepool {
-            let target = CMTime(value: slot, timescale: 1)
+            let relativeTarget = CMTime(value: slot * interval, timescale: 1000)
+            let target = CMTimeAdd(origin, relativeTarget)
             while let frame = next {
                 let pts = CMSampleBufferGetPresentationTimeStamp(frame)
                 guard pts.isNumeric, lastPTS.map({ CMTimeCompare(pts, $0) >= 0 }) ?? true else { throw VideoOCRError.invalidTiming }
@@ -245,7 +253,8 @@ private func recognizeVideo(_ path: String, correction: Bool) throws {
             }
             if usable, let frame = current, let pixel = CMSampleBufferGetImageBuffer(frame) {
                 let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(frame))
-                guard pts.isFinite, pts >= 0 else { throw VideoOCRError.invalidTiming }
+                let relativePTS = CMTimeGetSeconds(CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(frame), origin))
+                guard pts.isFinite, relativePTS.isFinite, relativePTS >= 0 else { throw VideoOCRError.invalidTiming }
                 if frameId != cachedId {
                     let digest = pixelDigest(pixel)
                     if digest == nil || digest != cachedDigest {
@@ -266,9 +275,9 @@ private func recognizeVideo(_ path: String, correction: Bool) throws {
                     cachedDigest = digest
                     cachedId = frameId
                 }
-                try emit(OCRSample(requested_ms: slot * 1000, timestamp_ms: Int64((pts * 1000).rounded()), frame_id: frameId, status: "ok", text: cached))
+                try emit(OCRSample(requested_ms: slot * interval, timestamp_ms: Int64((relativePTS * 1000).rounded()), frame_id: frameId, status: "ok", text: cached))
             } else {
-                try emit(OCRSample(requested_ms: slot * 1000, timestamp_ms: nil, frame_id: nil, status: "missing", text: []))
+                try emit(OCRSample(requested_ms: slot * interval, timestamp_ms: nil, frame_id: nil, status: "missing", text: []))
             }
         }
     }
@@ -285,10 +294,35 @@ private struct OCRCompletion: Encodable {
     let recognition_ms: Double
 }
 private func recognizeOCRImage(_ path: String, correction: Bool) throws {
-    guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
-          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw VideoOCRError.unsupportedVideo }
-    let request = ocrRequest()
-    try emit(recognizeBoth(VNImageRequestHandler(cgImage: image, options: [:]), request, correction ? ocrRequest(corrected: true) : nil))
+    try emit(recognizeFile(path, ocrRequest(), correction ? ocrRequest(corrected: true) : nil))
+}
+private func recognizeFile(_ path: String, _ raw: VNRecognizeTextRequest,
+                           _ corrected: VNRecognizeTextRequest?) throws -> [OCRLine] {
+    let url = URL(fileURLWithPath: path)
+    let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+    guard values.isRegularFile == true, let size = values.fileSize, size > 0, size <= 128 * 1024 * 1024,
+          let source = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(source) == 1,
+          let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+          let width = props[kCGImagePropertyPixelWidth as String] as? Int,
+          let height = props[kCGImagePropertyPixelHeight as String] as? Int else { throw VideoOCRError.unsupportedVideo }
+    _ = try rawFrameSize(width, height)
+    guard let type = CGImageSourceGetType(source),
+          ["public.png", "public.jpeg", "public.heic", "public.heif", "public.tiff", "org.webmproject.webp", "public.webp"].contains(type as String),
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+          image.width == width, image.height == height else { throw VideoOCRError.decodeFailed }
+    let orientation = CGImagePropertyOrientation(rawValue: props[kCGImagePropertyOrientation as String] as? UInt32 ?? 1) ?? .up
+    return try recognizeBoth(VNImageRequestHandler(cgImage: image, orientation: orientation, options: [:]), raw, corrected)
+}
+private func recognizeOCRFileStream(correction: Bool) throws {
+    let raw = ocrRequest()
+    let corrected = correction ? ocrRequest(corrected: true) : nil
+    while let line = readLine() {
+        try autoreleasepool {
+            guard line.utf8.count <= 64 * 1024 else { throw VideoOCRError.decodeFailed }
+            let path = try JSONDecoder().decode(String.self, from: Data(line.utf8))
+            try emit(recognizeFile(path, raw, corrected))
+        }
+    }
 }
 
 // FFmpeg fallback supplies exactly one original-resolution BGRA frame via stdin.
@@ -390,16 +424,21 @@ case "sound", "analyze":
     } catch { fail("SoundAnalysis: \(error)") }
 case "ocr-profile":
     let request = ocrRequest()
-    do { try emit(["revision": request.revision, "raw_frame_protocol": 2]) } catch { fail("OCR: \(error)") }
+    do { try emit(["revision": request.revision, "raw_frame_protocol": 2, "image_file_protocol": 1, "still_image_validation": 1]) } catch { fail("OCR: \(error)") }
 case "video-ocr":
-    guard args.count == 3, ["raw", "corrected"].contains(args[2]) else { fail("video-ocr requires a local video and raw/corrected mode") }
-    do { try recognizeVideo(args[1], correction: args[2] == "corrected") } catch { fail("Video OCR: \(error)") }
+    guard (3...4).contains(args.count), ["raw", "corrected"].contains(args[2]),
+          let interval = Int64(args.count == 4 ? args[3] : "1000"), (100...60000).contains(interval)
+    else { fail("video-ocr requires a local video, raw/corrected mode and optional interval (100–60000 ms)") }
+    do { try recognizeVideo(args[1], correction: args[2] == "corrected", interval: interval) } catch { fail("Video OCR: \(error)") }
 case "ocr-raw-stream":
     guard args.count == 2, ["raw", "corrected"].contains(args[1]) else { fail("ocr-raw-stream requires raw/corrected mode") }
     do { try recognizeRawOCRStream(correction: args[1] == "corrected") } catch { fail("Raw video OCR: \(error)") }
 case "ocr-raw":
     guard args.count == 4, let width = Int(args[1]), let height = Int(args[2]), ["raw", "corrected"].contains(args[3]) else { fail("ocr-raw requires width height raw/corrected") }
     do { try recognizeRawOCRImage(width, height, correction: args[3] == "corrected") } catch { fail("Raw image OCR: \(error)") }
+case "ocr-image-stream":
+    guard args.count == 2, ["raw", "corrected"].contains(args[1]) else { fail("ocr-image-stream requires raw/corrected mode") }
+    do { try recognizeOCRFileStream(correction: args[1] == "corrected") } catch { fail("File OCR stream: \(error)") }
 case "ocr-image":
     guard args.count == 3, ["raw", "corrected"].contains(args[2]) else { fail("ocr-image requires a local image and raw/corrected mode") }
     do { try recognizeOCRImage(args[1], correction: args[2] == "corrected") } catch { fail("Image OCR: \(error)") }

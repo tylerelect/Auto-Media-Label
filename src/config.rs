@@ -1,7 +1,18 @@
 //! Persisted settings and validation. Keep local tool/model paths explicit and never download models to satisfy missing settings.
 
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
 
 fn whisper_path(relative: &str) -> String {
     std::env::var_os("HOME")
@@ -25,14 +36,25 @@ pub struct Config {
     pub allow_http: bool,
     pub mounted_source: String,
     pub direct_stream: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub discover_still_images: bool,
     pub output: String,
     pub output_require_smb: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_identity: Option<crate::safety::OutputIdentity>,
     pub ffmpeg: String,
     pub ffprobe: String,
     pub whisper: String,
     pub native_helper: String,
     pub fixture: String,
+    #[serde(skip_serializing_if = "crate::thermal::Policy::is_default")]
+    pub thermal_policy: crate::thermal::Policy,
     pub min_free_gib: u64,
+    /// Optional maximum logical bytes per newly written artifact (0 = no cap).
+    pub max_artifact_mib: u64,
+    /// Cumulative logical write allowance per job; zero preserves legacy behavior.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub max_job_mib: u64,
     pub auto_scan: bool,
     pub scan_minutes: u64,
     pub auto_audio: bool,
@@ -45,6 +67,16 @@ pub struct Config {
     pub auto_vision: bool,
     pub auto_ocr: bool,
     pub ocr_language_correction: bool,
+    pub sample_interval_ms: u64,
+    /// Explicit, revision-scoped video overrides. Empty preserves legacy queue fingerprints.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub ocr_interval_overrides: BTreeMap<String, OcrIntervalOverride>,
+    pub ocr_file_extraction: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub ocr_selected_png_encoding: bool,
+    pub ocr_keep_screenshots: bool,
+    #[serde(skip_serializing_if = "crate::ocr_policy::is_default")]
+    pub ocr_rules: Vec<crate::ocr_policy::Rule>,
     pub vision_model: VisionModel,
     pub sf_source_folder: String,
     pub non_sf_source_folder: String,
@@ -67,14 +99,19 @@ impl Default for Config {
             allow_http: false,
             mounted_source: String::new(),
             direct_stream: false,
+            discover_still_images: false,
             output: String::new(),
             output_require_smb: false,
+            output_identity: None,
             ffmpeg: "ffmpeg".into(),
             ffprobe: "ffprobe".into(),
             whisper: whisper_path("build/bin/whisper-cli"),
             native_helper: "native/diagnostics".into(),
             fixture: "fixtures/silence.wav".into(),
+            thermal_policy: crate::thermal::Policy::default(),
             min_free_gib: 5,
+            max_artifact_mib: 0,
+            max_job_mib: 0,
             auto_scan: false,
             scan_minutes: 15,
             auto_audio: false,
@@ -87,6 +124,12 @@ impl Default for Config {
             auto_vision: false,
             auto_ocr: false,
             ocr_language_correction: true,
+            sample_interval_ms: 1000,
+            ocr_interval_overrides: BTreeMap::new(),
+            ocr_file_extraction: false,
+            ocr_selected_png_encoding: false,
+            ocr_keep_screenshots: false,
+            ocr_rules: crate::ocr_policy::defaults(),
             vision_model: VisionModel::default(),
             sf_source_folder: String::new(),
             non_sf_source_folder: String::new(),
@@ -99,6 +142,58 @@ impl Default for Config {
             api_originals_prefix: String::new(),
             whisper_settings: Whisper::default(),
         }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcrIntervalOverride {
+    pub revision: String,
+    pub interval_ms: u64,
+}
+impl Config {
+    pub fn ocr_interval(&self, media: &crate::webdav::Media) -> u64 {
+        if !media.is_still() {
+            if let Some(value) = self.ocr_interval_overrides.get(&media.key) {
+                if value.revision == media.revision {
+                    return value.interval_ms;
+                }
+            }
+        }
+        self.sample_interval_ms
+    }
+    pub fn set_ocr_interval(
+        &mut self,
+        media: &crate::webdav::Media,
+        interval: Option<u64>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!media.is_still(), "Still images have no sampling interval");
+        crate::safety::validate_media(media)?;
+        if let Some(interval_ms) = interval {
+            anyhow::ensure!(
+                (100..=60_000).contains(&interval_ms),
+                "OCR interval must be 100–60000 ms"
+            );
+            self.ocr_interval_overrides.insert(
+                media.key.clone(),
+                OcrIntervalOverride {
+                    revision: media.revision.clone(),
+                    interval_ms,
+                },
+            );
+        } else {
+            self.ocr_interval_overrides.remove(&media.key);
+        }
+        Ok(())
+    }
+    pub fn validate_ocr_intervals(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (100..=60_000).contains(&self.sample_interval_ms)
+                && self
+                    .ocr_interval_overrides
+                    .values()
+                    .all(|v| (100..=60_000).contains(&v.interval_ms)),
+            "OCR intervals must be 100–60000 ms"
+        );
+        Ok(())
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -139,6 +234,9 @@ impl SoundSettings {
 #[serde(default)]
 pub struct VisionModel {
     pub disabled: bool,
+    pub backend: String,
+    pub base_url: String,
+    pub model_id: String,
     pub server: String,
     pub weights: String,
     pub projector: String,
@@ -149,6 +247,9 @@ impl Default for VisionModel {
     fn default() -> Self {
         Self {
             disabled: false,
+            backend: "oMLX".into(),
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            model_id: String::new(),
             server: String::new(),
             weights: String::new(),
             projector: String::new(),
@@ -160,10 +261,11 @@ impl Default for VisionModel {
 impl VisionModel {
     pub fn configured(&self) -> bool {
         !self.disabled
-            && (!self.server.is_empty()
+            && (self.backend == "oMLX"
+                || (!self.server.is_empty()
                 || !self.weights.is_empty()
                 || !self.projector.is_empty()
-                || self.default_pair().is_some())
+                || self.default_pair().is_some()))
     }
 
     pub fn with_local_defaults(&self) -> Self {

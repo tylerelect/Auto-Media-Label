@@ -21,3 +21,7 @@ Desktop.ini
 
 # Local vision model weights and projectors
 /models/
+
+# Generated Python test caches
+__pycache__/
+/evidence

@@ -224,6 +224,7 @@ fn preview(path: &Path) -> Result<String> {
     Ok(String::from_utf8(buffer)?)
 }
 
+#[cfg(test)]
 pub fn export_music_transcript(
     root: &Path,
     m: &Media,
@@ -231,6 +232,14 @@ pub fn export_music_transcript(
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
     let _lock = safety::lock_root(root)?;
+    export_music_transcript_locked(root, m, id, cancel)
+}
+pub(crate) fn export_music_transcript_locked(
+    root: &Path,
+    m: &Media,
+    id: &str,
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
     let saved = current_classification(root, m, cancel)?;
     ensure!(
         saved.artifact.id == id,
@@ -282,7 +291,20 @@ pub fn save(
 ) -> Result<PathBuf> {
     save_category(root, m, id, None, labels, note, cancel)
 }
+#[cfg(test)]
 pub fn save_category(
+    root: &Path,
+    m: &Media,
+    id: &str,
+    category: Option<&str>,
+    labels: &str,
+    note: &str,
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
+    let _lock = safety::lock_root(root)?;
+    save_category_locked(root, m, id, category, labels, note, cancel)
+}
+pub(crate) fn save_category_locked(
     root: &Path,
     m: &Media,
     id: &str,
@@ -323,7 +345,18 @@ pub fn save_category(
     save_record(root, m, &record, cancel)
 }
 
+#[cfg(test)]
 pub fn reject(
+    root: &Path,
+    m: &Media,
+    id: &str,
+    note: &str,
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
+    let _lock = safety::lock_root(root)?;
+    reject_locked(root, m, id, note, cancel)
+}
+pub(crate) fn reject_locked(
     root: &Path,
     m: &Media,
     id: &str,
@@ -348,7 +381,6 @@ pub fn reject(
 }
 
 fn save_record(root: &Path, m: &Media, record: &Review, cancel: &AtomicBool) -> Result<PathBuf> {
-    let _lock = safety::lock_root(root)?;
     let current = current_classification(root, m, cancel)?;
     ensure!(
         current.artifact.id == record.classification_id,

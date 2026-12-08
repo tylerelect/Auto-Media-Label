@@ -68,6 +68,9 @@ for component in "$app/Contents/MacOS/"* "$app/Contents/Resources/native/"*; do
     lipo -verify_arch "$arch" "$component" || { printf 'Missing %s architecture: %s\n' "$arch" "$component" >&2; exit 1; }
 done
 plutil -lint "$app/Contents/Info.plist"
+# Seal resources for a local Finder launch. Distribution signing is separate.
+codesign --force --sign - "$app"
+codesign --verify --deep --strict "$app"
 
 printf 'macOS bundle: %s\n' "$app"
 printf 'Production build: %s\n' "$dist"

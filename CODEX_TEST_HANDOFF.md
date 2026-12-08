@@ -1,3 +1,19 @@
+> **Round 5 development checkpoint (2026-12-04):** Per-revision OCR intervals, immutable forecast/observed receipts, retained-byte aggregation, identity fault latching and opt-in selected-frame PNG encoding added in source. Portable transport and scoring tests passed; Rust and macOS checks blocked. All five priority gates remain open. See [current audit](docs/DEVELOPMENT_ROUND5_AUDIT.md) and [Codex continuation prompt](docs/CODEX_MAC_NEXT.md). Earlier results below are historical; acceptance requirements remain unchanged.
+
+> **2026-12-04 round 4:** Cancellation-aware WebDAV transport and per-attempt retained-storage observations implemented in source; new Rust tests not run. No priority release gate accepted. See [round 4 audit](docs/DEVELOPMENT_ROUND4_AUDIT.md) and current `TEST_RESULTS.txt`. Previous results below are historical.
+
+
+> **2026-12-04 round 3 development status:** See [current implementation audit](docs/DEVELOPMENT_ROUND3_AUDIT.md) and the current `TEST_RESULTS.txt` at the repository root. New cumulative logical write controls, saved output identity, opt-in still-image OCR, advisory OCR rules and configurable thermal dispatch are implemented in source but not Rust-compiled or native-verified. Earlier results below are historical. All detailed acceptance requirements remain in force; 0/5 priority release gates accepted.
+
+> **2026-12-04 continuation checkpoint (not a release):** Subsequent source edits add partial storage write guards, an optional per-artifact cap, expanded forecasts, thermal dispatch checkpoints and experimental FFmpeg screenshot-file OCR/retention. Independent portable tests passed; Rust compilation and native macOS verification remain blocked. None of the five priority release gates is accepted. See the [continuation audit](docs/DEVELOPMENT_CONTINUATION_AUDIT.md) and root `TEST_RESULTS.txt` for current status. Historical descriptions/results below are retained; acceptance requirements remain in force. Do not enable unattended processing.
+
+# Next-session priorities
+
+> **2026-12-04 development status (unverified):** This older handoff is historical. The current revision has not been Rust-compiled or tested on macOS. Run the acceptance sequence and fix regressions before production installation. [Current implementation audit](docs/IMPLEMENTATION_AUDIT_2026-12-04.md).
+
+
+Start with [docs/PRIORITY_HANDOFF.md](docs/PRIORITY_HANDOFF.md) and its three specifications; these supersede older status statements, not existing safety rules. Implement and test P0 before full-library processing.
+
 # v0.4.4 verification handoff
 
 Build with `cargo check --locked --all-targets` and run `cargo test --locked`, then opt-in native tests. Verify `legacy_ocr_is_searchable_and_corrupt_saved_results_are_not_complete`, `smb_required_rejects_local_test_root`, named presets, LM Studio discovery, Qwen mock flags/prompt and deferred-model behavior. On the Mac use a dedicated test SMB share outside originals; verify diagnostics, immutable writes, locks, refresh, disconnect and reconnection. Copy a test existing root and compare saved status and search. Check selected/mixed/all stage counts, no-audio N/A, force and filters. Keep all older test results labeled historical.
@@ -46,3 +62,6 @@ Work on an isolated copy or repo using synthetic media and a disposable output r
 ## Examples preview follow-up
 
 Read `docs/FUTURE_DEVELOPMENT.md`. Initial synthetic preview is in `src/examples.rs`; no automatic prerequisite expansion has been implemented. Verify native navigation, artifact paths, stage selection isolation and WAV prerequisite handling on macOS.
+
+
+**Next implementation (proposed, not current behavior):** see [Video/Image OCR and tagging design](docs/VIDEO_IMAGE_OCR_AND_TAGGING.md) for the authoritative configurable frame extraction, tag-first workflow, UI order, and file modification map. See the priority handoff for storage and thermal gates.

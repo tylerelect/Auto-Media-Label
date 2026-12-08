@@ -204,9 +204,9 @@ fn preview_with_api(
             m.relative
         )
     };
-    dav.verify(m)?;
+    dav.verify(m, cancel)?;
     let (sha1, sha256) = dav.original_hashes(m, cancel, |p| progress(p * 0.9))?;
-    dav.verify(m)?;
+    dav.verify(m, cancel)?;
     let audio = crate::pipeline::artifacts(root, m, crate::pipeline::Stage::Audio)?
         .pop()
         .context("No current audio lineage")?;

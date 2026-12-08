@@ -1,3 +1,10 @@
+# Current extension proposal
+
+> **2026-12-05 development status (unverified):** Native sampling now normalizes targets to the first video segment's timeline origin. Positive-offset MOV and sample intervals passed native fixtures. Variable-dimension video is currently rejected; integration test confirms failed OCR does not publish a validated artifact. [Current implementation audit](IMPLEMENTATION_AUDIT_2026-12-04.md).
+
+
+See [OCR_COMPLETION.md](OCR_COMPLETION.md) for optional retained screenshots per video, standalone image OCR, FFmpeg alternatives, storage and thermal integration. The existing in-memory OCR path remains unchanged. The verification notes below describe the earlier source revision; see [FINAL_AUDIT.md](FINAL_AUDIT.md) for newer Mac evidence.
+
 # Media Label — Text from Video (v0.4.3)
 
 ## Use
@@ -55,10 +62,13 @@ ORGANIZER_OCR_FIXTURES=/tmp/media-label-ocr-fixtures \
 cargo test --locked real_native_video_ocr -- --ignored --nocapture
 ```
 
-The fixture has ALPHA 100 during 0–2 and 4–6 s, ALPHA 101 during 2–3 s, blank at 3 s, FLASH at 3.2–3.5 s, overlapping spoken audio, and a synthesized chord. Native smoke tests check slots, actual timestamps and clear captions; Rust tests check separate intervals, candidate search, source separation, CSV safety, cache reuse, corruption, cancellation, and FFmpeg fallback. The synthetic chord is not guaranteed to receive a music classification; actual SoundAnalysis and Whisper inference need a provisioned Mac. Test live PhotoPrism read-only behavior, accessibility/focus/resize, unsupported codecs, long VFR files, nonzero/negative timestamp offsets, and cancellation during inference/indexing on that machine.
+The fixture has ALPHA 100 during 0–2 and 4–6 s, ALPHA 101 during 2–3 s, blank at 3 s, FLASH at 3.2–3.5 s, overlapping spoken audio, and a synthesized chord. Native smoke tests check slots, actual timestamps and clear captions; Rust tests check separate intervals, candidate search, source separation, CSV safety, cache reuse, corruption, cancellation, and FFmpeg fallback. Positive-offset MOV passed. Variable-dimension MKV fails closed and publishes no validated result; dynamic layouts are unsupported. Negative-offset native media, timestamp discontinuities, live PhotoPrism, accessibility/focus/resize, unsupported codecs, long VFR files, and cancellation during inference/indexing remain unverified. The synthetic chord is not guaranteed to receive a music classification; actual SoundAnalysis and Whisper inference need a provisioned Mac.
 
 A 1 Hz sampler can miss any text that occurs entirely between slots (including FLASH). Longer text can also be missed due to blur, size, low contrast, OCR recognition errors, or missing decoded frames. For continuous text capture a future higher sampling rate would trade accuracy for runtime.
 
 ### Verification of this source revision
 
 Linux: synthetic fixture generation, FFprobe timestamps, FFmpeg selection of six frames, and Swift parser syntax were checked. Rust compilation, formatting, Clippy and test execution, Swift linking/type checking against Apple SDKs, Apple Vision OCR accuracy, native UI rendering and macOS performance were **not** verified. Run the above checks before deployment. Previous `TEST_RESULTS.txt` belongs to the earlier revision and is not evidence of this implementation passing.
+
+
+**Next implementation (proposed, not current behavior):** see [Video/Image OCR and tagging design](VIDEO_IMAGE_OCR_AND_TAGGING.md) for the authoritative configurable frame extraction, tag-first workflow, UI order, and file modification map. See the priority handoff for storage and thermal gates.

@@ -109,6 +109,14 @@ pub fn analyze(
     cancel: &AtomicBool,
     mut progress: impl FnMut(f32),
 ) -> Result<(Coverage, Vec<Sound>)> {
+    crate::thermal::dispatch(
+        &config.native_helper,
+        &config.thermal_policy,
+        cancel,
+        false,
+        || {},
+    )?;
+    safety::free(root, config.min_free_gib, 0)?;
     let mut coverage = Coverage {
         duration,
         ..Default::default()
@@ -132,7 +140,15 @@ pub fn analyze(
             }
             Ok(())
         },
-        || safety::free(root, config.min_free_gib, 0).map(|_| ()),
+        || {
+            crate::thermal::check_active(
+                &config.native_helper,
+                &config.thermal_policy,
+                cancel,
+                false,
+            )?;
+            safety::free(root, config.min_free_gib, 0).map(|_| ())
+        },
     );
     output.sync_all()?;
     result?;

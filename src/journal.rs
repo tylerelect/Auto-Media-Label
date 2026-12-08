@@ -19,10 +19,14 @@ pub struct End {
     pub attempt: String,
     pub state: String,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<serde_json::Value>,
 }
 pub struct Attempt {
     path: PathBuf,
     id: String,
+    stage: String,
+    storage: Result<crate::storage_observation::Snapshot>,
 }
 impl Attempt {
     pub fn begin(root: &Path, media: &Media, stage: &str, force: bool) -> Result<Self> {
@@ -37,21 +41,66 @@ impl Attempt {
                 force,
             },
         )?;
-        Ok(Self { path, id })
+        let storage = crate::storage_observation::Snapshot::capture(root, media, stage);
+        Ok(Self {
+            path,
+            id,
+            stage: stage.to_owned(),
+            storage,
+        })
     }
     pub fn finish(self, state: &str, detail: &str) -> Result<()> {
+        self.finish_inner(state, detail, None)
+    }
+    pub fn finish_observed(
+        self,
+        state: &str,
+        detail: &str,
+        totals: &std::sync::Mutex<crate::storage_observation::Totals>,
+    ) -> Result<()> {
+        self.finish_inner(state, detail, Some(totals))
+    }
+    fn finish_inner(
+        self,
+        state: &str,
+        detail: &str,
+        totals: Option<&std::sync::Mutex<crate::storage_observation::Totals>>,
+    ) -> Result<()> {
         ensure!(
             ["validated", "failed", "cancelled", "no_audio"].contains(&state),
             "Invalid terminal job state"
         );
+        // Storage observations are supplemental. They do not alter the meaning
+        // of a validated result or turn unknown measurements into zero bytes.
+        let measured = if state == "cancelled" {
+            Err(anyhow::anyhow!(
+                "Skipped on cancellation; retained bytes unknown"
+            ))
+        } else {
+            self.storage.and_then(|snapshot| snapshot.finish())
+        };
+        let observation = match &measured {
+            Ok(value) => {
+                serde_json::json!({"status":"measured", "scope":"new stage and cache runs; retained files only", "measurement":value})
+            }
+            Err(error) => serde_json::json!({"status":"unavailable", "reason":error.to_string()}),
+        };
         safety::json_new(
             &self.path.join("end.json"),
             &End {
                 attempt: self.id,
                 state: state.into(),
                 detail: detail.into(),
+                storage: Some(observation),
             },
-        )
+        )?;
+        if let Some(totals) = totals {
+            totals
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Storage observation lock poisoned"))?
+                .record(&self.stage, measured.as_ref().ok());
+        }
+        Ok(())
     }
 }
 pub fn report(root: &Path) -> Result<BTreeMap<String, usize>> {

@@ -2,6 +2,7 @@
 
 mod classification;
 mod config;
+mod dav_transport;
 mod examples;
 mod index;
 #[cfg(test)]
@@ -10,6 +11,7 @@ mod inventory;
 mod journal;
 mod library;
 mod ocr;
+mod ocr_policy;
 mod photoprism;
 mod pipeline;
 mod process;
@@ -20,6 +22,9 @@ mod ribbon;
 mod safety;
 mod sound;
 mod stage_plan;
+mod still_ocr;
+mod storage_observation;
+mod storage_plan;
 mod stream;
 mod subtitles;
 mod thermal;
@@ -67,12 +72,24 @@ struct Row {
     review: bool,
     approval: Option<bool>,
     duration: Option<f64>,
+    audio_duration: Option<f64>,
+    video_duration: Option<f64>,
+    storage_probe: Option<storage_plan::Probe>,
     no_audio: bool,
 }
 impl Row {
     // A legacy OCR export remains searchable, but does not satisfy the new
     // independent OCR stage. A verified silent video has no WAV/speech work.
     fn saved_stages(&self) -> [bool; 5] {
+        if self.media.is_still() {
+            return [
+                true,
+                true,
+                true,
+                self.compatible[3] && self.ocr_samples.is_some(),
+                true,
+            ];
+        }
         [
             self.compatible[0] || self.no_audio,
             self.compatible[1] || self.no_audio,
@@ -82,6 +99,15 @@ impl Row {
         ]
     }
     fn processing(&self) -> library::Processing {
+        if self.media.is_still() {
+            return if self.compatible[3] && self.ocr_samples.is_some() {
+                library::Processing::Complete
+            } else if self.ocr_samples.is_some() {
+                library::Processing::Partial
+            } else {
+                library::Processing::Unprocessed
+            };
+        }
         let saved = self.saved_stages();
         if saved.iter().all(|x| *x) {
             library::Processing::Complete
@@ -109,6 +135,12 @@ struct FileProgress {
 
 enum Msg {
     Check(Check),
+    StorageCapacity {
+        output: String,
+        free: u64,
+    },
+    StorageBound(safety::OutputIdentity),
+    StorageProbe(String, String, storage_plan::Probe),
     Library(Vec<Row>),
     MediaRow(Box<Row>),
     ReviewLoaded(Box<(Media, review::ClassificationReview)>),
@@ -157,21 +189,25 @@ const RUNNABLE_STAGES: [(Stage, &str); 5] = [
     (Stage::Audio, "Extract WAV"),
     (Stage::Transcript, "Transcribe"),
     (Stage::Vision, "Analyze selected frames"),
-    (Stage::Ocr, "Text from Video"),
+    (Stage::Ocr, "Text from Video / Images"),
     (Stage::Classification, "Classify"),
 ];
 
 fn selected_stages(selected: [bool; 5]) -> Vec<Stage> {
-    RUNNABLE_STAGES
+    let mut stages: Vec<_> = RUNNABLE_STAGES
         .into_iter()
         .zip(selected)
         .filter_map(|((stage, _), checked)| checked.then_some(stage))
-        .collect()
+        .collect();
+    stage_plan::canonicalize(&mut stages);
+    stages
 }
 
 #[derive(Clone, Copy)]
 enum Job {
     Diagnose,
+    BindStorage,
+    EstimateStorage,
     Load,
     Scan,
     RefreshScan,
@@ -197,7 +233,7 @@ fn check(tx: &mpsc::Sender<Msg>, label: &str, result: Result<String>) -> bool {
     }));
     ok
 }
-fn root(c: &Config) -> Result<PathBuf> {
+fn unbound_root(c: &Config) -> Result<PathBuf> {
     ensure!(
         !c.direct_stream || c.mounted_source.is_empty(),
         "Direct stream and mounted source cannot both be selected"
@@ -215,6 +251,11 @@ fn root(c: &Config) -> Result<PathBuf> {
     }
     Ok(root)
 }
+fn root(c: &Config) -> Result<PathBuf> {
+    let root = unbound_root(c)?;
+    safety::require_binding(&root, c.output_require_smb, c.output_identity.as_ref())?;
+    Ok(root)
+}
 fn whisper_preset(c: &mut Config, name: &str, save: bool) -> Result<()> {
     ensure!(
         (1..=64).contains(&name.len())
@@ -229,6 +270,7 @@ fn whisper_preset(c: &mut Config, name: &str, save: bool) -> Result<()> {
     let file = format!("{name}.toml");
     const MAX_BYTES: usize = 256 * 1024;
     if save {
+        let _lock = safety::lock_configured_root(&root, c)?;
         c.whisper_settings.args()?;
         let profile = toml::to_string_pretty(&c.whisper_settings)?;
         ensure!(profile.len() <= MAX_BYTES, "Whisper preset exceeds 256 KiB");
@@ -279,6 +321,39 @@ fn media_row(
     profiles: &reuse_preview::Profiles,
     cancel: &AtomicBool,
 ) -> Result<Row> {
+    if m.is_still() {
+        let saved = pipeline::latest(root, m, Stage::Ocr, None, None, cancel)?;
+        let mut compatible = [false; 5];
+        if let Ok(preview) =
+            reuse_preview::evaluate_status(c, root, m, &[Stage::Ocr], profiles, cancel)
+        {
+            compatible[3] = preview
+                .stages
+                .iter()
+                .any(|(_, _, d)| matches!(d, reuse_preview::Decision::Reuse(_)));
+        }
+        safety::check_cancel(cancel)?;
+        return Ok(Row {
+            media: m.clone(),
+            compatible,
+            date: library::filename_date(&m.relative),
+            audio: false,
+            transcript: false,
+            tags: false,
+            category: None,
+            vision_frames: None,
+            ocr_samples: saved.as_ref().map(|_| (1, 1)),
+            legacy_ocr_samples: None,
+            tag_names: vec![],
+            review: false,
+            approval: None,
+            duration: None,
+            audio_duration: None,
+            video_duration: None,
+            storage_probe: None,
+            no_audio: false,
+        });
+    }
     let audio = pipeline::latest(root, m, Stage::Audio, None, None, cancel)?;
     let last = audio.as_ref().map(|a| a.artifact.id.as_str());
     let tr = if let Some(id) = last {
@@ -377,6 +452,13 @@ fn media_row(
             .or(ocr.as_ref())
             .or(legacy.as_ref())
             .map(|item| item.artifact.duration),
+        audio_duration: audio.as_ref().map(|item| item.artifact.duration),
+        video_duration: ocr
+            .as_ref()
+            .or(latest_vision)
+            .or(legacy.as_ref())
+            .map(|item| item.artifact.duration),
+        storage_probe: None,
         review: tr.is_some_and(|x| x.artifact.detail["empty_requires_review"] == true),
         no_audio: audio.is_none()
             && m.reliable
@@ -428,8 +510,12 @@ fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
         "Output and free space",
         (move || {
             let r = root(c)?;
-            let _lock = safety::lock_root(&r)?;
+            let _lock = safety::lock_configured_root(&r, c)?;
             let free = safety::free(&r, c.min_free_gib, 0)?;
+            let _ = tx.send(Msg::StorageCapacity {
+                output: c.output.clone(),
+                free,
+            });
             let d = safety::new_run(&r, "diagnostics", "write-probes")?;
             let p = d.join("probe.txt");
             safety::write_new(&p, b"write/read probe")?;
@@ -448,13 +534,13 @@ fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
         tx,
         "WebDAV",
         Dav::connect(c, cancel)
-            .and_then(|d| d.probe())
+            .and_then(|d| d.probe(cancel))
             .map(|_| "Authenticated read-only PROPFIND verified".into()),
     );
     ok &= check(
         tx,
         "FFmpeg / FFprobe fixture",
-        pipeline::validate_wav(c, Path::new(&c.fixture), Some(2.), cancel)
+        pipeline::validate_wav(c, Path::new(&c.fixture), Some(2.), cancel, || Ok(()))
             .map(|d| format!("{d:.2}s PCM WAV fully decoded")),
     );
     check(
@@ -474,6 +560,12 @@ fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
                 );
                 Ok(format!("Accurate recognition · revision {revision}"))
             }),
+    );
+    check(
+        tx,
+        "Apple Vision still OCR",
+        still_ocr::Profile::read(c, cancel)
+            .map(|_| "Bounded image-worker protocol available; recognition not yet tested".into()),
     );
     if c.whisper_settings.gpu {
         ok &= check(
@@ -578,13 +670,14 @@ fn retry_transient<T>(cancel: &AtomicBool, mut attempt: impl FnMut() -> Result<T
         match attempt() {
             Err(error)
                 if error.chain().any(|cause| {
-                    cause.downcast_ref::<reqwest::Error>().is_some_and(|error| {
-                        error.is_connect()
-                            || error.is_timeout()
-                            || error.status().is_some_and(|status| {
-                                status.is_server_error() || status.as_u16() == 429
-                            })
-                    })
+                    cause.is::<dav_transport::Deadline>()
+                        || cause.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+                            error.is_connect()
+                                || error.is_timeout()
+                                || error.status().is_some_and(|status| {
+                                    status.is_server_error() || status.as_u16() == 429
+                                })
+                        })
                 }) =>
             {
                 for _ in 0..delay_ms / 50 {
@@ -609,12 +702,27 @@ fn worker(
     job: Job,
     selected: HashSet<String>,
     force: bool,
-    available: [bool; 4],
+    available: [bool; 5],
+    forecast_rows: Vec<Row>,
     tx: mpsc::Sender<Msg>,
     control: WorkerControl,
 ) {
     let WorkerControl { cancel, pause } = control;
     let res = (|| -> Result<()> {
+        if matches!(job, Job::BindStorage) {
+            let root = unbound_root(&c)?;
+            let identity = safety::OutputIdentity::capture(&root, c.output_require_smb)?;
+            let free = fs2::available_space(&root)?;
+            identity.verify(&root, c.output_require_smb)?;
+            safety::check_cancel(&cancel)?;
+            let _ = tx.send(Msg::StorageBound(identity));
+            let _ = tx.send(Msg::StorageCapacity {
+                output: c.output.clone(),
+                free,
+            });
+            status(&tx, "Output identity bound. Save a new configuration to persist it; run diagnostics before processing.");
+            return Ok(());
+        }
         if matches!(job, Job::Diagnose) {
             ensure!(
                 diagnose(&c, &tx, &cancel),
@@ -622,12 +730,57 @@ fn worker(
             );
             return Ok(());
         }
+        c.thermal_policy.validate()?;
+        c.validate_ocr_intervals()?;
         let root = root(&c)?;
-        let pinned_root = safety::pinned_directory(&root)?;
-        let _lock = safety::lock_root(&root)?;
-        safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
         let source_id = safety::hash_bytes(&serde_json::to_vec(&(&c.source, &c.username))?);
-        let old = if matches!(job, Job::RecoverScan) {
+        if matches!(job, Job::EstimateStorage) {
+            let media = index::load_scan(&root, &source_id)?;
+            let dav = Dav::connect(&c, &cancel)?;
+            let targets: Vec<_> = media
+                .iter()
+                .filter(|m| selected.contains(&m.key) && !m.is_still())
+                .collect();
+            ensure!(
+                !targets.is_empty(),
+                "Select at least one video for a storage estimate"
+            );
+            let mut measured = 0;
+            for (i, m) in targets.iter().enumerate() {
+                safety::check_cancel(&cancel)?;
+                let _ = tx.send(Msg::Progress(
+                    format!("Reading metadata · {} of {}", i + 1, targets.len()),
+                    i as f32 / targets.len() as f32,
+                ));
+                let probe = storage_plan::probe_video(&c, &dav, m, &cancel).unwrap_or(
+                    storage_plan::Probe {
+                        video_seconds: None,
+                        audio_seconds: None,
+                    },
+                );
+                safety::check_cancel(&cancel)?;
+                measured +=
+                    usize::from(probe.video_seconds.is_some() || probe.audio_seconds.is_some());
+                let _ = tx.send(Msg::StorageProbe(m.key.clone(), m.revision.clone(), probe));
+            }
+            status(
+                &tx,
+                format!(
+                    "Storage metadata: {measured}/{} videos with durations",
+                    targets.len()
+                ),
+            );
+            return Ok(());
+        }
+        let pinned_root = safety::pinned_directory(&root)?;
+        let _lock = safety::lock_configured_root(&root, &c)?;
+        safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
+        let free = safety::free(&root, 0, 0)?;
+        let _ = tx.send(Msg::StorageCapacity {
+            output: c.output.clone(),
+            free,
+        });
+        let mut old = if matches!(job, Job::RecoverScan) {
             status(
                 &tx,
                 "Recovery scan: intentionally ignoring prior snapshot; all old data retained",
@@ -636,6 +789,9 @@ fn worker(
         } else {
             index::load_scan(&root, &source_id)?
         };
+        if !c.discover_still_images {
+            old.retain(|m| !m.is_still());
+        }
         status(
             &tx,
             format!("Retained job history: {:?}", journal::report(&root)?),
@@ -646,20 +802,17 @@ fn worker(
         }
         let _ = tx.send(Msg::Progress("Connecting to WebDAV".into(), 0.));
         let dav = Dav::connect(&c, &cancel)?;
-        dav.probe()?;
+        dav.probe(&cancel)?;
         let media = if matches!(job, Job::Scan | Job::RefreshScan | Job::RecoverScan) {
             let _ = tx.send(Msg::ScanCount(0));
             let mut last_count = 0;
-            let fresh = dav.scan(&cancel, |n| {
+            let fresh = dav.scan_media(c.discover_still_images, &cancel, |n| {
                 if n != last_count {
                     let _ = tx.send(Msg::ScanCount(n));
                     last_count = n;
                 }
             })?;
-            let _ = tx.send(Msg::Progress(
-                format!("Indexing {} videos", fresh.len()),
-                0.,
-            ));
+            let _ = tx.send(Msg::Progress(format!("Indexing {} media", fresh.len()), 0.));
             let (n, m, u, r) = index::changes(&old, &fresh)?;
             safety::check_cancel(&cancel)?;
             safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
@@ -686,6 +839,7 @@ fn worker(
                 .iter()
                 .find(|m| selected.contains(&m.key))
                 .context("Media selection missing")?;
+            ensure!(!m.is_still(), "Tag export preview is currently video-only");
             let p = photoprism::preview(&c, &root, &dav, m, &cancel, |n| {
                 let _ = tx.send(Msg::Progress(
                     format!("{} · Verifying remote identity", m.relative),
@@ -703,6 +857,7 @@ fn worker(
                 .iter()
                 .find(|m| selected.contains(&m.key))
                 .context("Selection is stale; rescan and select again")?;
+            ensure!(!m.is_still(), "Selected-frame benchmark requires video");
             let path = vision::benchmark(&c, &root, m, &cancel, |n, label| {
                 let _ = tx.send(Msg::Progress(label.into(), n));
             })?;
@@ -718,7 +873,8 @@ fn worker(
                 .iter()
                 .find(|m| selected.contains(&m.key))
                 .context("Benchmark selection no longer present")?;
-            dav.verify(m)?;
+            dav.verify(m, &cancel)?;
+            ensure!(!m.is_still(), "Speech benchmark requires video");
             let p = pipeline::benchmark(&c, &root, m, &cancel, |n, desc| {
                 let _ = tx.send(Msg::Progress(format!("{} · {desc}", m.relative), n));
             })?;
@@ -731,7 +887,13 @@ fn worker(
             None
         };
         let stages = match job {
-            Job::Scan => stage_plan::automatic(&c),
+            Job::Scan => {
+                let requested = stage_plan::automatic(&c);
+                if !requested.is_empty() {
+                    status(&tx, "Automatic stages held: output and scratch limits are not established. Select a manual pilot after discovery.");
+                }
+                Vec::new()
+            }
             Job::Stages(selected) => selected_stages(selected),
             Job::Resume => resumed.as_ref().unwrap().stages().to_vec(),
             _ => vec![],
@@ -748,6 +910,35 @@ fn worker(
         } else {
             stage_plan::resolve(stages, c.include_required_wav, c.sound)
         };
+        ensure!(
+            !matches!(job, Job::Stages(_)) || !selected.is_empty(),
+            "No explicitly confirmed processing targets"
+        );
+        let targets: Vec<&Media> = match resumed.as_ref() {
+            Some(batch) => batch.items().iter().collect(),
+            None => media.iter().filter(|m| selected.contains(&m.key)).collect(),
+        };
+        let targets: Vec<_> = targets
+            .into_iter()
+            .filter(|m| stages.iter().any(|s| s.applies_to(m.kind)))
+            .collect();
+        let has_video = targets.iter().any(|m| !m.is_still());
+        let has_image = targets.iter().any(|m| m.is_still());
+        if has_image && stages.contains(&Stage::Ocr) {
+            ensure!(!c.direct_stream, "Still OCR requires mounted input or explicit caching. Select only videos for direct mode.");
+            ensure!(
+                c.discover_still_images,
+                "Enable still-image discovery and rescan first"
+            );
+        }
+        let stages: Vec<_> = stages
+            .into_iter()
+            .filter(|s| targets.iter().any(|m| s.applies_to(m.kind)))
+            .collect();
+        ensure!(
+            !matches!(job, Job::Stages(_) | Job::Resume) || !stages.is_empty(),
+            "No applicable stages for the selected media"
+        );
         let stage_count = stages.len();
         let audio_planned = stages.contains(&Stage::Audio);
         let stages = stages
@@ -762,13 +953,18 @@ fn worker(
                 };
                 let dependency_ready =
                     !audio_planned || available[0] || !matches!(s, Stage::Transcript);
-                if !available[n] || !dependency_ready {
+                let ready = if *s == Stage::Ocr {
+                    (!has_video || available[3]) && (!has_image || available[4])
+                } else {
+                    available[n]
+                };
+                if !ready || !dependency_ready {
                     status(
                         &tx,
                         format!("{} blocked: diagnostics not passed", s.folder()),
                     );
                 }
-                available[n] && dependency_ready
+                ready && dependency_ready
             })
             .collect::<Vec<_>>();
         ensure!(
@@ -779,12 +975,33 @@ fn worker(
             return Ok(());
         }
         safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
+        let free = safety::free(&root, c.min_free_gib, 0)?;
+        let _ = tx.send(Msg::StorageCapacity {
+            output: c.output.clone(),
+            free,
+        });
+        if c.max_job_mib > 0 {
+            let job_bytes = c
+                .max_job_mib
+                .checked_mul(1 << 20)
+                .context("Job allowance overflow")?;
+            safety::free(&root, c.min_free_gib, job_bytes)?;
+        }
+        status(
+            &tx,
+            format!(
+                "Run preflight: {} available; complete output/scratch fit is not established",
+                library::source_size(u128::from(free))
+            ),
+        );
         let queue = match resumed {
             Some(batch) => batch,
             None => {
                 let batch: Vec<_> = media
                     .iter()
-                    .filter(|m| selected.is_empty() || selected.contains(&m.key))
+                    .filter(|m| {
+                        selected.contains(&m.key) && stages.iter().any(|s| s.applies_to(m.kind))
+                    })
                     .collect();
                 if batch.is_empty() {
                     return Ok(());
@@ -794,6 +1011,55 @@ fn worker(
         };
         let force = queue.force();
         let total = queue.items().len();
+        // UI metadata is only a candidate. Bind it to the exact source revision;
+        // never invent a duration for an unseen item or reuse a stale snapshot.
+        let metadata: std::collections::HashMap<_, _> = forecast_rows
+            .iter()
+            .map(|r| (r.media.key.as_str(), r))
+            .collect();
+        let planned: Vec<_> = queue
+            .items()
+            .iter()
+            .map(|m| {
+                let row = metadata
+                    .get(m.key.as_str())
+                    .filter(|r| r.media.revision == m.revision && r.media.kind == m.kind);
+                let input = storage_plan::Input {
+                    kind: m.kind,
+                    source_bytes: m.bytes,
+                    duration_seconds: row
+                        .and_then(|r| {
+                            r.video_duration
+                                .or(r.storage_probe.and_then(|p| p.video_seconds))
+                        })
+                        .filter(|d| d.is_finite() && *d > 0.),
+                    audio_duration_seconds: row
+                        .and_then(|r| {
+                            r.audio_duration
+                                .or(r.storage_probe.and_then(|p| p.audio_seconds))
+                        })
+                        .filter(|d| d.is_finite() && *d > 0.),
+                    bounded_probe: row.is_some_and(|r| r.storage_probe.is_some()),
+                    known_silent: row.is_some_and(|r| r.no_audio),
+                    saved: row.map(|r| r.saved_stages()).unwrap_or([false; 5]),
+                    interval_ms: (!m.is_still()).then(|| c.ocr_interval(m)),
+                };
+                (m.key.clone(), m.revision.clone(), input)
+            })
+            .collect();
+        let forecast = storage_plan::forecast(
+            &c,
+            &stages,
+            force,
+            planned.iter().map(|(_, _, input)| *input),
+        );
+        let forecast_receipt =
+            queue.record_preflight(&c, free, &stages, force, &planned, &forecast)?;
+        let storage_totals = Mutex::new(storage_observation::Totals::default());
+        status(
+            &tx,
+            format!("Storage plan saved: {}", forecast_receipt.display()),
+        );
         let _ = tx.send(Msg::BatchStarted(
             queue
                 .items()
@@ -812,6 +1078,17 @@ fn worker(
                              m: &Media,
                              mut prepared: Option<(pipeline::Saved, journal::Attempt)>|
          -> Result<bool> {
+            let item_stages: Vec<_> = stages
+                .iter()
+                .copied()
+                .filter(|s| s.applies_to(m.kind))
+                .collect();
+            ensure!(
+                !item_stages.is_empty(),
+                "No applicable stage for queued media"
+            );
+            let stages = &item_stages;
+            safety::check_output_path(&root, None)?;
             let video_start = Instant::now();
             let mut retry_required = false;
             safety::check_cancel(&cancel)?;
@@ -885,7 +1162,7 @@ fn worker(
                         phase: desc.into(),
                         elapsed,
                         label: format!(
-                            "Video {} of {} · {} · {desc} · {elapsed} s elapsed{eta}",
+                            "Media {} of {} · {} · {desc} · {elapsed} s elapsed{eta}",
                             i + 1,
                             total,
                             m.relative
@@ -895,14 +1172,33 @@ fn worker(
                     });
                 };
                 progress(0., s.folder());
-                let result = if let Some(saved) = saved {
-                    retry_transient(&cancel, || dav.verify(m)).map(|_| saved)
-                } else {
+                if saved.is_none() && !matches!(s, Stage::Transcript) {
+                    thermal::dispatch(&c.native_helper, &c.thermal_policy, &cancel, false, || {
+                        progress(0., "Paused: thermal pressure or monitor unavailable");
+                    })?;
+                    safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
+                    safety::free(&root, c.min_free_gib, 0)?;
+                }
+                let run_stage = || {
                     retry_transient(&cancel, || {
-                        dav.verify(m).and_then(|_| match s {
-                            Stage::Audio => {
-                                pipeline::audio(&c, &root, &dav, m, force, &cancel, progress)
-                            }
+                        dav.verify(m, &cancel).and_then(|_| match s {
+                            Stage::Audio => pipeline::audio(
+                                &c,
+                                &root,
+                                &dav,
+                                m,
+                                force,
+                                &cancel,
+                                progress,
+                                || {
+                                    thermal::check_active(
+                                        &c.native_helper,
+                                        &c.thermal_policy,
+                                        &cancel,
+                                        false,
+                                    )
+                                },
+                            ),
                             Stage::Transcript => {
                                 pipeline::transcript(&c, &root, m, force, &cancel, progress)
                             }
@@ -913,13 +1209,40 @@ fn worker(
                                 Ok(saved)
                             }
                             Stage::Ocr => {
-                                ocr::analyze(&c, &root, &dav, m, &cancel, force, progress)
+                                if m.is_still() {
+                                    still_ocr::analyze(&c, &root, &dav, m, &cancel, force, progress)
+                                } else {
+                                    ocr::analyze(&c, &root, &dav, m, &cancel, force, progress)
+                                }
                             }
                             Stage::Classification => {
                                 pipeline::classify(&c, &root, m, force, &cancel, progress)
                             }
                         })
                     })
+                };
+                let result = if let Some(saved) = saved {
+                    retry_transient(&cancel, || dav.verify(m, &cancel)).map(|_| saved)
+                } else {
+                    match run_stage() {
+                        Err(error) if error.is::<thermal::Interrupted>() => {
+                            // Each retry opens a new run and revalidates source, mount and reserve.
+                            progress(0., "Cooling before retry");
+                            if *s != Stage::Transcript {
+                                thermal::dispatch(
+                                    &c.native_helper,
+                                    &c.thermal_policy,
+                                    &cancel,
+                                    false,
+                                    || {},
+                                )?;
+                            }
+                            safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
+                            safety::free(&root, c.min_free_gib, 0)?;
+                            run_stage()
+                        }
+                        result => result,
+                    }
                 };
                 let (success, detail) = match result {
                     Ok(a) => (true, format!("Validated {}", a.path.display())),
@@ -936,7 +1259,7 @@ fn worker(
                     "failed"
                 };
                 safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
-                attempt.finish(state, &detail)?;
+                attempt.finish_observed(state, &detail, &storage_totals)?;
                 if !success {
                     let _ = tx.send(Msg::FileOutcome {
                         index: i,
@@ -1054,7 +1377,7 @@ fn worker(
                 let verified: Vec<_> = videos
                     .iter()
                     .enumerate()
-                    .filter(|(_, m)| retry_transient(&cancel, || dav.verify(m)).is_ok())
+                    .filter(|(_, m)| retry_transient(&cancel, || dav.verify(m, &cancel)).is_ok())
                     .collect();
                 let mut prepared = std::collections::BTreeMap::new();
                 if verified.len() > 1 {
@@ -1095,7 +1418,11 @@ fn worker(
                                     }
                                     Err(error) => {
                                         let detail = format!("{error:#}");
-                                        attempt.finish("failed", &detail)?;
+                                        attempt.finish_observed(
+                                            "failed",
+                                            &detail,
+                                            &storage_totals,
+                                        )?;
                                         status(&tx, format!("{} · Retrying separately after Whisper batch: {detail}", video.relative));
                                     }
                                 }
@@ -1105,9 +1432,10 @@ fn worker(
                             let cancelled = cancel.load(Ordering::Relaxed);
                             let detail = format!("{error:#}");
                             for attempt in attempts {
-                                attempt.finish(
+                                attempt.finish_observed(
                                     if cancelled { "cancelled" } else { "failed" },
                                     &detail,
+                                    &storage_totals,
                                 )?;
                             }
                             if cancelled {
@@ -1131,7 +1459,10 @@ fn worker(
             thread::scope(|scope| {
                 for _ in 0..workers.min(total) {
                     scope.spawn(|| {
-                        while !pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+                        while !pause.load(Ordering::Relaxed)
+                            && !cancel.load(Ordering::Relaxed)
+                            && !_lock.faulted()
+                        {
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             let Some(media) = queue.items().get(i) else {
                                 break;
@@ -1142,7 +1473,42 @@ fn worker(
                 }
             });
         }
+        let final_free = safety::free(&root, 0, 0).ok();
+        if let Some(free) = final_free {
+            let _ = tx.send(Msg::StorageCapacity {
+                output: c.output.clone(),
+                free,
+            });
+        }
+        let budget = _lock.budget_usage()?;
+        // On a failed lease, never attempt a terminal write to a replacement root.
+        if !_lock.faulted() {
+            let retained = storage_totals
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Storage observation lock poisoned"))?;
+            queue.record_preflight_end(
+                &forecast_receipt,
+                final_free,
+                budget,
+                &retained,
+                finished.load(Ordering::Relaxed),
+                errors.load(Ordering::Relaxed),
+                cancel.load(Ordering::Relaxed),
+                pause.load(Ordering::Relaxed),
+            )?;
+        }
+        if let Some((charged, cap)) = budget {
+            status(
+                &tx,
+                format!(
+                    "Job write allowance charged {} of {} (includes reserved child ceilings)",
+                    library::source_size(u128::from(charged)),
+                    library::source_size(u128::from(cap))
+                ),
+            );
+        }
         safety::check_cancel(&cancel)?;
+        ensure!(!_lock.faulted(), "Job stopped on output safety fault; inspect retained partial artifacts before resuming");
         let errors = errors.load(Ordering::Relaxed);
         if pause.load(Ordering::Relaxed) && finished.load(Ordering::Relaxed) < total {
             status(&tx, "Batch paused. Resume batch to continue.");
@@ -1150,7 +1516,7 @@ fn worker(
         }
         if total > 0 {
             let summary = if errors == 0 {
-                format!("Batch finished · {total} videos checked")
+                format!("Batch finished · {total} media checked")
             } else {
                 format!("Batch finished · {errors} processing errors")
             };
@@ -1171,9 +1537,19 @@ fn worker(
 struct App {
     config: Config,
     config_path: String,
+    storage_capacity: Option<(String, u64, Instant)>,
     save_path: String,
     options_open: bool,
     examples_open: bool,
+    ocr_open: bool,
+    confirm_library: bool,
+    ocr_tag: String,
+    ocr_kind: u8,
+    ocr_search: library::Search,
+    ocr_saved_filter: Option<bool>,
+    ocr_category: String,
+    ocr_and_tags: bool,
+    ocr_provisional: bool,
     example_stages: [bool; 5],
     example_include_wav: bool,
     example_force: bool,
@@ -1200,7 +1576,7 @@ struct App {
     ready: bool,
     last_scan: Instant,
     active_job: Job,
-    stage_ready: [bool; 4],
+    stage_ready: [bool; 5],
     stages_selected: [bool; 5],
     search: library::Search,
     library_page: usize,
@@ -1275,6 +1651,7 @@ impl App {
         Self {
             config,
             config_path: p.clone(),
+            storage_capacity: None,
             save_path: Path::new(&p)
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
@@ -1283,6 +1660,15 @@ impl App {
                 .into_owned(),
             options_open: false,
             examples_open: false,
+            ocr_open: false,
+            confirm_library: false,
+            ocr_tag: String::new(),
+            ocr_kind: 0,
+            ocr_search: library::Search::default(),
+            ocr_saved_filter: None,
+            ocr_category: String::new(),
+            ocr_and_tags: false,
+            ocr_provisional: false,
             example_stages: [true, true, false, false, true],
             example_include_wav: false,
             example_force: false,
@@ -1309,7 +1695,7 @@ impl App {
             ready: false,
             last_scan: Instant::now(),
             active_job: Job::Diagnose,
-            stage_ready: [false; 4],
+            stage_ready: [false; 5],
             stages_selected: [true, true, false, false, true],
             search: library::Search::default(),
             library_page: 0,
@@ -1341,6 +1727,16 @@ impl App {
         if self.rx.is_some() {
             return;
         }
+        if matches!(j, Job::Stages(_))
+            && (self.rows.is_empty()
+                || ((self.selected.is_empty() || self.selected.len() == self.rows.len())
+                    && !self.confirm_library))
+        {
+            self.logs
+                .push("Select videos or confirm the discovered library before running".into());
+            return;
+        }
+        self.confirm_library = false;
         self.example_verification.reset();
         self.review_media = None;
         self.evidence_loaded = false;
@@ -1353,13 +1749,13 @@ impl App {
         self.batch_summary = None;
         if matches!(j, Job::Diagnose) {
             self.ready = false;
-            self.stage_ready = [false; 4];
+            self.stage_ready = [false; 5];
             self.checks.clear();
         }
         if matches!(j, Job::Scan | Job::RefreshScan | Job::RecoverScan) {
             self.last_scan = Instant::now();
         }
-        if !matches!(j, Job::Diagnose | Job::Load) && !self.ready {
+        if !matches!(j, Job::Diagnose | Job::Load | Job::BindStorage) && !self.ready {
             self.logs
                 .push("Run successful readiness checks before processing".into());
             return;
@@ -1370,12 +1766,19 @@ impl App {
         let c = self.config.clone();
         let selected = if matches!(j, Job::Scan | Job::RefreshScan | Job::RecoverScan) {
             HashSet::new()
+        } else if matches!(j, Job::Stages(_)) && self.selected.is_empty() {
+            self.rows.iter().map(|row| row.media.key.clone()).collect()
         } else {
             self.selected.clone()
         };
         let force = self.force && !matches!(j, Job::Scan | Job::RefreshScan | Job::RecoverScan);
         self.active_job = j;
         let available = self.stage_ready;
+        let forecast_rows = if matches!(j, Job::Stages(_) | Job::Resume) {
+            self.rows.clone()
+        } else {
+            Vec::new()
+        };
         self.pause = Arc::new(AtomicBool::new(false));
         let pause = self.pause.clone();
         thread::spawn(move || {
@@ -1385,6 +1788,7 @@ impl App {
                 selected,
                 force,
                 available,
+                forecast_rows,
                 tx,
                 WorkerControl { cancel, pause },
             )
@@ -1393,22 +1797,56 @@ impl App {
     }
     fn poll(&mut self) {
         let mut done = None;
+        let mut bound = None;
+        let mut capacity = None;
         if let Some(rx) = &self.rx {
             loop {
                 match rx.try_recv() {
                     Ok(Msg::Check(c)) => self.checks.push(c),
-                    Ok(Msg::Library(r)) => {
+                    Ok(Msg::StorageCapacity { output, free }) => {
+                        capacity = Some((output, free, Instant::now()));
+                    }
+                    Ok(Msg::StorageProbe(key, revision, probe)) => {
+                        if let Some(row) = self
+                            .rows
+                            .iter_mut()
+                            .find(|row| row.media.key == key && row.media.revision == revision)
+                        {
+                            row.storage_probe = Some(probe);
+                        }
+                    }
+                    Ok(Msg::StorageBound(identity)) => {
+                        bound = Some(identity);
+                    }
+                    Ok(Msg::Library(mut r)) => {
+                        let probes: std::collections::HashMap<_, _> = self
+                            .rows
+                            .iter()
+                            .filter_map(|row| {
+                                row.storage_probe.map(|probe| {
+                                    ((row.media.key.as_str(), row.media.revision.as_str()), probe)
+                                })
+                            })
+                            .collect();
+                        for row in &mut r {
+                            row.storage_probe = probes
+                                .get(&(row.media.key.as_str(), row.media.revision.as_str()))
+                                .copied();
+                        }
                         self.selected
                             .retain(|key| r.iter().any(|row| &row.media.key == key));
                         self.rows = r;
                         self.library_page = 0;
                     }
-                    Ok(Msg::MediaRow(updated)) => {
+                    Ok(Msg::MediaRow(mut updated)) => {
                         if let Some(row) = self
                             .rows
                             .iter_mut()
                             .find(|row| row.media.key == updated.media.key)
                         {
+                            if row.media.revision == updated.media.revision {
+                                updated.storage_probe = row.storage_probe;
+                            }
                             *row = *updated;
                         }
                     }
@@ -1520,6 +1958,14 @@ impl App {
                 }
             }
         }
+        if let Some(identity) = bound {
+            let old = serde_json::to_vec(&self.config).ok();
+            self.config.output_identity = Some(identity);
+            self.invalidate_after_config_edit(old);
+        }
+        if let Some(capacity) = capacity {
+            self.storage_capacity = Some(capacity);
+        }
         if done.is_some() {
             self.rx = None;
             if matches!(self.active_job, Job::Diagnose) {
@@ -1549,6 +1995,7 @@ impl App {
                         && passed("FFmpeg")
                         && passed("FFprobe")
                         && passed("Apple Vision OCR"),
+                    self.ready && passed("Apple Vision still OCR"),
                 ];
                 if passed("Platform") && passed("Output and free space") {
                     self.start(Job::Load);
@@ -1899,17 +2346,16 @@ impl App {
         });
     }
 
-    fn show_library_page(&mut self, ui: &mut egui::Ui, busy: bool) {
-        const PAGE_SIZE: usize = 50;
+    fn media_search_filters(ui: &mut egui::Ui, search: &mut library::Search) -> bool {
         let mut changed = false;
         ui.collapsing("Search filters", |ui| {
             for (label, value, hint) in [
-                ("Folder contains", &mut self.search.folder, "Camera Roll"),
-                ("Extension", &mut self.search.extension, "mp4"),
-                ("Filename date from", &mut self.search.from, "YYYY-MM-DD"),
-                ("Through", &mut self.search.through, "YYYY-MM-DD"),
-                ("Minimum size (MiB)", &mut self.search.min_mib, "Any"),
-                ("Maximum size (MiB)", &mut self.search.max_mib, "Any"),
+                ("Folder contains", &mut search.folder, "Camera Roll"),
+                ("Extension", &mut search.extension, "mp4"),
+                ("Filename date from", &mut search.from, "YYYY-MM-DD"),
+                ("Through", &mut search.through, "YYYY-MM-DD"),
+                ("Minimum size (MiB)", &mut search.min_mib, "Any"),
+                ("Maximum size (MiB)", &mut search.max_mib, "Any"),
             ] {
                 ui.horizontal(|ui| {
                     ui.label(label);
@@ -1919,18 +2365,21 @@ impl App {
                 });
             }
             changed |= ui
-                .checkbox(
-                    &mut self.search.missing_date,
-                    "Only filenames without a date",
-                )
+                .checkbox(&mut search.missing_date, "Only filenames without a date")
                 .changed();
             changed |= ui
-                .checkbox(&mut self.search.needs_transcript, "Needs transcript")
+                .checkbox(&mut search.needs_transcript, "Needs transcript")
                 .changed();
             changed |= ui
-                .checkbox(&mut self.search.needs_tags, "Needs classification")
+                .checkbox(&mut search.needs_tags, "Needs classification")
                 .changed();
         });
+        changed
+    }
+
+    fn show_library_page(&mut self, ui: &mut egui::Ui, busy: bool) {
+        const PAGE_SIZE: usize = 50;
+        let mut changed = Self::media_search_filters(ui, &mut self.search);
         ui.horizontal_wrapped(|ui| {
             ui.label("Processing");
             for state in library::Processing::ALL {
@@ -2206,6 +2655,11 @@ impl App {
         if self.rx.is_some() {
             return;
         }
+        if media.is_still() {
+            self.review_status =
+                "Still-image tag review is not yet implemented; use manual OCR selection.".into();
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let config = self.config.clone();
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -2225,6 +2679,11 @@ impl App {
         thread::spawn(move || {
             let result = (|| -> Result<()> {
                 let root = root(&config)?;
+                let _lock = if matches!(&action, ReviewAction::Load) {
+                    None
+                } else {
+                    Some(safety::lock_configured_root(&root, &config)?)
+                };
                 let (message, reload) = match action {
                     ReviewAction::Load => (String::new(), true),
                     ReviewAction::Approve {
@@ -2233,7 +2692,7 @@ impl App {
                         labels,
                         note,
                     } => {
-                        review::save_category(
+                        review::save_category_locked(
                             &root,
                             &media,
                             &id,
@@ -2245,11 +2704,12 @@ impl App {
                         ("Review approved".into(), true)
                     }
                     ReviewAction::Reject { id, note } => {
-                        review::reject(&root, &media, &id, &note, &cancel)?;
+                        review::reject_locked(&root, &media, &id, &note, &cancel)?;
                         ("Review rejected".into(), true)
                     }
                     ReviewAction::ExportMusic { id } => {
-                        let path = review::export_music_transcript(&root, &media, &id, &cancel)?;
+                        let path =
+                            review::export_music_transcript_locked(&root, &media, &id, &cancel)?;
                         open_output(&path)?;
                         ("Music transcript opened".into(), false)
                     }
@@ -2511,11 +2971,12 @@ impl App {
         } else {
             let state = |ready| if ready { "Ready" } else { "Unavailable" };
             ui.label(format!(
-                "Audio: {} · Transcription: {} · Classification: {} · OCR: {}",
+                "Audio: {} · Transcription: {} · Classification: {} · Video OCR: {} · Still OCR: {}",
                 state(self.stage_ready[0]),
                 state(self.stage_ready[1]),
                 state(self.stage_ready[2]),
-                state(self.stage_ready[3])
+                state(self.stage_ready[3]),
+                state(self.stage_ready[4])
             ));
         }
         for check in &self.checks {
@@ -2551,16 +3012,17 @@ impl App {
             if self.last_scan.elapsed()
                 >= Duration::from_secs(self.config.scan_minutes.max(1).saturating_mul(60))
             {
-                self.start(Job::Scan);
+                self.start(Job::RefreshScan);
             }
         }
         let busy = self.rx.is_some();
         let diagnosing = busy && matches!(self.active_job, Job::Diagnose);
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if ribbon::stages_tab(ui, !self.options_open && !self.examples_open).clicked() {
+                if ribbon::stages_tab(ui, !self.options_open && !self.examples_open && !self.ocr_open).clicked() {
                     self.options_open = false;
                     self.examples_open = false;
+                    self.ocr_open = false;
                     self.example_verification.reset();
                 }
                 if ui
@@ -2575,10 +3037,18 @@ impl App {
                     }
                     self.options_open = false;
                     self.examples_open = true;
+                    self.ocr_open = false;
+                }
+                if ui.selectable_label(self.ocr_open, "Video/Image OCR").clicked() {
+                    self.ocr_open = true;
+                    self.options_open = false;
+                    self.examples_open = false;
+                    self.example_verification.reset();
                 }
                 if ui.selectable_label(self.options_open, "Options").clicked() {
                     self.options_open = true;
                     self.examples_open = false;
+                    self.ocr_open = false;
                     self.example_verification.reset();
                 }
             });
@@ -2591,19 +3061,20 @@ impl App {
                 });
             } else if self.examples_open {
                 ui.horizontal_wrapped(|ui| {
-                    for ((stage, label), checked) in
-                        RUNNABLE_STAGES.iter().zip(&mut self.example_stages)
-                    {
-                        ribbon::stage_checkbox(ui, *stage, label, checked);
+                    for n in [0, 1, 2, 4, 3] {
+                        let (stage, label) = RUNNABLE_STAGES[n];
+                        ribbon::stage_checkbox(ui, stage, label, &mut self.example_stages[n]);
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.example_include_wav, "Include required WAV");
-                    ui.checkbox(&mut self.example_force, "Create a new version");
+                    ui.checkbox(&mut self.example_include_wav, "Automatically extract required audio")
+                        .on_hover_text("Reuse a compatible WAV or extract missing required audio; OCR alone never needs WAV.");
+                    ui.checkbox(&mut self.example_force, "Reprocess completed stages")
+                        .on_hover_text("Preview a new immutable version; prior artifacts are kept.");
                 });
                 // Examples offers no Run action. Keep global cancellation/status
                 // available if an existing background job is still processing.
-            } else {
+            } else if !self.ocr_open {
                 self.show_stage_controls(ui, busy);
             }
             ui.separator();
@@ -2672,6 +3143,12 @@ impl App {
                 if self.examples_open {
                     let mut preview_config = self.config.clone();
                     preview_config.include_required_wav = self.example_include_wav;
+                    let plan = stage_plan::resolve(
+                        selected_stages(self.example_stages),
+                        preview_config.include_required_wav,
+                        preview_config.sound,
+                    );
+                    self.show_storage_forecast(ui, &plan, self.example_force, false);
                     examples::show(
                         ui,
                         &preview_config,
@@ -2683,6 +3160,10 @@ impl App {
                             .map(|row| &row.media),
                         &mut self.example_verification,
                     );
+                    return;
+                }
+                if self.ocr_open {
+                    self.show_ocr_page(ui, busy);
                     return;
                 }
                 if !self.options_open {
@@ -2711,8 +3192,8 @@ impl App {
                         });
                         self.invalidate_after_config_edit(old);
                     }
-                    2 => self.show_settings(ui, busy),
-                    _ => self.show_photoprism(ui, busy),
+                    3 => self.show_photoprism(ui, busy),
+                    _ => self.show_settings(ui, busy),
                 }
             });
         });
@@ -2722,7 +3203,8 @@ impl App {
     fn invalidate_after_config_edit(&mut self, previous: Option<Vec<u8>>) {
         if previous != serde_json::to_vec(&self.config).ok() {
             self.ready = false;
-            self.stage_ready = [false; 4];
+            self.storage_capacity = None;
+            self.stage_ready = [false; 5];
             self.checks.clear();
             self.rows.clear();
             self.selected.clear();
@@ -2738,34 +3220,423 @@ impl App {
         }
     }
 
+    fn show_storage_forecast(
+        &self,
+        ui: &mut egui::Ui,
+        plan: &[Stage],
+        force: bool,
+        all_if_empty: bool,
+    ) {
+        let inputs = self
+            .rows
+            .iter()
+            .filter(|r| {
+                self.selected.contains(&r.media.key) || (all_if_empty && self.selected.is_empty())
+            })
+            .map(|r| storage_plan::Input {
+                kind: r.media.kind,
+                source_bytes: r.media.bytes,
+                duration_seconds: r
+                    .video_duration
+                    .or(r.storage_probe.and_then(|p| p.video_seconds)),
+                audio_duration_seconds: r
+                    .audio_duration
+                    .or(r.storage_probe.and_then(|p| p.audio_seconds)),
+                bounded_probe: r.storage_probe.is_some(),
+                known_silent: r.no_audio,
+                saved: r.saved_stages(),
+                interval_ms: (!r.media.is_still()).then(|| self.config.ocr_interval(&r.media)),
+            });
+        let forecast = storage_plan::forecast(&self.config, plan, force, inputs);
+        let capacity = self
+            .storage_capacity
+            .as_ref()
+            .filter(|(output, _, _)| output == &self.config.output)
+            .map(|(_, free, at)| (*free, at.elapsed().as_secs()));
+        storage_plan::show(ui, &forecast, &self.config, capacity);
+    }
+
+    fn estimate_storage_button(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let videos = self
+            .rows
+            .iter()
+            .filter(|row| !row.media.is_still() && self.selected.contains(&row.media.key))
+            .count();
+        if ui
+            .add_enabled(
+                !busy && self.ready && videos > 0,
+                egui::Button::new("Estimate storage"),
+            )
+            .on_hover_text("Read bounded metadata from selected videos. No processing or cache.")
+            .on_disabled_hover_text("Select videos and verify source readiness.")
+            .clicked()
+        {
+            self.start(Job::EstimateStorage);
+        }
+    }
+
+    fn show_ocr_page(&mut self, ui: &mut egui::Ui, busy: bool) {
+        ui.heading("Video/Image OCR");
+        if !self.config.discover_still_images {
+            ui.label("Enable still-image discovery in Options, then refresh the library.");
+        } else if self.config.direct_stream {
+            ui.label("Still images require mounted input or explicit caching.");
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Filename");
+            ui.text_edit_singleline(&mut self.ocr_search.text);
+            if ui.button("Reset search").clicked() {
+                self.ocr_search = library::Search::default();
+                self.ocr_category.clear();
+                self.ocr_saved_filter = None;
+            }
+        });
+        Self::media_search_filters(ui, &mut self.ocr_search);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Tags contain (comma-separated)");
+            ui.text_edit_singleline(&mut self.ocr_tag);
+            ui.checkbox(&mut self.ocr_and_tags, "Match all tags (AND)");
+            ui.checkbox(&mut self.ocr_provisional, "Include provisional suggestions");
+            if ribbon::refresh(ui, !busy, "Refresh tags").clicked() {
+                self.start(Job::Load);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.ocr_kind, 0, "All media");
+            ui.selectable_value(&mut self.ocr_kind, 1, "Videos");
+            ui.selectable_value(&mut self.ocr_kind, 2, "Still images");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Category");
+            egui::ComboBox::from_id_salt("ocr-category")
+                .selected_text(if self.ocr_category.is_empty() {
+                    "All"
+                } else {
+                    &self.ocr_category
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.ocr_category, String::new(), "All");
+                    for category in classification::CATEGORIES
+                        .iter()
+                        .chain(classification::LEGACY_CATEGORIES)
+                    {
+                        ui.selectable_value(&mut self.ocr_category, (*category).into(), *category);
+                    }
+                });
+            ui.selectable_value(&mut self.ocr_saved_filter, None, "All OCR results");
+            ui.selectable_value(&mut self.ocr_saved_filter, Some(true), "OCR complete");
+            ui.selectable_value(&mut self.ocr_saved_filter, Some(false), "OCR unfinished");
+        });
+        let filter = match self.ocr_search.filter() {
+            Ok(filter) => filter,
+            Err(err) => {
+                ui.colored_label(egui::Color32::YELLOW, err);
+                return;
+            }
+        };
+        let tags: Vec<_> = self
+            .ocr_tag
+            .split(',')
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let matches: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| filter.matches(&row.media, row.date, row.transcript, row.tags))
+            .filter(|row| {
+                self.ocr_category.is_empty() || row.category.as_ref() == Some(&self.ocr_category)
+            })
+            .filter(|row| {
+                self.ocr_saved_filter
+                    .is_none_or(|want| row.saved_stages()[3] == want)
+            })
+            .filter(|row| self.ocr_kind == 0 || (self.ocr_kind == 2) == row.media.is_still())
+            .filter(|row| {
+                if tags.is_empty() {
+                    return true;
+                }
+                if row.approval != Some(true) && !self.ocr_provisional {
+                    return false;
+                }
+                let contains = |t: &String| {
+                    row.tag_names
+                        .iter()
+                        .any(|r| r.to_lowercase().contains(t.as_str()))
+                };
+                if self.ocr_and_tags {
+                    tags.iter().all(contains)
+                } else {
+                    tags.iter().any(contains)
+                }
+            })
+            .map(|r| r.media.key.clone())
+            .collect();
+        let match_keys: HashSet<_> = matches.iter().collect();
+        let recommended: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|r| match_keys.contains(&r.media.key))
+            .filter(|r| {
+                ocr_policy::recommend(
+                    &self.config.ocr_rules,
+                    r.media.is_still(),
+                    &r.tag_names,
+                    r.approval == Some(true),
+                    self.ocr_provisional,
+                )
+                .0 == ocr_policy::Action::Recommend
+            })
+            .map(|r| r.media.key.clone())
+            .collect();
+        ui.label(format!("{} recommended", recommended.len()));
+        if ui
+            .add_enabled(
+                !busy && !recommended.is_empty(),
+                egui::Button::new("Select recommended media"),
+            )
+            .clicked()
+        {
+            self.selected = recommended.into_iter().collect();
+        }
+        ui.label(format!(
+            "{} matching media · {} selected (selection may include other filters)",
+            matches.len(),
+            self.selected.len()
+        ));
+        if ui
+            .add_enabled(
+                !busy && !matches.is_empty(),
+                egui::Button::new("Select matching media"),
+            )
+            .clicked()
+        {
+            self.selected = matches.iter().cloned().collect();
+        }
+        if ui
+            .add_enabled(!busy, egui::Button::new("Clear selection"))
+            .clicked()
+        {
+            self.selected.clear();
+        }
+        if ui
+            .add_enabled(
+                !busy && !self.selected.is_empty(),
+                egui::Button::new("Apply approved recommended intervals to selected videos"),
+            )
+            .clicked()
+        {
+            for r in &mut self.rows {
+                if r.media.is_still()
+                    || !self.selected.contains(&r.media.key)
+                    || !match_keys.contains(&r.media.key)
+                {
+                    continue;
+                }
+                let (action, interval, _) = ocr_policy::recommend(
+                    &self.config.ocr_rules,
+                    false,
+                    &r.tag_names,
+                    r.approval == Some(true),
+                    false,
+                );
+                if action != ocr_policy::Action::Recommend || r.approval != Some(true) {
+                    continue;
+                }
+                if let Some(ms) = interval {
+                    if self.config.set_ocr_interval(&r.media, Some(ms)).is_ok() {
+                        r.compatible[3] = false;
+                    }
+                }
+            }
+            self.example_verification.reset();
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("ocr-targets")
+            .max_height(220.)
+            .show_rows(ui, 24., matches.len(), |ui, range| {
+                for n in range {
+                    let key = &matches[n];
+                    if let Some(r) = self.rows.iter_mut().find(|r| &r.media.key == key) {
+                        let mut checked = self.selected.contains(key);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !busy,
+                                    egui::Checkbox::new(&mut checked, &r.media.relative),
+                                )
+                                .changed()
+                            {
+                                if checked {
+                                    self.selected.insert(key.clone());
+                                } else {
+                                    self.selected.remove(key);
+                                }
+                            }
+                            ui.label(if r.media.is_still() {
+                                "Still image · manual selection"
+                            } else if r.approval == Some(true) {
+                                "Video · approved tags"
+                            } else {
+                                "Video · review tags"
+                            });
+                            ui.label(if r.ocr_samples.is_some() {
+                                "Saved OCR"
+                            } else {
+                                "No OCR"
+                            });
+                            let (action, interval, reason) = ocr_policy::recommend(
+                                &self.config.ocr_rules,
+                                r.media.is_still(),
+                                &r.tag_names,
+                                r.approval == Some(true),
+                                self.ocr_provisional,
+                            );
+                            ui.label(format!(
+                                "{}{}",
+                                action.label(),
+                                interval.map(|ms| format!(" · {ms} ms")).unwrap_or_default()
+                            ))
+                            .on_hover_text(reason);
+                            if !r.media.is_still() {
+                                let mut ms = self.config.ocr_interval(&r.media);
+                                if ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::DragValue::new(&mut ms)
+                                            .range(100..=60_000)
+                                            .suffix(" ms"),
+                                    )
+                                    .on_hover_text("Actual video sampling interval")
+                                    .changed()
+                                {
+                                    if self.config.set_ocr_interval(&r.media, Some(ms)).is_ok() {
+                                        r.compatible[3] = false;
+                                        self.example_verification.reset();
+                                    }
+                                }
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("Default"))
+                                    .clicked()
+                                {
+                                    if self.config.set_ocr_interval(&r.media, None).is_ok() {
+                                        r.compatible[3] = false;
+                                        self.example_verification.reset();
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        ui.label("Per-video intervals apply only to the current source revision. Save a new configuration in Options to persist them. Still images are recognized once.");
+        ui.label(format!(
+            "Default sampling: {} ms · {}. Change in Options → OCR.",
+            self.config.sample_interval_ms,
+            if self.config.ocr_file_extraction {
+                if self.config.ocr_keep_screenshots {
+                    "keep screenshots"
+                } else {
+                    "temporary screenshots"
+                }
+            } else {
+                "in-memory decoder"
+            }
+        ));
+        self.estimate_storage_button(ui, busy);
+        self.show_storage_forecast(ui, &[Stage::Ocr], self.force, false);
+        if self.selected.len() == self.rows.len() && !self.selected.is_empty() {
+            ui.checkbox(
+                &mut self.confirm_library,
+                "Confirm entire library (all discovered media)",
+            );
+        } else {
+            self.confirm_library = false;
+        }
+        let confirmed = self.selected.len() != self.rows.len() || self.confirm_library;
+        let visible_selection = self.selected.iter().all(|key| match_keys.contains(key));
+        if !visible_selection {
+            ui.label("Clear or replace selection before running this filtered set.");
+        }
+        let selected_ready = self
+            .rows
+            .iter()
+            .filter(|r| self.selected.contains(&r.media.key))
+            .all(|r| {
+                if r.media.is_still() {
+                    self.config.discover_still_images
+                        && !self.config.direct_stream
+                        && self.stage_ready[4]
+                } else {
+                    self.stage_ready[3]
+                }
+            });
+        if ui
+            .add_enabled(
+                !busy
+                    && self.ready
+                    && selected_ready
+                    && !self.selected.is_empty()
+                    && confirmed
+                    && visible_selection,
+                egui::Button::new("Run OCR on selected media"),
+            )
+            .clicked()
+        {
+            self.start(Job::Stages([false, false, false, true, false]));
+        }
+        if ui.button("Review classification").clicked() {
+            self.ocr_open = false;
+            self.stage_page = 2;
+        }
+        ui.separator();
+        self.show_evidence(ui, busy);
+    }
+
     fn show_stage_controls(&mut self, ui: &mut egui::Ui, busy: bool) {
-        let ready = [
+        let mut ready = [
             self.stage_ready[0],
             self.stage_ready[1],
             self.stage_ready[0],
             self.stage_ready[3],
             self.stage_ready[2],
         ];
-        if self.config.direct_stream && self.stages_selected[3] {
-            ui.label(
-                "Text from Video uses the local range bridge in direct-stream mode; may be slower.",
-            );
+        let targets = || {
+            self.rows
+                .iter()
+                .filter(|r| self.selected.is_empty() || self.selected.contains(&r.media.key))
+        };
+        let has_video = targets().any(|r| !r.media.is_still());
+        let has_image = targets().any(|r| r.media.is_still());
+        ready[3] = (!has_video || self.stage_ready[3])
+            && (!has_image
+                || (self.stage_ready[4]
+                    && !self.config.direct_stream
+                    && self.config.discover_still_images));
+        if !has_video {
+            for i in [0, 1, 2, 4] {
+                ready[i] = true;
+            }
         }
-        if self.stages_selected[1] && !self.stages_selected[0] {
-            ui.label("Transcribe requires a validated WAV. Select Extract WAV if missing.");
-        }
-        ui.add_enabled(!busy, egui::Checkbox::new(&mut self.config.include_required_wav, "Include required WAV"))
+        ui.add_enabled(!busy, egui::Checkbox::new(&mut self.config.include_required_wav, "Automatically extract required audio"))
             .on_hover_text("Explicit permission to extract or reuse WAV before speech or enabled sound classification. Also applies to automatic jobs; saved batches retain their stage plan.");
         ui.add_enabled(
             !busy,
-            egui::Checkbox::new(&mut self.force, "Create a new version"),
-        );
-        if stage_plan::needs_wav(&selected_stages(self.stages_selected), self.config.sound)
-            && self.config.include_required_wav
-        {
-            ui.label("Plan includes Extract WAV before other stages; valid matching WAV may be reused unless Force is enabled.");
+            egui::Checkbox::new(&mut self.force, "Reprocess completed stages"),
+        ).on_hover_text("Save a separate version of selected stages even if compatible results exist. Old artifacts are preserved; this may require more space.");
+        // Keep legacy flag identities; explicit confirmation is required for whole-library targets.
+        let all_targets = self.selected.is_empty() || self.selected.len() == self.rows.len();
+        if all_targets {
+            ui.add_enabled(
+                !busy,
+                egui::Checkbox::new(
+                    &mut self.confirm_library,
+                    "Confirm entire library (all discovered media)",
+                ),
+            );
+        } else {
+            self.confirm_library = false;
         }
-        // No selection means all discovered videos, exactly as the worker uses.
         let mut total = 0usize;
         let mut saved = [0usize; 5];
         for r in self
@@ -2778,17 +3649,17 @@ impl App {
                 saved[n] += usize::from(done);
             }
         }
+        ui.label(format!("Processing targets: {total}"));
+        let library_confirmed = !all_targets || self.confirm_library;
         ui.horizontal_wrapped(|ui| {
-            for (n, ((stage, label), selected)) in RUNNABLE_STAGES
-                .iter()
-                .zip(&mut self.stages_selected)
-                .enumerate()
-            {
+            for n in [0, 1, 2, 4, 3] {
+                let (stage, label) = RUNNABLE_STAGES[n];
+                let selected = &mut self.stages_selected[n];
                 ui.vertical(|ui| {
                     ui.add_enabled_ui(!busy, |ui| {
                         ribbon::stage_checkbox_saved(
                             ui,
-                            *stage,
+                            stage,
                             label,
                             selected,
                             !self.force && total > 0 && saved[n] == total,
@@ -2807,7 +3678,9 @@ impl App {
                         stage_plan::resolve(selected_stages(selected), include_wav, sound);
                     let selected = RUNNABLE_STAGES.map(|(stage, _)| resolved.contains(&stage));
                     !busy
+                        && library_confirmed
                         && self.ready
+                        && (has_video || (has_image && selected[3]))
                         && selected.iter().any(|checked| *checked)
                         && selected
                             .into_iter()
@@ -2834,6 +3707,31 @@ impl App {
                 }
             });
         });
+        if self.config.direct_stream && self.stages_selected[3] {
+            ui.label(
+                "Text from Video uses the local range bridge in direct-stream mode; may be slower.",
+            );
+        }
+        if self.stages_selected[1] && !self.stages_selected[0] {
+            ui.label("Transcribe requires a validated WAV. Select Extract WAV if missing.");
+        }
+        if stage_plan::needs_wav(&selected_stages(self.stages_selected), self.config.sound)
+            && self.config.include_required_wav
+        {
+            ui.label("Plan includes Extract WAV before other stages; valid matching WAV may be reused unless Force is enabled.");
+        }
+        let plan = stage_plan::resolve(
+            selected_stages(self.stages_selected),
+            self.config.include_required_wav,
+            self.config.sound,
+        );
+        self.estimate_storage_button(ui, busy);
+        self.show_storage_forecast(ui, &plan, self.force, true);
+        if plan.len() != 5 {
+            egui::CollapsingHeader::new("Run-all storage forecast").show(ui, |ui| {
+                self.show_storage_forecast(ui, &selected_stages([true; 5]), self.force, true);
+            });
+        }
     }
     fn show_library(&mut self, ui: &mut egui::Ui, busy: bool) {
         ui.horizontal_wrapped(|ui| {
@@ -2850,7 +3748,10 @@ impl App {
                 self.start(Job::Load);
             }
             for (name, job) in [
-                ("Scan & run automatic stages", Job::Scan),
+                (
+                    "Scan (automatic stages held until storage limits are verified)",
+                    Job::Scan,
+                ),
                 ("Recover scan", Job::RecoverScan),
                 ("Resume batch", Job::Resume),
                 ("Benchmark Whisper", Job::Benchmark),
@@ -2875,7 +3776,7 @@ impl App {
                 }
             }
         });
-        ui.label("With no selection, processing applies to every discovered video. Dimmed stages have saved results or are not applicable; Run rechecks compatibility. Create a new version overrides reuse.");
+        ui.label("With no selection, Run requires confirmation of every discovered video. Dimmed stages have saved results or are not applicable; Run rechecks compatibility. Reprocessing saves a separate version.");
         ui.horizontal(|ui| {
             ui.label("Search");
             if ui.text_edit_singleline(&mut self.search.text).changed() {
@@ -2946,10 +3847,41 @@ impl App {
     }
 
     fn show_settings(&mut self, ui: &mut egui::Ui, busy: bool) {
-        ui.heading("Application settings");
+        ui.heading(match self.tab {
+            4 => "Storage",
+            5 => "Qwen",
+            6 => "OCR",
+            7 => "Thermal & GPU",
+            _ => "Application settings",
+        });
         let old = serde_json::to_vec(&self.config).ok();
+        let previous_output = self.config.output.clone();
+        let mut bind = false;
         ui.add_enabled_ui(!busy, |ui| {
-            application_fields(ui, &mut self.config);
+            match self.tab {
+                4 => {
+                    storage_fields(ui, &mut self.config);
+                    if previous_output != self.config.output { self.config.output_identity = None; }
+                    ui.label(if self.config.output_identity.is_some() { "Saved directory identity bound" } else { "Output directory identity not bound" });
+                    bind = ui.button("Bind intended output directory").on_hover_text("Only after verifying that this is the intended disk or share. Rebinding after a remount is an explicit decision. Save a new configuration to persist.").clicked();
+                    if let Some((output, free, at)) = &self.storage_capacity {
+                        if output == &self.config.output {
+                            ui.label(format!("Last available space: {} ({} s ago)", library::source_size(u128::from(*free)), at.elapsed().as_secs()));
+                        }
+                    }
+                },
+                5 => vision_settings_ui(ui, &mut self.config),
+                6 => ocr_fields(ui, &mut self.config),
+                7 => {
+                    ui.label("GPU-first protection remains enabled. Critical and unavailable telemetry hold dispatch. Active units may finish before a safe switch.");
+                    let p=&mut self.config.thermal_policy;
+                    ui.checkbox(&mut p.allow_cpu_fallback,"Allow supported CPU fallback during sustained Serious pressure");
+                    ui.horizontal(|ui| { ui.label("Serious cooling delay");ui.add(egui::DragValue::new(&mut p.serious_seconds).range(10..=300).suffix(" s")); });
+                    ui.horizontal(|ui| { ui.label("Stable Nominal/Fair recovery");ui.add(egui::DragValue::new(&mut p.recovery_seconds).range(10..=300).suffix(" s")); });
+                    if let Err(e)=p.validate(){ui.label(e.to_string());}
+                },
+                _ => application_fields(ui, &mut self.config),
+            }
             ui.separator();
             ui.label(format!("Configuration: {}", self.config_path));
             field(
@@ -2972,6 +3904,9 @@ impl App {
         });
 
         self.invalidate_after_config_edit(old);
+        if bind {
+            self.start(Job::BindStorage);
+        }
     }
 
     fn show_photoprism(&mut self, ui: &mut egui::Ui, busy: bool) {
@@ -3084,30 +4019,8 @@ fn application_fields(ui: &mut egui::Ui, c: &mut Config) {
         "Only for trusted LAN; HTTP does not encrypt credentials or files.",
     );
     field(ui,"Mounted source root",&mut c.mounted_source,"Optional direct network-mounted folder matching WebDAV root; blank uses retained HTTP download cache.");
+    toggle(ui, "Discover still images", &mut c.discover_still_images, "Opt in to JPEG, PNG, HEIC/HEIF, TIFF and WebP discovery; rescan to update the library. Animated and multi-image files are rejected by the worker.");
     toggle(ui,"Direct WebDAV range streaming",&mut c.direct_stream,"Experimental; requires strong ETag, byte ranges and exact Content-Length. Blank mount required. No fallback.");
-    field(
-        ui,
-        "Output root",
-        &mut c.output,
-        "Existing separate absolute folder; local disk or mounted SMB share.",
-    );
-    ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(&mut c.output_require_smb, false, "Local / other storage");
-        ui.selectable_value(&mut c.output_require_smb, true, "Require SMB share");
-        if ui.button("Use local default path").clicked() {
-            if let Some(home) = std::env::var_os("HOME") {
-                c.output = PathBuf::from(home)
-                    .join("Movies/Auto-Media-Label Output")
-                    .to_string_lossy()
-                    .into_owned();
-                c.output_require_smb = false;
-            }
-        }
-    });
-    if c.output_require_smb {
-        ui.label("Connect the SMB share in Finder; enter its existing folder under /Volumes. Disconnected shares block jobs.");
-    }
-    ui.label("All exports, caches, logs and indexes use this root. Create the chosen folder before running Diagnostics.");
     field(ui, "FFmpeg", &mut c.ffmpeg, "Executable path or PATH name.");
     field(
         ui,
@@ -3133,12 +4046,44 @@ fn application_fields(ui: &mut egui::Ui, c: &mut Config) {
         &mut c.fixture,
         "Bundled 2-second silent WAV.",
     );
+    application_processing_fields(ui, c);
+}
+fn storage_fields(ui: &mut egui::Ui, c: &mut Config) {
+    field(
+        ui,
+        "Output root",
+        &mut c.output,
+        "Existing separate absolute folder; local disk or mounted SMB share.",
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(&mut c.output_require_smb, false, "Local / other storage");
+        ui.selectable_value(&mut c.output_require_smb, true, "Require SMB share");
+        if ui.button("Use local default path").clicked() {
+            if let Some(home) = std::env::var_os("HOME") {
+                c.output = PathBuf::from(home)
+                    .join("Movies/Auto-Media-Label Output")
+                    .to_string_lossy()
+                    .into_owned();
+                c.output_require_smb = false;
+            }
+        }
+    });
+    if c.output_require_smb {
+        ui.label("Connect the SMB share in Finder; enter its existing folder under /Volumes. Disconnected shares block jobs.");
+    }
+    ui.label("All exports, caches, logs and indexes use this root. Create the chosen folder before running Diagnostics.");
     number(
         ui,
         "Minimum free GiB",
         &mut c.min_free_gib,
         "Reserve space, no automatic cleanup.",
     );
+    number(ui, "Maximum artifact MiB", &mut c.max_artifact_mib,
+        "Per-file logical limit for Rust writers and supervised media tools. Zero disables this cap.");
+    number(ui, "Maximum job writes MiB", &mut c.max_job_mib,
+        "Cumulative allowance for guarded writes and full child output ceilings, including failed attempts. Requires a positive artifact cap. Zero disables the job allowance. Resume starts a new allowance.");
+}
+fn application_processing_fields(ui: &mut egui::Ui, c: &mut Config) {
     toggle(
         ui,
         "Apple SoundAnalysis",
@@ -3175,7 +4120,8 @@ fn application_fields(ui: &mut egui::Ui, c: &mut Config) {
         ui.add(egui::DragValue::new(&mut c.audio_workers).range(1..=4));
     });
     field(ui,"Alternate Whisper benchmark profile",&mut c.benchmark_profile,"Optional absolute path to a TOML file containing only Whisper settings. Both profiles use the same WAV prefix.");
-    toggle(ui, "Include required WAV", &mut c.include_required_wav, "Opt in to WAV extraction before speech or enabled sound classification, including automatic jobs.");
+    toggle(ui, "Automatically extract required audio", &mut c.include_required_wav, "Opt in to WAV extraction before speech or enabled sound classification, including automatic jobs.");
+    ui.label("Automatic stage preferences are retained, but automatic inference is held until storage limits are verified.");
     toggle(
         ui,
         "Auto-extract WAV",
@@ -3200,9 +4146,41 @@ fn application_fields(ui: &mut egui::Ui, c: &mut Config) {
         &mut c.auto_ocr,
         "Recognize video text after scan.",
     );
-    toggle(ui, "OCR language correction", &mut c.ocr_language_correction, "Also recognize natural-language spellings; literal readings remain searchable. Disable for faster raw-text recognition.");
     sound_settings_ui(ui, &mut c.sound_settings);
-    vision_settings_ui(ui, c);
+}
+fn ocr_fields(ui: &mut egui::Ui, c: &mut Config) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Sample interval (ms)");
+        ui.add(egui::DragValue::new(&mut c.sample_interval_ms).range(100..=60_000));
+        for (ms, label) in [(500, "0.5 s"), (700, "0.7 s"), (1000, "1 s"), (2000, "2 s")] {
+            if ui.button(label).clicked() {
+                c.sample_interval_ms = ms;
+            }
+        }
+    });
+    toggle(ui, "Experimental FFmpeg screenshot-file OCR", &mut c.ocr_file_extraction, "Extract lossless PNG screenshots and recognize them with the native file worker. Native validation pending; use disposable media only.");
+    ui.add_enabled(c.ocr_file_extraction, egui::Checkbox::new(&mut c.ocr_selected_png_encoding, "Encode only sampled frames (experimental)"))
+        .on_hover_text("Uses a persistent FFmpeg PNG encoder for selected raw frames. Disable for the earlier all-frame PNG transport if unsupported; requires native validation.");
+    ui.add_enabled(c.ocr_file_extraction, egui::Checkbox::new(&mut c.ocr_keep_screenshots, "Keep extracted screenshots"))
+        .on_hover_text("Off: remove only current-attempt screenshots after validated recognition. On: retain one per observed slot; prior exports never removed.");
+    egui::CollapsingHeader::new("Tag-based OCR recommendations (manual only)").show(ui, |ui| {
+        ui.label("These rules never run OCR or exclude media automatically. Invalid or conflicting rules require review.");
+        for (i, rule) in c.ocr_rules.iter_mut().enumerate() {
+            ui.push_id(i, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.text_edit_singleline(&mut rule.tag);
+                    egui::ComboBox::from_id_salt("action").selected_text(rule.action.label()).show_ui(ui, |ui| {
+                        for action in ocr_policy::Action::ALL { ui.selectable_value(&mut rule.action,action,action.label()); }
+                    });
+                    ui.add(egui::DragValue::new(&mut rule.interval_ms).range(100..=60_000).suffix(" ms"));
+                });
+                ui.text_edit_singleline(&mut rule.explanation);
+            });
+        }
+        if ui.button("Add rule").clicked() { c.ocr_rules.push(ocr_policy::Rule { tag:String::new(), action:ocr_policy::Action::Review, interval_ms:1000, explanation:String::new() }); }
+        if ui.button("Restore default recommendations").clicked() { c.ocr_rules=ocr_policy::defaults(); }
+    });
+    toggle(ui, "OCR language correction", &mut c.ocr_language_correction, "Also recognize natural-language spellings; literal readings remain searchable. Disable for faster raw-text recognition.");
 }
 
 fn bundle_resources(executable: Option<&Path>) -> Option<PathBuf> {
@@ -3352,6 +4330,55 @@ mod ui_tests {
     use super::*;
 
     #[test]
+    fn storage_estimate_accepts_one_thousand_selected_videos() {
+        let mut app = App::empty(Config::default(), "config.toml".into(), "Fixture".into());
+        app.ready = true;
+        for i in 0..1000 {
+            let key = format!("synthetic-{i}");
+            app.selected.insert(key.clone());
+            app.rows.push(Row {
+                media: Media {
+                    kind: webdav::MediaKind::Video,
+                    url: format!("http://127.0.0.1/{key}.mp4"),
+                    relative: format!("{key}.mp4"),
+                    etag: String::new(),
+                    modified: String::new(),
+                    bytes: Some(1),
+                    key,
+                    revision: String::new(),
+                    reliable: false,
+                },
+                compatible: [false; 5],
+                date: None,
+                audio: false,
+                transcript: false,
+                tags: false,
+                category: None,
+                vision_frames: None,
+                ocr_samples: None,
+                legacy_ocr_samples: None,
+                tag_names: vec![],
+                review: false,
+                approval: None,
+                duration: None,
+                audio_duration: None,
+                video_duration: None,
+                storage_probe: None,
+                no_audio: false,
+            });
+        }
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        let frame = context.run(egui::RawInput::default(), |ctx| app.render(ctx));
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        assert!(tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Estimate storage")
+                && node.supports_action(egui::accesskit::Action::Click)));
+    }
+
+    #[test]
     fn stage_buttons_dispatch_checked_stages_or_all_stages() {
         use egui::accesskit::{Action, ActionRequest};
         for (button, expected) in [
@@ -3362,8 +4389,8 @@ mod ui_tests {
                     Stage::Audio,
                     Stage::Transcript,
                     Stage::Vision,
-                    Stage::Ocr,
                     Stage::Classification,
+                    Stage::Ocr,
                 ],
             ),
         ] {
@@ -3373,7 +4400,40 @@ mod ui_tests {
                 "Fixture configuration".into(),
             );
             app.ready = true;
-            app.stage_ready = [true; 4];
+            app.stage_ready = [true; 5];
+            let media = Media {
+                kind: webdav::MediaKind::Video,
+                url: "http://127.0.0.1/synthetic.mp4".into(),
+                relative: "synthetic.mp4".into(),
+                etag: String::new(),
+                modified: String::new(),
+                bytes: None,
+                key: "synthetic-test-selection".into(),
+                revision: String::new(),
+                reliable: false,
+            };
+            app.rows.push(Row {
+                media,
+                compatible: [false; 5],
+                date: None,
+                audio: false,
+                transcript: false,
+                tags: false,
+                category: None,
+                vision_frames: None,
+                ocr_samples: None,
+                legacy_ocr_samples: None,
+                tag_names: vec![],
+                review: false,
+                approval: None,
+                duration: None,
+                audio_duration: None,
+                video_duration: None,
+                storage_probe: None,
+                no_audio: false,
+            });
+            app.selected.insert("synthetic-test-selection".into());
+            app.confirm_library = true;
             app.stages_selected = [true, false, false, false, false];
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
@@ -3388,7 +4448,7 @@ mod ui_tests {
                 })
                 .unwrap()
                 .0;
-            let _ = ctx.run(
+            let toggled = ctx.run(
                 egui::RawInput {
                     events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
                         action: Action::Click,
@@ -3400,7 +4460,8 @@ mod ui_tests {
                 |ctx| app.render(ctx),
             );
             assert!(app.stages_selected[2]);
-            let id = tree
+            let current = toggled.platform_output.accesskit_update.unwrap();
+            let id = current
                 .nodes
                 .iter()
                 .find(|(_, node)| {
@@ -3462,9 +4523,9 @@ mod ui_tests {
             .iter()
             .any(|(_, node)| matches!(node.label(), Some("Run" | "Run all" | "Run diagnostics"))));
         for label in [
-            "Text from Video",
-            "Include required WAV",
-            "Create a new version",
+            "Text from Video / Images",
+            "Automatically extract required audio",
+            "Reprocess completed stages",
         ] {
             assert!(
                 tree.nodes
@@ -3619,10 +4680,13 @@ impl App {
         thread::spawn(move || {
             let result = (|| -> Result<()> {
                 let root = root(&config)?;
-                let _lock = safety::lock_root(&root)?;
+                let _lock = safety::lock_configured_root(&root, &config)?;
                 let source =
                     safety::hash_bytes(&serde_json::to_vec(&(&config.source, &config.username))?);
-                let media = index::load_scan(&root, &source)?;
+                let mut media = index::load_scan(&root, &source)?;
+                if !config.discover_still_images {
+                    media.retain(|m| !m.is_still());
+                }
                 let (evidence, total) = index::search_evidence(
                     &root,
                     &media,
@@ -3635,7 +4699,7 @@ impl App {
                     &cancel,
                     |n, total| {
                         let _ = tx.send(Msg::Progress(
-                            format!("Checking/indexing evidence · {n}/{total} videos"),
+                            format!("Checking/indexing evidence · {n}/{total} media"),
                             if total == 0 {
                                 0.
                             } else {
@@ -3659,7 +4723,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if self.evidence_key.is_some() {
                 if ui
-                    .add_enabled(!busy, egui::Button::new("All videos"))
+                    .add_enabled(!busy, egui::Button::new("All media"))
                     .clicked()
                 {
                     self.evidence_key = None;
@@ -3798,12 +4862,14 @@ impl App {
                     ui.push_id((e.key.as_str(), e.start, n), |ui| {
                         if ui
                             .add_enabled(!busy, egui::Button::new(&e.filename))
-                            .on_hover_text("Open video timeline at this observation")
+                            .on_hover_text("Open media evidence")
                             .clicked()
                         {
                             target = Some((
                                 e.key.clone(),
-                                if e.time_basis == "audio_relative" || e.source == "filename" {
+                                if matches!(e.time_basis.as_str(), "audio_relative" | "image")
+                                    || e.source == "filename"
+                                {
                                     None
                                 } else {
                                     Some(e.start)
@@ -3811,7 +4877,9 @@ impl App {
                             ));
                         }
                         ui.label(e.label());
-                        if e.source == "filename" {
+                        if e.time_basis == "image" {
+                            ui.label("Image (no timestamp)");
+                        } else if e.source == "filename" {
                             ui.label("—");
                         } else {
                             let start = format_time_ms(e.start);

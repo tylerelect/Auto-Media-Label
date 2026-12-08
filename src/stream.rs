@@ -4,17 +4,31 @@ use crate::{
     safety,
     webdav::{Dav, Media},
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::{
     io::{BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+// A panicking connection handler must not strand Bridge::finish forever.
+struct ActiveConnection {
+    count: Arc<AtomicUsize>,
+    failed: Arc<AtomicBool>,
+}
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+        self.count.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 pub struct Bridge {
     pub url: String,
@@ -25,8 +39,24 @@ pub struct Bridge {
 }
 impl Bridge {
     pub fn start(dav: &Dav, m: &Media, cancel: Arc<AtomicBool>) -> Result<Self> {
+        Self::start_inner(dav, m, cancel, None)
+    }
+
+    pub fn for_probe(dav: &Dav, m: &Media, cancel: Arc<AtomicBool>) -> Result<Self> {
+        // Even small files must not be downloaded in full by a metadata probe.
+        let limit = m.bytes.unwrap_or(0).saturating_sub(1).min(4 * 1024 * 1024);
+        ensure!(limit > 0, "Metadata probe requires a known source size");
+        Self::start_inner(dav, m, cancel, Some(Arc::new(AtomicU64::new(limit))))
+    }
+
+    fn start_inner(
+        dav: &Dav,
+        m: &Media,
+        cancel: Arc<AtomicBool>,
+        probe_budget: Option<Arc<AtomicU64>>,
+    ) -> Result<Self> {
         ensure!(m.reliable&&m.bytes.is_some_and(|n|n>0),"Direct streaming requires a strong ETag and known nonzero source size; choose retained download or a trusted mount explicitly");
-        dav.verify(m)?;
+        dav.verify(m, &cancel)?;
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let token = safety::id();
@@ -43,6 +73,7 @@ impl Bridge {
                 match listener.accept() {
                     Ok((mut socket, _)) => {
                         if active.load(Ordering::Relaxed) >= 8 {
+                            let _ = socket.set_write_timeout(Some(Duration::from_millis(250)));
                             let _=socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
                             continue;
                         }
@@ -56,15 +87,19 @@ impl Bridge {
                             m.clone(),
                             token.clone(),
                         );
+                        let budget = probe_budget.clone();
                         thread::spawn(move || {
-                            let result = serve(&mut socket, &d, &m, &t, &s, &c);
+                            let _active = ActiveConnection {
+                                count: a,
+                                failed: f.clone(),
+                            };
+                            let result = serve(&mut socket, &d, &m, &t, &s, &c, budget.as_deref());
                             if result.is_err()
                                 && !s.load(Ordering::Relaxed)
                                 && !c.load(Ordering::Relaxed)
                             {
                                 f.store(true, Ordering::Relaxed);
                             }
-                            a.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -136,10 +171,11 @@ fn serve(
     token: &str,
     stop: &AtomicBool,
     cancel: &AtomicBool,
+    probe_budget: Option<&AtomicU64>,
 ) -> Result<()> {
     socket.set_nonblocking(false)?;
-    socket.set_read_timeout(Some(Duration::from_secs(10)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(10)))?;
+    socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(1)))?;
     let mut reader = BufReader::new(socket.try_clone()?);
     let mut header = Vec::new();
     let header_started = Instant::now();
@@ -153,8 +189,21 @@ fn serve(
         );
         ensure!(header.len() < 16384, "HTTP request too large");
         let mut byte = [0u8; 1];
-        reader.read_exact(&mut byte)?;
-        header.push(byte[0]);
+        match reader.read(&mut byte) {
+            Ok(0) => return Ok(()),
+            Ok(_) => header.push(byte[0]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e.into()),
+        }
         if header.ends_with(b"\r\n\r\n") {
             break;
         }
@@ -193,17 +242,38 @@ fn serve(
     // Fetch bounded conditional ranges. A long OCR pause must not keep an
     // upstream HTTP response open until its total-request deadline expires.
     // Each connection buffers at most 4 MiB and retains no file on disk.
-    const CHUNK: u64 = 4 * 1024 * 1024;
+    let chunk_bytes = if probe_budget.is_some() {
+        64 * 1024
+    } else {
+        4 * 1024 * 1024
+    };
+    let range_end = |offset: u64| -> Result<u64> {
+        let length = (b - offset + 1).min(chunk_bytes);
+        let granted = if let Some(budget) = probe_budget {
+            // Reserve before the request so parallel seeks share the same hard limit.
+            let remaining = budget
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    (left > 0).then_some(left.saturating_sub(length))
+                })
+                .map_err(|_| anyhow::anyhow!("Metadata probe reached its read limit"))?;
+            length.min(remaining)
+        } else {
+            length
+        };
+        Ok(offset + (granted - 1))
+    };
     let head = method == "HEAD";
-    let first_end = b.min(a.saturating_add(CHUNK - 1));
+    let first_end = if head { b } else { range_end(a)? };
     let mut upstream = Some(dav.range_get(
         m,
         if head && !partial {
             None
         } else {
-            Some((a, if head { b } else { first_end }))
+            Some((a, first_end))
         },
         head,
+        cancel,
+        Some(stop),
     )?);
     let status = if partial {
         "206 Partial Content"
@@ -224,22 +294,25 @@ fn serve(
         if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let end = b.min(offset.saturating_add(CHUNK - 1));
+        let end = if upstream.is_some() {
+            first_end
+        } else {
+            range_end(offset)?
+        };
         let length = (end - offset + 1) as usize;
         let mut response = match upstream.take() {
             Some(r) => r,
-            None => dav.range_get(m, Some((offset, end)), false)?,
+            None => dav.range_get(m, Some((offset, end)), false, cancel, Some(stop))?,
         };
-        let mut data = vec![0u8; length];
-        let mut read = 0;
-        while read < length {
-            if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            let n = response.read(&mut data[read..])?;
-            ensure!(n > 0, "Truncated upstream range");
-            read += n;
+        let mut data = Vec::with_capacity(length);
+        while let Some(chunk) = response.chunk(cancel, Some(stop))? {
+            ensure!(
+                chunk.len() <= length - data.len(),
+                "Upstream range exceeds expected length"
+            );
+            data.extend_from_slice(&chunk);
         }
+        ensure!(data.len() == length, "Truncated upstream range");
         drop(response);
         let mut written = 0;
         let mut last_progress = Instant::now();
