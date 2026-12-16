@@ -1,3 +1,8 @@
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+
+> Historical report. See the [current development checkpoint](DEVELOPMENT_CHECKPOINT.md) and [pilot validation](PILOT_VALIDATION.md) for later results.
+
 
 > **2026-12-04 round 3 development status:** See [current implementation audit](DEVELOPMENT_ROUND3_AUDIT.md) and the current `TEST_RESULTS.txt` at the repository root. New cumulative logical write controls, saved output identity, opt-in still-image OCR, advisory OCR rules and configurable thermal dispatch are implemented in source but not Rust-compiled or native-verified. Earlier results below are historical. All detailed acceptance requirements remain in force; 0/5 priority release gates accepted.
 
@@ -60,3 +65,5 @@ Previously ignored Rust tests (not executed): `real_media_audio_cache_and_direct
 3. Complete thermal runtime coverage, model backend validation, recovery and telemetry. Verify GPU-first operation, Critical hold, sustained Serious fallback and automatic GPU resumption on actual hardware.
 4. Implement actual FFmpeg screenshot-file extraction and image discovery, then native Apple Vision fixtures, retention, timestamp provenance and full classification/tag acceptance. Evaluate held-out accuracy before enabling model-only recommendations or automation.
 5. Follow CODEX_TEST_HANDOFF.md and PRIORITY_HANDOFF.md for production build/signing, actual helper and worker checks, and installed `/Applications` launch on M3 Max. Run an explicitly approved small pilot and record actual storage, wall time, memory and thermal/backend measurements. Do not enable unattended processing before all P0 gates and representative OCR pilot pass.
+
+Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)

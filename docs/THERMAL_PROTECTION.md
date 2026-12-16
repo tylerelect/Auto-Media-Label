@@ -1,3 +1,8 @@
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+
+> See [current pilot validation](PILOT_VALIDATION.md) for December 15–16 OCR and classification evidence. The acceptance requirements below still apply.
+
 > **Round 5 development checkpoint (2026-12-04):** Per-revision OCR intervals, immutable forecast/observed receipts, retained-byte aggregation, identity fault latching and opt-in selected-frame PNG encoding added in source. Portable transport and scoring tests passed; Rust and macOS checks blocked. All five priority gates remain open. See [current audit](DEVELOPMENT_ROUND5_AUDIT.md) and [Codex continuation prompt](CODEX_MAC_NEXT.md). Earlier results below are historical; acceptance requirements remain unchanged.
 
 
@@ -56,3 +61,5 @@ Do not promise instantaneous preemption. A long Whisper request cannot be interr
 ## Integration with configurable frame extraction
 
 The updated [Video/Image OCR and tagging design](VIDEO_IMAGE_OCR_AND_TAGGING.md) uses bounded FFmpeg extraction batches and a persistent Vision image worker. Include extraction and recognition in thermal pause checkpoints; stop scheduling new work on serious/critical pressure, avoid leaving a producer running unbounded while OCR is paused, preserve verified checkpoints and output-mount safety. GPU preference is not permission to force unsupported Apple Vision backend selection. CPU fallback only for supported runtimes under the policy above. Validate resume at 0.5, 0.7 and 1.0 s intervals with no duplicate or missing slots.
+
+Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)

@@ -49,6 +49,9 @@ pub struct Observation {
     pub cache_new_runs: usize,
     pub stage_retained: Bytes,
     pub cache_retained: Bytes,
+    /// Filesystem device IDs are scoped to this run, including after remounts.
+    pub stage_by_volume: BTreeMap<u64, Bytes>,
+    pub cache_by_volume: BTreeMap<u64, Bytes>,
 }
 
 /// Invocation-local totals. Keep unavailable attempts visible, and do not
@@ -106,6 +109,8 @@ mod totals_tests {
                 logical: 11,
                 allocated_reported: 8192,
             },
+            stage_by_volume: BTreeMap::new(),
+            cache_by_volume: BTreeMap::new(),
         };
         let mut t = Totals::default();
         t.record("ocr", Some(&o));
@@ -164,6 +169,7 @@ fn measure(
     depth: usize,
     visited: &mut usize,
     bytes: &mut Bytes,
+    by_volume: &mut BTreeMap<u64, Bytes>,
     deadline: Instant,
 ) -> Result<()> {
     ensure!(
@@ -190,10 +196,20 @@ fn measure(
         let kind = entry.file_type()?;
         ensure!(!kind.is_symlink(), "Unexpected symlink in new run");
         if kind.is_dir() {
-            measure(root, &entry.path(), depth + 1, visited, bytes, deadline)?;
+            measure(
+                root,
+                &entry.path(),
+                depth + 1,
+                visited,
+                bytes,
+                by_volume,
+                deadline,
+            )?;
         } else if kind.is_file() {
             let file = safety::open_artifact(&entry.path())?;
-            bytes.add(&file.metadata()?)?;
+            let meta = file.metadata()?;
+            bytes.add(&meta)?;
+            by_volume.entry(meta.dev()).or_default().add(&meta)?;
         } else {
             anyhow::bail!("Unexpected special file in new run");
         }
@@ -242,6 +258,8 @@ impl Snapshot {
             cache_new_runs: 0,
             stage_retained: Bytes::default(),
             cache_retained: Bytes::default(),
+            stage_by_volume: BTreeMap::new(),
+            cache_by_volume: BTreeMap::new(),
         };
         let mut visited = 0;
         for path in stage_after.difference(&self.stage_before) {
@@ -252,6 +270,7 @@ impl Snapshot {
                 0,
                 &mut visited,
                 &mut observation.stage_retained,
+                &mut observation.stage_by_volume,
                 deadline,
             )?;
         }
@@ -263,6 +282,7 @@ impl Snapshot {
                 0,
                 &mut visited,
                 &mut observation.cache_retained,
+                &mut observation.cache_by_volume,
                 deadline,
             )?;
         }

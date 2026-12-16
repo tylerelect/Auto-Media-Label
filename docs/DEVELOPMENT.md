@@ -1,3 +1,6 @@
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+
 > **Round 5 development checkpoint (2026-12-04):** Per-revision OCR intervals, immutable forecast/observed receipts, retained-byte aggregation, identity fault latching and opt-in selected-frame PNG encoding added in source. Portable transport and scoring tests passed; Rust and macOS checks blocked. All five priority gates remain open. See [current audit](DEVELOPMENT_ROUND5_AUDIT.md) and [Codex continuation prompt](CODEX_MAC_NEXT.md). Earlier results below are historical; acceptance requirements remain unchanged.
 
 > **2026-12-04 round 4:** Cancellation-aware WebDAV transport and per-attempt retained-storage observations implemented in source; new Rust tests not run. No priority release gate accepted. See [round 4 audit](DEVELOPMENT_ROUND4_AUDIT.md) and current `TEST_RESULTS.txt`. Previous results below are historical.
@@ -123,6 +126,8 @@ redistribution.
 
 ### Optional Qwen local vision
 
+Journal classification works best after **Transcribe** and **Analyze selected frames**. Local vision uses a bounded set of timestamped speech cues near the frame times and records the transcript run ID. Regenerating the transcript invalidates affected vision results. Rerun frame analysis and classification to use the new evidence. See [pilot validation](PILOT_VALIDATION.md) for tested cases and remaining limits.
+
 Provide compatible local `llama-server`, model and projector paths under
 **Options → Application Settings → Vision**. With both model paths blank, the app
 first looks for `Qwen3.5-4B-Q4_K_M.gguf` and `mmproj-Qwen3.5-4B-Q8_0.gguf` in
@@ -202,8 +207,8 @@ Keep the same output root for the same library. Use separate read-only source an
 writable output shares. When changing roots, quit Media Label and **copy** the
 whole existing root (including `scans`, `jobs`, manifests and indexes) to the new
 folder, preserving its directory structure. Keep the original as a backup. Select
-the new root, run Diagnostics and Refresh Local Results; if no snapshot exists,
-use Refresh Library (no processing). The app does not migrate or delete your data.
+the new root, run Diagnostics and Results; if no snapshot exists,
+use Library (no processing). The app does not migrate or delete your data.
 The app's existing config save policy is unchanged; save a new config and follow
 the Finder default configuration steps above to persist the chosen folder.
 
@@ -301,7 +306,7 @@ script does not perform Developer ID signing automatically.
 1. Open **Options** and inspect startup diagnostics; refresh them after changing
    tool paths. Verify the WebDAV connection, output permissions, native helper and
    only the optional model/runtime components you plan to use.
-2. Open **Stages** and **Refresh Library**. Select a single known video.
+2. Open **Stages** and **Library**. Select a single known video.
    Use **Estimate storage** on up to 32 selected videos to read bounded duration
    metadata without processing or creating source cache files. Weak or absent
    revisions and unsupported container layouts may leave estimates unknown.
@@ -372,3 +377,10 @@ that the full application builds or runs.
 
 
 **Next implementation (proposed, not current behavior):** see [Video/Image OCR and tagging design](VIDEO_IMAGE_OCR_AND_TAGGING.md) for the authoritative configurable frame extraction, tag-first workflow, UI order, and file modification map. See the priority handoff for storage and thermal gates.
+
+Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)
+
+
+## OCR pilot follow-up (2026-12-16)
+
+Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other stage artifacts validated; categories remained Unknown. See [detailed pilot output](PILOT_VALIDATION.md). Real-video OCR acceptance remains open.

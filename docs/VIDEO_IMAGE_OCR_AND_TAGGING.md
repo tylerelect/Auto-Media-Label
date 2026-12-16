@@ -1,3 +1,8 @@
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+
+> See [current pilot validation](PILOT_VALIDATION.md) for December 15–16 OCR and classification evidence. The acceptance requirements below still apply.
+
 > **Round 5 development checkpoint (2026-12-04):** Per-revision OCR intervals, immutable forecast/observed receipts, retained-byte aggregation, identity fault latching and opt-in selected-frame PNG encoding added in source. Portable transport and scoring tests passed; Rust and macOS checks blocked. All five priority gates remain open. See [current audit](DEVELOPMENT_ROUND5_AUDIT.md) and [Codex continuation prompt](CODEX_MAC_NEXT.md). Earlier results below are historical; acceptance requirements remain unchanged.
 
 
@@ -21,7 +26,7 @@ Top-level tabs, in this exact order:
 3. **Video/Image OCR** — choose media by existing tags/categories, see OCR recommendations, configure sampling, estimate storage, run OCR and search/view its outputs.
 4. **Options** — settings only, with a second navigation row (Application, Storage, Whisper, Qwen, OCR, Thermal & GPU, PhotoPrism, Diagnostics). Keep existing appearance control and all six Whisper categories/presets. Separate Qwen from general application settings. Persist settings, do not create conflicting copies. Preserve current controls for Apple Vision only, SoundAnalysis, local models, tools and automatic processing.
 
-Use consistent refresh icons/actions: Refresh Library (read-only discovery), Refresh Local Results (validate saved artifacts), Refresh Tags (reload local reviewed tag state), Refresh Evidence (rebuild/refresh validated search), and diagnostics. Opening tabs or refreshing saved results must not trigger inference, downloads or new versions. Keep cancellable background jobs and clear target counts. Explicit confirmation for entire-library jobs. Use compact sentence-case labels, keyboard focus, accessible help and light/dark themes.
+Use consistent refresh icons/actions: Library (refresh icon; read-only discovery), Results (refresh icon; validate saved artifacts), Refresh Tags (reload local reviewed tag state), Refresh Evidence (rebuild/refresh validated search), and diagnostics. Opening tabs or refreshing saved results must not trigger inference, downloads or new versions. Keep cancellable background jobs and clear target counts. Explicit confirmation for entire-library jobs. Use compact sentence-case labels, keyboard focus, accessible help and light/dark themes.
 
 ### Stage order
 
@@ -127,3 +132,10 @@ Paths below exist in the supplied archive unless marked new. Functions/structs a
 3. Synthetic 6-second captions + speech, intervals 1000/700/500 ms and custom, fractional duration/subsecond/VFR/rotation/duplicate/gap/offset/audio-tail/invalid format; verify requested slots, actual PTS, frame folder and sidecar mapping, every extracted image OCR'd or explicitly error/reused. Compare existing native and FFmpeg sample selection. Verify no repeated full decode, no per-image worker launch, safe memory/scratch limits. Short flash can be missed. TXT/CSV and search correct. Test retained and temporary images, cancellation, ENOSPC, SMB/SSD removal in disposable environments, no index publication for incomplete outputs.
 4. Tag accuracy gate above, including confusion and false-exclusion metrics. No audio-only OCR, no size-only journal assignment; explicit unknowns, reviewed tags preserved; stale and conflicting evidence handled; no unapproved automatic decisions. Separate optional refinement validated against OCR provenance. Still images including orientation, corrupted/oversized input, mixed batches and source-read-only behavior.
 5. Run all unit, external, ignored native tests with actual prerequisites; measure on M3 Max representative approved clips for per-stage wall time, OCR precision/recall, tag quality, memory, output/scratch bytes and thermal pressure. Compare screenshot transport and existing in-memory path without claiming fastest absent measurements. Verify app installed in Applications. Document all results and blockers; no 99% claim before evidence.
+
+Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)
+
+
+## OCR pilot follow-up (2026-12-16)
+
+Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other stage artifacts validated; categories remained Unknown. See [detailed pilot output](PILOT_VALIDATION.md). Real-video OCR acceptance remains open.

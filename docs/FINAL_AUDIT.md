@@ -1,5 +1,9 @@
 # macOS continuation — development validation
 
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+
+
 The active checkout is `/Users/tyler/dev/code_git/Auto-Media-Label`. It contained the identifiable Round 5 source changes and existing dirty work. No archive was imported. The existing worktree remains in place. All five priority release gates are still open.
 
 ## Confirmed defects and repairs
@@ -15,6 +19,10 @@ The active checkout is `/Users/tyler/dev/code_git/Auto-Media-Label`. It containe
 | OCR target search | The OCR tab could only narrow targets by kind and tag. | Reused the core filename/folder/date/size filters and added separate OCR category and completion filters. Search remains local. |
 | Test fixtures | Synthetic SoundAnalysis returned invalid output to the thermal probe. The real Whisper grouping test used a missing helper. | The fake answers `thermal` explicitly, and the native test requires the compiled helper. The rotation test asserts the current identity-change error while retaining its filesystem assertions. |
 | Bundle | Fresh app resources failed strict signature verification. | `scripts/build-prod.sh` seals the app with a local ad hoc signature and verifies it. ARM64 launch succeeded from a disposable Applications installation. |
+
+## December 15–16 source validation
+
+The [eight-clip pilot](PILOT_VALIDATION.md) adds actual OCR and journal classification evidence to this audit. It does not close the installed-build, oMLX, or broader accuracy gates. The execution logs and measurements below describe earlier revisions.
 
 ## Executed evidence
 
@@ -97,3 +105,10 @@ Status: incomplete. Do not treat this document as production release approval.
 ## Outstanding release gates
 
 This was not an exhaustive module-by-module audit. The app's local scan snapshot was not refreshed through its UI; use **Refresh Library** to replace the older 6,269-video snapshot. Generated output bytes cannot be predicted exactly before processing. Dedicated SMB disconnection and recovery, model accuracy, performance, and historical artifact migration remain unverified. Stalled WebDAV requests can delay cancellation up to the configured 90-second or 1,800-second timeout. Boundary checks do not prove safety for every mid-stage SMB disconnection. Completion status conservatively leaves some mounted or cached video results unconfirmed. Older macOS compatibility of local Whisper libraries is unverified.
+
+Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)
+
+
+## OCR pilot follow-up (2026-12-16)
+
+Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other stage artifacts validated; categories remained Unknown. See [detailed pilot output](PILOT_VALIDATION.md). Real-video OCR acceptance remains open.

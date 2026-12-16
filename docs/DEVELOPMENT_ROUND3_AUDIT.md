@@ -1,3 +1,8 @@
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+
+> Historical report. See the [current development checkpoint](DEVELOPMENT_CHECKPOINT.md) and [pilot validation](PILOT_VALIDATION.md) for later results.
+
 # Media Label v0.4.4 — development round 3 audit
 
 Date: 2026-12-04. **Development source, not a verified release.** This round extends the supplied continuation checkpoint, which itself extends the original partial archive. No previous source file has been removed. Version 0.4.4 is intentionally retained. No fully accepted priority release gate (0/5); this is a count of accepted gates, not a measure of implementation volume. Prior audit results are historical, not evidence for this revision.
@@ -54,3 +59,5 @@ Host: x86-64 Linux, FFmpeg 7.1.5, Swift 6.2.1 Linux. Cargo/rustc/rustfmt absent;
 New Rust tests cover cumulative guarded writers and child reservation, saved root replacement, old serialized media kind, image discovery and stage combinations, still OCR artifact validation/search/corruption, forecast applicability, queue identity, conservative recommendation conflicts and configurable thermal controller. These have not executed. Start by compiling and formatting the exact source, then run all required Cargo checks and the native/ignored suites in `CODEX_TEST_HANDOFF.md`. Run `python3 tests/still_ocr_worker.py --helper /absolute/path/to/built/diagnostics` (Pillow and actual native helper required) to exercise the persistent image protocol and rejection fixtures. `python3 tests/storage_budget_primitives.py` independently checks OS primitives but cannot replace Rust storage tests.
 
 A production acceptance run must measure storage predictions against actual allocations for every stage and combinations, test a disposable physical SSD/SMB mount and disk-full/cancellation/interrupted writes, verify thermal behavior and GPU utilization on Apple Silicon, evaluate classification on independent labeled examples, verify native video/still OCR and search, and build/sign/install and test the real application. No unattended processing until the storage and thermal gates and representative OCR pilot are accepted. This document does not supersede the original detailed specifications or acceptance criteria.
+
+Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)

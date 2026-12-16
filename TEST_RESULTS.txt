@@ -199,3 +199,9 @@ Final tree Python AST and TOML syntax: PASS (not Rust compilation)
 --- Video OCR continuation (2026-12-05) ---
 See evidence/mac-video-ocr-round6.txt for exact commands and limitations. Current standard Rust suite: 95 passed, 0 failed, 12 ignored. Positive-offset MOV native OCR passed. Variable-dimension MKV failure is fail-closed and verified to publish no validated artifact; dynamic dimension support remains open.
 PASS: native ignored OCR integration tests, 3 passed, 0 failed, 48.91 s; exact output in evidence/mac-video-ocr-round6.txt. Python selected-PNG suite could not start because Pillow is absent.
+
+2026-12-16 user pilot: real_pilot_labels_use_fresh_stage_artifacts
+2 MP4 clips, 64.29 s. 0 passed; 1 failed; 131 filtered out.
+Both: audio/transcript/vision/classification artifacts validated; OCR failed
+with Video OCR: unsupportedVideo and Raw video OCR: unknownError.
+Detailed results: docs/PILOT_VALIDATION.md. User-provided output.

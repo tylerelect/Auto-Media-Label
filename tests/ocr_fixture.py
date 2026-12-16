@@ -49,6 +49,30 @@ for (index, label) in labels.enumerated() {
         run(binary, out)
 
 
+def mixed_dimensions(out):
+    """Two silent captions, with a resolution change at the two-second boundary."""
+    if not (out / 'caption-0.png').exists():
+        if ' drawtext ' in capture('ffmpeg', '-hide_banner', '-filters'):
+            for i, caption in enumerate(('ALPHA 100', 'ALPHA 101')):
+                run('ffmpeg', '-v', 'error', '-n', '-f', 'lavfi',
+                    '-i', 'color=c=black:s=960x540',
+                    '-vf', f'drawtext=text={caption}:fontsize=70:fontcolor=white:x=(w-tw)/2:y=(h-th)/2',
+                    '-frames:v', '1', out / f'caption-{i}.png')
+        else:
+            caption_images(out)
+    for i, size in enumerate(('960:540', '640:360')):
+        run('ffmpeg', '-v', 'error', '-n', '-loop', '1', '-i', out / f'caption-{i}.png',
+            '-vf', f'scale={size},format=yuv420p', '-r', '10', '-t', '2',
+            '-c:v', 'libx264', out / f'dimensions-{i}.mp4')
+    (out / 'dimensions.txt').write_text(
+        "file 'dimensions-0.mp4'\nfile 'dimensions-1.mp4'\n", encoding='utf-8')
+    run('ffmpeg', '-v', 'error', '-n', '-f', 'concat', '-safe', '0', '-i', out / 'dimensions.txt',
+        '-c', 'copy', out / 'changing-dimensions.mkv')
+    sizes = json.loads(capture('ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_frames',
+                               '-show_entries', 'frame=width,height', '-of', 'json', out / 'changing-dimensions.mkv'))
+    assert {(frame['width'], frame['height']) for frame in sizes['frames']} == {(960, 540), (640, 360)}, sizes
+
+
 def fixture(out):
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
@@ -97,15 +121,7 @@ def fixture(out):
         '-c:a', 'aac', out / 'audio-tail.mp4')
     run('ffmpeg', '-v', 'error', '-n', '-itsoffset', '2', '-i', out / 'captions.mp4',
         '-map', '0:v:0', '-an', '-c:v', 'copy', out / 'offset-positive.mov')
-    run('ffmpeg', '-v', 'error', '-n', '-i', out / 'captions.mp4', '-map', '0:v:0', '-an',
-        '-vf', 'scale=640:360', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', out / 'small.mp4')
-    (out / 'dimensions.txt').write_text(
-        f"file '{out / 'captions.mp4'}'\nfile '{out / 'small.mp4'}'\n", encoding='utf-8')
-    run('ffmpeg', '-v', 'error', '-n', '-f', 'concat', '-safe', '0', '-i', out / 'dimensions.txt',
-        '-c', 'copy', out / 'changing-dimensions.mkv')
-    sizes = json.loads(capture('ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_frames',
-                               '-show_entries', 'frame=width,height', '-of', 'json', out / 'changing-dimensions.mkv'))
-    assert {(frame['width'], frame['height']) for frame in sizes['frames']} == {(960, 540), (640, 360)}, sizes
+    mixed_dimensions(out)
     run('ffmpeg', '-v', 'error', '-n', '-i', out / 'captions.mp4', '-t', '0.4', '-an', '-c:v', 'libx264', out / 'short.mp4')
     run('ffmpeg', '-v', 'error', '-n', '-i', out / 'captions.mp4', '-an', '-vf', "select='if(lt(t,3),not(mod(n,3)),not(mod(n,7)))'", '-fps_mode', 'vfr', '-c:v', 'libx264', out / 'vfr.mp4')
     # New FFmpeg builds require the input display-rotation override. Verify that
@@ -143,8 +159,17 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('out', type=Path)
     p.add_argument('--helper', type=Path, help='compiled macOS native diagnostics binary')
+    p.add_argument('--mixed-only', action='store_true', help='generate silent resolution-change and still OCR fixtures')
     args = p.parse_args()
-    fixture(args.out)
+    if args.mixed_only:
+        if args.helper:
+            p.error('--helper requires the full fixture set')
+        args.out.mkdir(parents=True, exist_ok=True)
+        if any(args.out.iterdir()):
+            p.error('fixture output directory must be empty')
+        mixed_dimensions(args.out)
+    else:
+        fixture(args.out)
     if args.helper:
         helper = args.helper.resolve()
         check(helper, args.out / 'captions.mp4', ['ALPHA 100','ALPHA 100','ALPHA 101','','ALPHA 100','ALPHA 100'])

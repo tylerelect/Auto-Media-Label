@@ -66,6 +66,38 @@ pub fn probe_video(
     })
 }
 
+pub fn probe_selected(
+    c: &Config,
+    dav: &crate::webdav::Dav,
+    media: &[crate::webdav::Media],
+    selected: &std::collections::HashSet<String>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut progress: impl FnMut(usize, usize),
+    mut found: impl FnMut(&crate::webdav::Media, Probe),
+) -> anyhow::Result<(usize, usize)> {
+    let targets: Vec<_> = media
+        .iter()
+        .filter(|m| selected.contains(&m.key) && !m.is_still())
+        .collect();
+    anyhow::ensure!(
+        !targets.is_empty(),
+        "Select at least one video for a storage estimate"
+    );
+    let mut measured = 0;
+    for (i, m) in targets.iter().enumerate() {
+        crate::safety::check_cancel(cancel)?;
+        progress(i, targets.len());
+        let probe = probe_video(c, dav, m, cancel).unwrap_or(Probe {
+            video_seconds: None,
+            audio_seconds: None,
+        });
+        crate::safety::check_cancel(cancel)?;
+        measured += usize::from(probe.video_seconds.is_some() || probe.audio_seconds.is_some());
+        found(m, probe);
+    }
+    Ok((measured, targets.len()))
+}
+
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct Input {
     pub kind: crate::webdav::MediaKind,
@@ -257,7 +289,7 @@ pub fn show(ui: &mut eframe::egui::Ui, f: &Forecast, c: &Config, capacity: Optio
     ));
     if f.possible_cache_bytes > 0 || f.cache_unknown > 0 {
         ui.label(format!(
-            "Possible new source cache {} ({} unknown; verified reuse may reduce this)",
+            "Possible new cache on output volume: {} ({} unknown; reuse may reduce this)",
             source_size(f.possible_cache_bytes),
             f.cache_unknown
         ));

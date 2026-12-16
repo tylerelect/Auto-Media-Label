@@ -1,5 +1,9 @@
 # Media Label instructions
 
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](docs/PILOT_VALIDATION.md) · [Next work](docs/DEVELOPMENT_CHECKPOINT.md).
+
+
 Media Label finds videos in a PhotoPrism library and creates local audio, transcripts, text recognition, and classification results. The current app is a development build. Begin with a small batch and review its results before processing a large library.
 
 ## Open and prepare
@@ -17,9 +21,9 @@ HTTP sends credentials and media without encryption. Use it only on a trusted ne
 
 ## Find media
 
-Open **Stages → Media Library** and select **Refresh Library**. This reads the source listing. Use search and filters to narrow by path, filename date, size, category, tag, and processing status. Dates depend on recognizable filenames. Select individual rows or use **Select matches**. Changing a filter does not clear earlier selections; use **Clear selection** when needed.
+Open **Stages → Media Library** and select **Library**. This reads the source listing. Use search and filters to narrow by path, filename date, size, category, tag, and processing status. Dates depend on recognizable filenames. Select individual rows or use **Select matches**. Changing a filter does not clear earlier selections; use **Clear selection** when needed.
 
-**Refresh Local Results** reloads saved results. **Recover scan** rebuilds a scan without using the previous snapshot. **Resume batch** resumes an interrupted batch when available. **Benchmark Whisper** and **Benchmark vision** measure a selected item with their configured tools.
+**Results** reloads saved results. **Recover scan** rebuilds a scan without using the previous snapshot. **Resume batch** resumes an interrupted batch when available. **Benchmark Whisper** and **Benchmark vision** measure a selected item with their configured tools.
 
 ## Estimate storage
 
@@ -42,7 +46,8 @@ Compatible completed results can be reused. **Create a new version** or **Reproc
 ## Review and search results
 
 - **Activity & Logs** shows progress, errors, and output locations. Use **Copy error** when asking for help.
-- **Classification Review** loads a selected result for inspection and approval or rejection. Music annotations can be exported when supported evidence exists.
+- **Classification Review → Load selected review** opens the local result for approval or rejection. Music annotations can be exported when supported evidence exists.
+- **Journal entry** can include a narrated everyday observation or a stationary diary. Run **Transcribe**, **Analyze selected frames** with a working local model, then **Classify**. Check the suggestion and change it if the evidence is ambiguous.
 - **Text & timeline** searches saved speech, OCR, and sound evidence. Select a video to inspect its timeline.
 - **PhotoPrism integration** verifies a selected record and saves a local label preview. It does not apply labels to PhotoPrism.
 
@@ -50,9 +55,9 @@ Compatible completed results can be reused. **Create a new version** or **Reproc
 
 Use the **Video/Image OCR** tab to filter media, select items, adjust applicable intervals, estimate storage, and choose **Run OCR on selected media**. The OCR settings control sampling and optional screenshot retention. Still-image discovery must be enabled in **Options → Application settings**, followed by a library refresh.
 
-OCR can miss text that appears between samples or is unclear. Videos that change resolution can currently fail OCR safely. Inspect results before depending on them.
+OCR can miss text that appears between samples or is unclear. Some changes in video resolution can recover by retrying in software. Unsupported inputs can still fail safely. Inspect results before depending on them.
 
-OCR works without speech and makes recognized text searchable. It does not currently feed that text into automatic classification or retag PhotoPrism. Review OCR and local classification manually. Selected-frame analysis can provide visual suggestions for silent videos.
+OCR works without speech. Search recognized text or use **OCR food evidence** in Classification Review to inspect timestamped cues and manually approve **Food** or **SF – food**. OCR alone does not assign journal categories or apply labels to PhotoPrism.
 
 ## Examples and options
 
@@ -69,3 +74,5 @@ OCR works without speech and makes recognized text searchable. It does not curre
 - **Unexpected transcript or tags:** Review the source and saved evidence. Speech recognition, music detection, OCR, and classification can make mistakes.
 
 Keep PhotoPrism originals and the output drive connected during processing. Do not disconnect the output drive during a job. Full-library storage forecasts, physical interruption recovery, and unattended operation are still being validated.
+
+Developer navigation: [Session instructions](AGENTS.md) · [Current work queue](docs/DEVELOPMENT_CHECKPOINT.md)

@@ -172,6 +172,7 @@ enum ReviewAction {
     Load,
     Approve {
         id: String,
+        ocr_id: Option<String>,
         category: String,
         labels: String,
         note: String,
@@ -393,12 +394,20 @@ fn media_row(
     let classification = classification.as_ref();
     let tr = tr.as_ref();
     let latest_vision = latest_vision.as_ref();
-    let decision = classification.and_then(|item| {
-        review::history(root, m)
-            .ok()?
-            .into_iter()
-            .find(|r| r.revision == m.revision && r.classification_id == item.artifact.id)
-    });
+    let decision = if classification.is_some() || ocr.is_some() {
+        review::history(root, m).ok().and_then(|records| {
+            records.into_iter().find(|record| {
+                review::matches_source(
+                    record,
+                    m,
+                    classification.map(|run| run.artifact.id.as_str()),
+                    ocr.as_ref().map(|run| run.artifact.id.as_str()),
+                )
+            })
+        })
+    } else {
+        None
+    };
     let approved = decision.as_ref().filter(|r| r.approved);
     let mut compatible = [false; 5];
     let stages = RUNNABLE_STAGES.map(|(stage, _)| stage);
@@ -620,7 +629,11 @@ fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
     if c.vision_model.configured() {
         check(
             tx,
-            "Optional local vision model",
+            if c.vision_model.backend == "oMLX" {
+                "oMLX local vision"
+            } else {
+                "llama.cpp local vision"
+            },
             vlm::diagnose(&c.vision_model, cancel),
         );
     }
@@ -737,38 +750,25 @@ fn worker(
         if matches!(job, Job::EstimateStorage) {
             let media = index::load_scan(&root, &source_id)?;
             let dav = Dav::connect(&c, &cancel)?;
-            let targets: Vec<_> = media
-                .iter()
-                .filter(|m| selected.contains(&m.key) && !m.is_still())
-                .collect();
-            ensure!(
-                !targets.is_empty(),
-                "Select at least one video for a storage estimate"
-            );
-            let mut measured = 0;
-            for (i, m) in targets.iter().enumerate() {
-                safety::check_cancel(&cancel)?;
-                let _ = tx.send(Msg::Progress(
-                    format!("Reading metadata · {} of {}", i + 1, targets.len()),
-                    i as f32 / targets.len() as f32,
-                ));
-                let probe = storage_plan::probe_video(&c, &dav, m, &cancel).unwrap_or(
-                    storage_plan::Probe {
-                        video_seconds: None,
-                        audio_seconds: None,
-                    },
-                );
-                safety::check_cancel(&cancel)?;
-                measured +=
-                    usize::from(probe.video_seconds.is_some() || probe.audio_seconds.is_some());
-                let _ = tx.send(Msg::StorageProbe(m.key.clone(), m.revision.clone(), probe));
-            }
+            let (measured, total) = storage_plan::probe_selected(
+                &c,
+                &dav,
+                &media,
+                &selected,
+                &cancel,
+                |i, total| {
+                    let _ = tx.send(Msg::Progress(
+                        format!("Reading metadata · {} of {total}", i + 1),
+                        i as f32 / total as f32,
+                    ));
+                },
+                |m, probe| {
+                    let _ = tx.send(Msg::StorageProbe(m.key.clone(), m.revision.clone(), probe));
+                },
+            )?;
             status(
                 &tx,
-                format!(
-                    "Storage metadata: {measured}/{} videos with durations",
-                    targets.len()
-                ),
+                format!("Storage metadata: {measured}/{total} videos with durations"),
             );
             return Ok(());
         }
@@ -1209,11 +1209,7 @@ fn worker(
                                 Ok(saved)
                             }
                             Stage::Ocr => {
-                                if m.is_still() {
-                                    still_ocr::analyze(&c, &root, &dav, m, &cancel, force, progress)
-                                } else {
-                                    ocr::analyze(&c, &root, &dav, m, &cancel, force, progress)
-                                }
+                                ocr::analyze(&c, &root, &dav, m, &cancel, force, progress)
                             }
                             Stage::Classification => {
                                 pipeline::classify(&c, &root, m, force, &cancel, progress)
@@ -1590,6 +1586,7 @@ struct App {
     review_note: String,
     review_status: String,
     approved_category: String,
+    review_food_ocr: Option<String>,
     category_filter: String,
     tag_filter: String,
     evidence_query: String,
@@ -1709,6 +1706,7 @@ impl App {
             review_note: String::new(),
             review_status: String::new(),
             approved_category: String::new(),
+            review_food_ocr: None,
             category_filter: String::new(),
             tag_filter: String::new(),
             evidence_query: String::new(),
@@ -1852,9 +1850,15 @@ impl App {
                     }
                     Ok(Msg::ReviewLoaded(loaded)) => {
                         let (media, review) = *loaded;
-                        let current = review.history.iter().find(|r| {
-                            r.revision == media.revision && r.classification_id == review.id
+                        let current = review.history.iter().find(|record| {
+                            review::matches_source(
+                                record,
+                                &media,
+                                Some(&review.id),
+                                review.food_ocr.as_ref().map(|ocr| ocr.id.as_str()),
+                            )
                         });
+                        self.review_food_ocr = None;
                         self.approved_category = current
                             .and_then(|r| r.category.clone())
                             .unwrap_or_else(|| review.category.clone());
@@ -2688,6 +2692,7 @@ impl App {
                     ReviewAction::Load => (String::new(), true),
                     ReviewAction::Approve {
                         id,
+                        ocr_id,
                         category,
                         labels,
                         note,
@@ -2695,7 +2700,7 @@ impl App {
                         review::save_category_locked(
                             &root,
                             &media,
-                            &id,
+                            (&id, ocr_id.as_deref()),
                             Some(&category),
                             &labels,
                             &note,
@@ -2749,7 +2754,7 @@ impl App {
         if ui
             .add_enabled(
                 !busy && local_ready && self.selected.len() == 1,
-                egui::Button::new("Load selected classification"),
+                egui::Button::new("Load selected review"),
             )
             .clicked()
         {
@@ -2763,9 +2768,12 @@ impl App {
             }
         }
         if let (Some(media), Some(data)) = (&self.review_media, &self.review_data) {
+            let ocr_only = data.food_ocr.as_ref().is_some_and(|ocr| ocr.id == data.id);
             ui.label(&media.relative);
-            ui.label(format!("Suggested category: {}", data.category));
-            ui.label(format!("Semantic analysis: {}", data.semantic_status));
+            if !ocr_only {
+                ui.label(format!("Suggested category: {}", data.category));
+                ui.label(format!("Semantic analysis: {}", data.semantic_status));
+            }
             if let Some(issue) = &data.semantic_issue {
                 ui.collapsing("Semantic analysis error", |ui| {
                     ui.label(issue);
@@ -2784,7 +2792,14 @@ impl App {
                 badge.on_hover_text(basis);
             }
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Open classification folder").clicked() {
+                if ui
+                    .button(if ocr_only {
+                        "Open OCR folder"
+                    } else {
+                        "Open classification folder"
+                    })
+                    .clicked()
+                {
                     if let Err(error) = open_output(&data.folder) {
                         self.review_status = format!("{error:#}");
                     }
@@ -2902,10 +2917,15 @@ impl App {
                                 } else {
                                     "Rejected"
                                 };
-                                let lineage = if record.classification_id == data.id {
-                                    "Current classification"
+                                let lineage = if review::matches_source(
+                                    record,
+                                    media,
+                                    Some(&data.id),
+                                    data.food_ocr.as_ref().map(|ocr| ocr.id.as_str()),
+                                ) {
+                                    "Current evidence"
                                 } else {
-                                    "Earlier classification"
+                                    "Earlier evidence"
                                 };
                                 ui.label(format!(
                                     "{status} · {} · {lineage}",
@@ -2920,6 +2940,29 @@ impl App {
                 });
             }
             ui.add_enabled_ui(!busy && local_ready, |ui| {
+                let food_category = if data.sf_status == Some(true) {
+                    "SF – food"
+                } else {
+                    "Food"
+                };
+                if let Some(ocr) = &data.food_ocr {
+                    if ocr.cues.is_empty() {
+                        ui.label("No clear food cues in saved OCR");
+                    } else {
+                        ui.collapsing(
+                            format!("OCR food evidence · {} ms interval", ocr.interval_ms),
+                            |ui| {
+                                for (at, text) in &ocr.cues {
+                                    ui.label(format!("{}  {}", format_time_ms(*at), text));
+                                }
+                                if ui.button(format!("Use {food_category}")).clicked() {
+                                    self.approved_category = food_category.into();
+                                    self.review_food_ocr = Some(ocr.id.clone());
+                                }
+                            },
+                        );
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.label("Approved category");
                     egui::ComboBox::from_id_salt("approved-category")
@@ -2942,6 +2985,10 @@ impl App {
                     if ui.button("Approve").clicked() {
                         requested = Some(ReviewAction::Approve {
                             id: data.id.clone(),
+                            ocr_id: self
+                                .review_food_ocr
+                                .clone()
+                                .filter(|_| self.approved_category == food_category),
                             category: self.approved_category.clone(),
                             labels: self.review_labels.clone(),
                             note: self.review_note.clone(),
@@ -3288,6 +3335,10 @@ impl App {
             if ui.button("Reset search").clicked() {
                 self.ocr_search = library::Search::default();
                 self.ocr_category.clear();
+                self.ocr_tag.clear();
+                self.ocr_and_tags = false;
+                self.ocr_provisional = false;
+                self.ocr_kind = 0;
                 self.ocr_saved_filter = None;
             }
         });
@@ -3356,7 +3407,7 @@ impl App {
                 if tags.is_empty() {
                     return true;
                 }
-                if row.approval != Some(true) && !self.ocr_provisional {
+                if !ocr_policy::visible_tags(row.approval, self.ocr_provisional) {
                     return false;
                 }
                 let contains = |t: &String| {
@@ -3378,12 +3429,13 @@ impl App {
             .iter()
             .filter(|r| match_keys.contains(&r.media.key))
             .filter(|r| {
-                ocr_policy::recommend(
+                ocr_policy::recommend_for_category(
                     &self.config.ocr_rules,
                     r.media.is_still(),
                     &r.tag_names,
                     r.approval == Some(true),
-                    self.ocr_provisional,
+                    self.ocr_provisional && r.approval.is_none(),
+                    r.category.as_deref(),
                 )
                 .0 == ocr_policy::Action::Recommend
             })
@@ -3433,12 +3485,13 @@ impl App {
                 {
                     continue;
                 }
-                let (action, interval, _) = ocr_policy::recommend(
+                let (action, interval, _) = ocr_policy::recommend_for_category(
                     &self.config.ocr_rules,
                     false,
                     &r.tag_names,
                     r.approval == Some(true),
                     false,
+                    r.category.as_deref(),
                 );
                 if action != ocr_policy::Action::Recommend || r.approval != Some(true) {
                     continue;
@@ -3485,12 +3538,13 @@ impl App {
                             } else {
                                 "No OCR"
                             });
-                            let (action, interval, reason) = ocr_policy::recommend(
+                            let (action, interval, reason) = ocr_policy::recommend_for_category(
                                 &self.config.ocr_rules,
                                 r.media.is_still(),
                                 &r.tag_names,
                                 r.approval == Some(true),
-                                self.ocr_provisional,
+                                self.ocr_provisional && r.approval.is_none(),
+                                r.category.as_deref(),
                             );
                             ui.label(format!(
                                 "{}{}",
@@ -3735,13 +3789,13 @@ impl App {
     }
     fn show_library(&mut self, ui: &mut egui::Ui, busy: bool) {
         ui.horizontal_wrapped(|ui| {
-            if ribbon::refresh(ui, !busy && self.ready, "Refresh Library")
+            if ribbon::refresh(ui, !busy && self.ready, "Library")
                 .on_hover_text("Rediscover videos over read-only WebDAV; does not run stages.")
                 .clicked()
             {
                 self.start(Job::RefreshScan);
             }
-            if ribbon::refresh(ui, !busy, "Refresh Local Results")
+            if ribbon::refresh(ui, !busy, "Results")
                 .on_hover_text("Reload local results without contacting PhotoPrism.")
                 .clicked()
             {
@@ -3760,12 +3814,20 @@ impl App {
                 let ready = match job {
                     Job::Benchmark => self.stage_ready[1] && self.selected.len() == 1,
                     Job::VisionBenchmark => {
-                        self.selected.len() == 1 && self.config.vision_model.configured()
+                        self.selected.len() == 1
+                            && self.config.vision_model.configured()
+                            && self.config.vision_model.backend == "llama.cpp"
                     }
                     _ => true,
                 };
                 let button = ui.add_enabled(!busy && self.ready && ready, egui::Button::new(name));
-                let button = if matches!(job, Job::RecoverScan) {
+                let button = if matches!(job, Job::VisionBenchmark)
+                    && self.config.vision_model.backend == "oMLX"
+                {
+                    button.on_disabled_hover_text(
+                        "Cold/warm benchmark requires app-managed llama.cpp.",
+                    )
+                } else if matches!(job, Job::RecoverScan) {
                     button
                         .on_hover_text("Ignore the previous snapshot. Prior records stay on disk.")
                 } else {
@@ -4284,28 +4346,49 @@ fn vision_settings_ui(ui: &mut egui::Ui, c: &mut Config) {
         &mut c.vision_model.disabled,
         "Skip Qwen on selected frames; retain model settings. Text from Video is unaffected.",
     );
-    ui.horizontal(|ui| {
-        ui.label("Qwen GPU layers").on_hover_text("Number of model layers offloaded to the GPU. 0 uses the CPU; 99 offloads all supported layers. This does not cap GPU utilization or Apple Vision.");
-        ui.add(egui::DragValue::new(&mut c.vision_model.gpu_layers).range(0..=99));
-    });
-    field(
-        ui,
-        "Local vision server",
-        &mut c.vision_model.server,
-        "Leave blank to find llama-server on PATH or in LM Studio.",
-    );
-    field(
-        ui,
-        "Vision model GGUF",
-        &mut c.vision_model.weights,
-        "Absolute path to local weights. Leave both GGUF paths blank to use the Qwen pair in models/ if present.",
-    );
-    field(
-        ui,
-        "Vision projector GGUF",
-        &mut c.vision_model.projector,
-        "Absolute path to the matching projector.",
-    );
+    egui::ComboBox::from_label("Inference backend")
+        .selected_text(c.vision_model.backend.as_str())
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut c.vision_model.backend, "oMLX".into(), "oMLX");
+            ui.selectable_value(&mut c.vision_model.backend, "llama.cpp".into(), "llama.cpp");
+        });
+    if c.vision_model.backend == "oMLX" {
+        field(
+            ui,
+            "oMLX URL",
+            &mut c.vision_model.base_url,
+            "Local server only; run diagnostics after changing.",
+        );
+        field(
+            ui,
+            "Vision model ID",
+            &mut c.vision_model.model_id,
+            "Leave blank to discover a compatible model; diagnostics reports the selected ID.",
+        );
+    } else {
+        ui.horizontal(|ui| {
+            ui.label("Qwen GPU layers").on_hover_text("Number of model layers offloaded to the GPU. 0 uses the CPU; 99 offloads all supported layers. This does not cap GPU utilization or Apple Vision.");
+            ui.add(egui::DragValue::new(&mut c.vision_model.gpu_layers).range(0..=99));
+        });
+        field(
+            ui,
+            "Local vision server",
+            &mut c.vision_model.server,
+            "Leave blank to find llama-server on PATH or in LM Studio.",
+        );
+        field(
+            ui,
+            "Vision model GGUF",
+            &mut c.vision_model.weights,
+            "Absolute path to local weights. Leave both GGUF paths blank to use the Qwen pair in models/ if present.",
+        );
+        field(
+            ui,
+            "Vision projector GGUF",
+            &mut c.vision_model.projector,
+            "Absolute path to the matching projector.",
+        );
+    }
     toggle(
         ui,
         "Send a contact sheet",
@@ -4854,7 +4937,7 @@ impl App {
             .num_columns(4)
             .striped(true)
             .show(ui, |ui| {
-                for h in ["Video / source", "Source", "Time", "Text"] {
+                for h in ["Media", "Source", "Time", "Text"] {
                     ui.strong(h);
                 }
                 ui.end_row();

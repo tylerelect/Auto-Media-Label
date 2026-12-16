@@ -1177,7 +1177,7 @@ pub(crate) fn classification_fingerprint(
         &c.sound_settings,
         c.estimate_tone,
         os.trim(),
-        "classification-v9-media-form",
+        "classification-v17-session-evidence",
     ))?);
     Ok((helper_hash, fp))
 }
@@ -1230,15 +1230,19 @@ pub fn classify(
         .artifact
         .id
         .clone();
-    let visual = if let Some(vision) = &vision {
+    let (mut visual, vision_transcript_id) = if let Some(vision) = &vision {
         let report: Value = safety::read_json(&vision.path.join("vision.json"))?;
-        report
+        let evidence = report
             .get("evidence")
             .map(|evidence| serde_json::from_value(evidence.clone()))
             .transpose()?
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (
+            evidence,
+            report["transcript_id"].as_str().map(str::to_owned),
+        )
     } else {
-        crate::vision::VisualEvidence::default()
+        (crate::vision::VisualEvidence::default(), None)
     };
     let model_lookup = use_ollama.then(|| ollama_digest(c)).transpose();
     let model_digest = model_lookup
@@ -1322,10 +1326,29 @@ pub fn classify(
         },
         Err(error) => return Err(error),
     };
-    let primary_category = crate::classification::fuse_topic(&semantic, &visual);
+    let has_speech = tr.as_ref().is_some_and(|transcript| {
+        vision_transcript_id
+            .as_ref()
+            .is_none_or(|id| *id == transcript.artifact.id)
+            && transcript.artifact.detail["cue_count"]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+    });
+    crate::classification::resolve_keyboard(&sounds, &mut visual);
+    let primary_category = crate::classification::fuse_topic(&semantic, &visual, has_speech);
+    let sf_status = crate::classification::short_form_status(primary_category, visual.sf_status);
+    let sf_basis = if crate::classification::session_category(&semantic.category).is_some() {
+        Some(format!("Transcript evidence of {}", semantic.category))
+    } else {
+        visual.sf_basis.clone()
+    };
     let apparent_tone = crate::classification::apparent_tone(&semantic);
     tags.extend(crate::classification::signal_tags(&sounds, &visual));
-    tags.push(crate::ocr_policy::propose(&semantic, &visual));
+    tags.push(crate::ocr_policy::propose(
+        &semantic,
+        &visual,
+        primary_category,
+    ));
     for evidence in &semantic.evidence {
         for label in &evidence.tags {
             if !tags.iter().any(|tag| tag.label.eq_ignore_ascii_case(label)) {
@@ -1367,7 +1390,7 @@ pub fn classify(
     let assessment = crate::classification::assessment(&tags, &visual, audio_assessed);
     safety::json_new(
         &p.join("classification.json"),
-        &json!({"media":m,"tags":tags,"event_count":event_count,"music_windows":music,"schema_version":2,"primary_category":primary_category,"apparent_transcript_tone":apparent_tone,"semantic":semantic,"audio_engine":if audio_assessed {"complete"} else if sound_enabled {"no_windows"} else {"disabled"},"tag_assessment":assessment,"vision_engine":if vision.is_some() {"complete"} else {"not_assessed"},"visual":visual,"sf_status":visual.sf_status,"vision_id":vision.as_ref().map(|v| &v.artifact.id),"model_digest":model_digest,"audio_id":audio.as_ref().map(|a| &a.artifact.id),"transcript_id":tr.as_ref().map(|t| &t.artifact.id),"review_required":true}),
+        &json!({"media":m,"tags":tags,"event_count":event_count,"music_windows":music,"schema_version":2,"primary_category":primary_category,"apparent_transcript_tone":apparent_tone,"semantic":semantic,"audio_engine":if audio_assessed {"complete"} else if sound_enabled {"no_windows"} else {"disabled"},"tag_assessment":assessment,"vision_engine":if vision.is_some() {"complete"} else {"not_assessed"},"visual":visual,"sf_status":sf_status,"sf_basis":sf_basis,"vision_id":vision.as_ref().map(|v| &v.artifact.id),"model_digest":model_digest,"audio_id":audio.as_ref().map(|a| &a.artifact.id),"transcript_id":tr.as_ref().map(|t| &t.artifact.id),"review_required":true}),
     )?;
     if let Some(audio) = &audio {
         validate_saved(root, audio, cancel)?;
@@ -1428,7 +1451,7 @@ pub fn classify(
         parent,
         duration,
         &names,
-        json!({"review_required":true,"primary_category":primary_category,"semantic_status":semantic.status,"vision_id":vision.as_ref().map(|v| &v.artifact.id),"sf_status":visual.sf_status,"tags":tags.iter().map(|t| &t.label).collect::<Vec<_>>()}),
+        json!({"review_required":true,"primary_category":primary_category,"semantic_status":semantic.status,"vision_id":vision.as_ref().map(|v| &v.artifact.id),"sf_status":sf_status,"tags":tags.iter().map(|t| &t.label).collect::<Vec<_>>()}),
         cancel,
     )
 }

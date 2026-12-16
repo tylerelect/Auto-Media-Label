@@ -268,6 +268,7 @@ fn evaluate_inner(
                 Stage::Transcript if audio_changes=> Decision::Conditional("depends on WAV extraction and its new lineage".into()),
                 Stage::Transcript if audio.is_none()=> Decision::Blocked("no validated WAV; select Extract WAV or Include required WAV".into()),
                 Stage::Transcript=> {let fp=check(profiles.speech.get_or_init(||capture(pipeline::whisper_profile(c,cancel).map(|p|p.1))))?;compare(saved,fp,force,true)},
+                Stage::Vision if speech_changes && c.vision_model.configured()=> Decision::Conditional("depends on the new transcript".into()),
                 Stage::Vision|Stage::Ocr=> {
                     let src=require_source()?;
                     if force {Decision::New("Force is enabled")}
@@ -279,7 +280,10 @@ fn evaluate_inner(
                     }else{
                         let profile=check(profiles.vision.get_or_init(||capture(vision::VisionProfile::read(c,cancel))))?;
                         if profile.reduced || profile.local_model.is_err(){Decision::Conditional("local model or memory readiness must be rechecked".into())}
-                        else{compare(saved,&profile.fingerprint(c,m,&src.hash)?,false,saved.is_some_and(|s|!matches!(s.artifact.detail["local_model_status"].as_str(),Some("failed"|"deferred"))))}
+                        else{
+                            let transcript_id = speech.as_ref().filter(|_| c.vision_model.configured()).map(|run| run.artifact.id.as_str());
+                            compare(saved,&profile.fingerprint(c,m,&src.hash,transcript_id)?,false,saved.is_some_and(|s|!matches!(s.artifact.detail["local_model_status"].as_str(),Some("failed"|"deferred"))))
+                        }
                     }
                 },
                 Stage::Classification if audio_changes || speech_changes || vision_changes => Decision::Conditional("depends on new or conditional upstream evidence".into()),

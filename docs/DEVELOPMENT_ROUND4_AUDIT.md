@@ -1,3 +1,8 @@
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+
+> Historical report. See the [current development checkpoint](DEVELOPMENT_CHECKPOINT.md) and [pilot validation](PILOT_VALIDATION.md) for later results.
+
 # Media Label v0.4.4 — development round 4 audit
 
 **Disposition: uncompiled development checkpoint; not production-ready.** This extends the exact round 3 source ZIP, not a rewrite. All previously supplied files retained. Version and existing stage identities unchanged. None of the five original priority release gates is accepted (0/5).
@@ -18,3 +23,5 @@ Current command output in root `TEST_RESULTS.txt` and `evidence/round4-execution
 ## Remaining release work
 
 Compile and format exact tree first, including Cargo.lock, fix type/borrow/runtime errors and run new and existing Rust tests. Run stalled-network tests on target Mac and measure latency, verify reconnection/source revision and no accepted partial cache; test TLS/slow NAS and throughput with a disposable mock share. No guaranteed subsecond end-to-end cancellation until measured. Extend actual storage measurements to scratch peaks, per-volume allocation, budget calibration and persisted estimates. Remaining requirements in round 3 audit and PRIORITY_HANDOFF.md remain open, including classification accuracy, native OCR quality, actual GPU/offload and thermal preemption, physical mount identity/disconnection, UI testing and signed installed app. No unattended processing until accepted. No change to default processing or safety configuration in this round.
+
+Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)

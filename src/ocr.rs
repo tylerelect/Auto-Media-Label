@@ -37,6 +37,8 @@ struct Timing {
     software_batches: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     screenshot_storage: Option<ScreenshotStorage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    normalized_canvas_px: Option<u32>,
 }
 /// Successful file-based attempt only. Logical PNG bytes, excluding the
 /// filesystem overhead, sidecars, previous attempts and in-memory frames.
@@ -835,6 +837,9 @@ pub fn analyze(
     force: bool,
     mut progress: impl FnMut(f32, &str),
 ) -> Result<Saved> {
+    if media.is_still() {
+        return crate::still_ocr::analyze(c, root, dav, media, cancel, force, progress);
+    }
     let mut effective;
     let interval = c.ocr_interval(media);
     let c = if interval != c.sample_interval_ms {
@@ -905,124 +910,99 @@ pub fn analyze(
     let prep_ms = started.elapsed().as_millis();
     let processing = Instant::now();
     let mut run = safety::new_media_run(root, Stage::Ocr.folder(), media)?;
-    let (p, missing, timing, native_error) = if c.ocr_file_extraction && input.is_some() {
-        let path = input
-            .as_ref()
-            .unwrap()
-            .to_str()
-            .context("Non-UTF8 video path")?;
-        let (p, m, t) = match fallback(
-            c,
-            path,
-            None,
-            &run,
-            cancel,
-            &os,
-            &revision,
-            true,
-            &mut progress,
-        ) {
-            Ok(result) => result,
-            Err(error) if error.is::<crate::thermal::Interrupted>() => return Err(error),
-            Err(error) => {
-                safety::check_cancel(cancel)?;
-                safety::free(root, c.min_free_gib, 0)?;
-                progress(
-                    0.2,
-                    "File OCR hardware attempt failed; trying software in a new run",
-                );
-                run = safety::new_media_run(root, Stage::Ocr.folder(), media)?;
-                fallback(
-                    c,
-                    path,
-                    None,
-                    &run,
-                    cancel,
-                    &os,
-                    &revision,
-                    false,
-                    &mut progress,
-                )
-                .with_context(|| format!("File OCR hardware attempt failed: {error:#}"))?
-            }
-        };
-        (p, m, t, None)
-    } else if let Some(input) = &input {
+    let native_error = if let Some(input) = input.as_ref().filter(|_| !c.ocr_file_extraction) {
         match native(c, input, &run, cancel, &mut progress) {
-            Ok((p, m, t)) => (p, m, t, None),
-            Err(e) if e.is::<crate::thermal::Interrupted>() => return Err(e),
-            Err(e) => {
-                safety::check_cancel(cancel)?;
-                safety::free(root, c.min_free_gib, 0)?;
-                progress(0.2, "Native OCR unavailable; trying FFmpeg");
-                run = safety::new_media_run(root, Stage::Ocr.folder(), media)?;
-                let path = input.to_str().context("Non-UTF8 video path")?;
-                let (p, m, t) = match fallback(
-                    c,
-                    path,
-                    None,
-                    &run,
-                    cancel,
-                    &os,
-                    &revision,
-                    true,
-                    &mut progress,
-                ) {
-                    Ok(result) => result,
-                    Err(hw) if hw.is::<crate::thermal::Interrupted>() => return Err(hw),
-                    Err(hw) => {
-                        safety::check_cancel(cancel)?;
-                        progress(0.2, "VideoToolbox attempt failed; trying software");
-                        run = safety::new_media_run(root, Stage::Ocr.folder(), media)?;
-                        fallback(
-                            c,
-                            path,
-                            None,
-                            &run,
-                            cancel,
-                            &os,
-                            &revision,
-                            false,
-                            &mut progress,
-                        )
-                        .with_context(|| {
-                            format!("Native OCR failed: {e:#}; VideoToolbox attempt failed: {hw:#}")
-                        })?
-                    }
-                };
-                (p, m, t, Some(format!("{e:#}")))
-            }
+            Ok(result) => Ok(Some(result)),
+            Err(error) if error.is::<crate::thermal::Interrupted>() => return Err(error),
+            Err(error) => Err(format!("{error:#}")),
         }
     } else {
-        let attempt =
-            |run: &Path, hardware: bool, progress: &mut _| -> Result<(Profile, u64, Timing)> {
-                let bridge = crate::stream::Bridge::start(dav, media, cancel.clone())?;
+        Ok(None)
+    };
+    let (p, missing, timing, native_error) = match native_error {
+        Ok(Some((p, missing, timing))) => (p, missing, timing, None),
+        other => {
+            let native_error = other.err();
+            let attempt = |run: &Path, hardware, normalize, progress: &mut _| {
+                let bridge = if input.is_none() {
+                    Some(crate::stream::Bridge::start(dav, media, cancel.clone())?)
+                } else {
+                    None
+                };
+                let path = match &bridge {
+                    Some(bridge) => bridge.url.as_str(),
+                    None => input
+                        .as_deref()
+                        .and_then(Path::to_str)
+                        .context("Non-UTF8 video path")?,
+                };
                 let result = fallback(
                     c,
-                    &bridge.url,
-                    Some(bridge.port),
+                    path,
+                    bridge.as_ref().map(|b| b.port),
                     run,
                     cancel,
                     &os,
                     &revision,
                     hardware,
+                    normalize,
                     progress,
                 )?;
-                bridge.finish()?;
-                Ok(result)
+                if let Some(bridge) = bridge {
+                    bridge.finish()?;
+                }
+                Ok::<_, anyhow::Error>(result)
             };
-        let (p, m, t) = match attempt(&run, true, &mut progress) {
-            Ok(result) => result,
-            Err(hw) if hw.is::<crate::thermal::Interrupted>() => return Err(hw),
-            Err(hw) => {
+            let retries = [(true, false), (false, false), (false, true)];
+            let mut changed_layout = false;
+            let mut failed = None;
+            let mut completed = None;
+            for (hardware, normalize) in retries {
+                if (changed_layout && !normalize) || (!changed_layout && normalize) {
+                    continue;
+                }
                 safety::check_cancel(cancel)?;
-                progress(0.2, "VideoToolbox stream attempt failed; trying software");
-                run = safety::new_media_run(root, Stage::Ocr.folder(), media)?;
-                attempt(&run, false, &mut progress)
-                    .with_context(|| format!("VideoToolbox stream attempt failed: {hw:#}"))?
+                safety::free(root, c.min_free_gib, 0)?;
+                if native_error.is_some() || failed.is_some() {
+                    run = safety::new_media_run(root, Stage::Ocr.folder(), media)?;
+                }
+                progress(
+                    0.2,
+                    if normalize {
+                        "Video dimensions changed; retrying OCR with a fixed canvas"
+                    } else if hardware {
+                        "Trying FFmpeg with VideoToolbox"
+                    } else {
+                        "Trying FFmpeg with software decoding"
+                    },
+                );
+                match attempt(&run, hardware, normalize, &mut progress) {
+                    Ok(result) => {
+                        completed = Some(result);
+                        break;
+                    }
+                    Err(error) if error.is::<crate::thermal::Interrupted>() => return Err(error),
+                    Err(error) => {
+                        changed_layout = error.is::<ChangedFrameLayout>();
+                        failed = Some(error);
+                    }
+                }
             }
-        };
-        (p, m, t, None)
+            let (p, missing, timing) = match completed {
+                Some(result) => result,
+                None => {
+                    return Err(failed.context("No FFmpeg OCR attempt ran")?).with_context(|| {
+                        format!(
+                            "OCR decoding failed{}",
+                            native_error.as_ref().map_or_else(String::new, |e| format!(
+                                " after native decoding failed: {e}"
+                            ))
+                        )
+                    })
+                }
+            };
+            (p, missing, timing, native_error)
+        }
     };
     ensure!(
         revision["revision"].as_u64() == Some(p.revision as u64),
@@ -1056,7 +1036,7 @@ pub fn analyze(
         } else {
             FILES
         },
-        serde_json::json!({"algorithm":if c.ocr_file_extraction { FILE_VERSION } else { VERSION },"keep_screenshots":c.ocr_file_extraction && c.ocr_keep_screenshots,"source_sha256":hash,"verification":if c.direct_stream {"strong-etag-conditional-range"} else {"local-sha256"},"profile":p,"missing_samples":missing,"helper_sha256":helper,"ffmpeg_sha256":ffmpeg,"ffprobe_sha256":ffprobe,"os_build":os.trim(),"native_error":native_error,"decoder_batches":{"videotoolbox_requested_success":timing.videotoolbox_attempt_successes,"software":timing.software_batches},"language_correction":c.ocr_language_correction,"screenshot_storage":timing.screenshot_storage,"png_encoding":if c.ocr_file_extraction { Some(if c.ocr_selected_png_encoding { "selected-png-v1" } else { "all-decoded-png" }) } else { None },"timing_ms":{"prepare":prep_ms,"decode":timing.decode_ms,"recognition":timing.recognition_ms,"processing_wall":process_ms,"total_before_commit":started.elapsed().as_millis()}}),
+        serde_json::json!({"algorithm":if c.ocr_file_extraction { FILE_VERSION } else { VERSION },"keep_screenshots":c.ocr_file_extraction && c.ocr_keep_screenshots,"source_sha256":hash,"verification":if c.direct_stream {"strong-etag-conditional-range"} else {"local-sha256"},"profile":p,"missing_samples":missing,"helper_sha256":helper,"ffmpeg_sha256":ffmpeg,"ffprobe_sha256":ffprobe,"os_build":os.trim(),"native_error":native_error,"decoder_batches":{"videotoolbox_requested_success":timing.videotoolbox_attempt_successes,"software":timing.software_batches},"language_correction":c.ocr_language_correction,"screenshot_storage":timing.screenshot_storage,"normalized_canvas_px":timing.normalized_canvas_px,"png_encoding":if c.ocr_file_extraction { Some(if c.ocr_selected_png_encoding { "selected-png-v1" } else { "all-decoded-png" }) } else { None },"timing_ms":{"prepare":prep_ms,"decode":timing.decode_ms,"recognition":timing.recognition_ms,"processing_wall":process_ms,"total_before_commit":started.elapsed().as_millis()}}),
         cancel,
     )
 }
@@ -1083,6 +1063,25 @@ fn number(v: &serde_json::Value) -> Option<f64> {
 fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     line.split_once(name)?.1.split_whitespace().next()
 }
+#[derive(Debug)]
+struct ChangedFrameLayout;
+
+impl std::fmt::Display for ChangedFrameLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FFmpeg video dimensions changed")
+    }
+}
+
+impl std::error::Error for ChangedFrameLayout {}
+
+fn source_dimensions(line: &str) -> Result<(u32, u32)> {
+    let (w, h) = field(line, " s:")
+        .context("Missing frame dimensions")?
+        .split_once('x')
+        .context("Invalid frame dimensions")?;
+    Ok((w.parse()?, h.parse()?))
+}
+
 fn frame_info(
     tb: &str,
     line: &str,
@@ -1091,6 +1090,7 @@ fn frame_info(
     expected_id: u64,
     showinfo_offset: u64,
     previous_dimensions: Option<(u32, u32)>,
+    canvas: Option<u32>,
 ) -> Result<(DecodedFrame, u64)> {
     let (num, den) = tb.split_once('/').context("Invalid FFmpeg time base")?;
     let num: i64 = num.parse()?;
@@ -1116,12 +1116,7 @@ fn frame_info(
         .and_then(|x| x.parse::<i64>().ok())
         .filter(|&x| x > 0)
         .map(|x| x as f64 * scale);
-    let (w, h) = field(line, " s:")
-        .context("Missing frame dimensions")?
-        .split_once('x')
-        .context("Invalid frame dimensions")?;
-    let width: u32 = w.parse()?;
-    let height: u32 = h.parse()?;
+    let (width, height) = source_dimensions(line)?;
     let showinfo_offset = if showinfo_id.checked_add(showinfo_offset) == Some(expected_id) {
         showinfo_offset
     } else if showinfo_id == 0 && previous_dimensions.is_some_and(|old| old != (width, height)) {
@@ -1141,6 +1136,7 @@ fn frame_info(
                 .is_some_and(|n| n <= 128 * 1024 * 1024),
         "FFmpeg frame layout changed"
     );
+    let (width, height) = canvas.map_or((width, height), |edge| (edge, edge));
     match field(line, " fmt:") {
         Some("bgra") => ensure!(
             (width as usize) * (height as usize) * 4 == pixels.len(),
@@ -1203,6 +1199,8 @@ struct FrameSampler<'a> {
     previous: Option<DecodedFrame>,
     next_id: u64,
     showinfo_offset: u64,
+    source_dimensions: Option<(u32, u32)>,
+    canvas: Option<u32>,
     image_cache: Option<(String, u32, u32, Vec<Line>)>,
     recognition_ms: f64,
     worker: Option<crate::process::RawOcrWorker>,
@@ -1405,10 +1403,10 @@ impl FrameSampler<'_> {
         origin: f64,
         progress: &mut impl FnMut(f32, &str),
     ) -> Result<()> {
-        let dimensions = self
-            .previous
-            .as_ref()
-            .map(|frame| (frame.width, frame.height));
+        let dimensions = source_dimensions(info)?;
+        if self.canvas.is_none() && self.source_dimensions.is_some_and(|old| old != dimensions) {
+            return Err(ChangedFrameLayout.into());
+        }
         let (current, offset) = frame_info(
             tb,
             info,
@@ -1416,8 +1414,10 @@ impl FrameSampler<'_> {
             origin,
             self.next_id,
             self.showinfo_offset,
-            dimensions,
+            self.source_dimensions,
+            self.canvas,
         )?;
+        self.source_dimensions = Some(dimensions);
         self.showinfo_offset = offset;
         self.next_id += 1;
         if let Some(old) = self.previous.take() {
@@ -1437,6 +1437,7 @@ fn fallback(
     os: &str,
     revision: &serde_json::Value,
     hardware: bool,
+    normalize: bool,
     progress: &mut impl FnMut(f32, &str),
 ) -> Result<(Profile, u64, Timing)> {
     let meta = pipeline::probe_input(c, path, bridge_port, cancel)?;
@@ -1482,6 +1483,8 @@ fn fallback(
         frame_bytes <= 128 * 1024 * 1024,
         "Decoded frame exceeds 128 MiB limit"
     );
+    let canvas = normalize.then(|| w.max(h).min(4096) as u32);
+    let frame_bytes = canvas.map_or(frame_bytes, |edge| edge as usize * edge as usize * 4);
     let end = track_end
         .or_else(|| (!streams.iter().any(|s| s["codec_type"] == "audio")).then_some(duration));
     let protocol = if bridge_port.is_some() {
@@ -1503,6 +1506,7 @@ fn fallback(
         origin,
         end,
         frame_bytes,
+        canvas,
         protocol,
         hardware,
     )
@@ -1521,6 +1525,7 @@ fn fallback_decode(
     origin: f64,
     end: Option<f64>,
     frame_bytes: usize,
+    canvas: Option<u32>,
     protocol: &str,
     hardware: bool,
 ) -> Result<(Profile, u64, Timing)> {
@@ -1544,6 +1549,14 @@ fn fallback_decode(
     if hardware {
         args.extend(["-hwaccel".into(), "videotoolbox".into()]);
     }
+    let pix_fmt = if all_frame_png { "rgba" } else { "bgra" };
+    let mut filter = format!("format={pix_fmt},showinfo=checksum=0");
+    // Log original dimensions and PTS before padding the transport to a fixed size.
+    if let Some(edge) = canvas {
+        filter.push_str(&format!(
+            ",scale=w='min(iw,{edge})':h='min(ih,{edge})':force_original_aspect_ratio=decrease,pad={edge}:{edge}:(ow-iw)/2:(oh-ih)/2,format={pix_fmt}"
+        ));
+    }
     args.extend(
         [
             "-i",
@@ -1554,11 +1567,7 @@ fn fallback_decode(
             "-sn",
             "-dn",
             "-vf",
-            if all_frame_png {
-                "format=rgba,showinfo=checksum=0"
-            } else {
-                "format=bgra,showinfo=checksum=0"
-            },
+            &filter,
             "-fps_mode",
             "passthrough",
             "-threads:v",
@@ -1566,7 +1575,7 @@ fn fallback_decode(
             "-c:v",
             if all_frame_png { "png" } else { "rawvideo" },
             "-pix_fmt",
-            if all_frame_png { "rgba" } else { "bgra" },
+            pix_fmt,
             "-f",
             if all_frame_png {
                 "image2pipe"
@@ -1600,6 +1609,8 @@ fn fallback_decode(
         previous: None,
         next_id: 0,
         showinfo_offset: 0,
+        source_dimensions: None,
+        canvas,
         image_cache: None,
         recognition_ms: 0.,
         worker: None,
@@ -1663,6 +1674,7 @@ fn fallback_decode(
             videotoolbox_attempt_successes: if hardware { 1 } else { 0 },
             software_batches: if hardware { 0 } else { 1 },
             screenshot_storage,
+            normalized_canvas_px: canvas,
         },
     ))
 }
@@ -1783,18 +1795,27 @@ mod tests {
     #[test]
     fn raw_pts_uses_integer_ticks_not_rounded_display_time() {
         let row = "[Parsed_showinfo_1] n: 17 pts: 900001 pts_time:900.0 fmt:bgra s:2x3";
-        let (f, _) = frame_info("1/1000", row, vec![0; 24], 0., 17, 0, None).unwrap();
+        let (f, _) = frame_info("1/1000", row, vec![0; 24], 0., 17, 0, None, None).unwrap();
         assert!((f.pts - 900.001).abs() < 1e-9);
         let negative = row.replace("pts: 900001", "pts: -2000");
-        let (f, _) = frame_info("1/1000", &negative, vec![0; 24], -2., 17, 0, None).unwrap();
+        let (f, _) = frame_info("1/1000", &negative, vec![0; 24], -2., 17, 0, None, None).unwrap();
         assert_eq!(f.pts, 0.);
         assert_eq!(f.pts_ticks, -2000);
-        assert!(frame_info("1/1000", row, vec![0; 24], 0., 16, 0, None).is_err());
-        assert!(frame_info("1/1000", row, vec![0; 20], 0., 17, 0, None).is_err());
-        assert!(frame_info("1/0", row, vec![0; 24], 0., 17, 0, None).is_err());
+        assert!(frame_info("1/1000", row, vec![0; 24], 0., 16, 0, None, None).is_err());
+        assert!(frame_info("1/1000", row, vec![0; 20], 0., 17, 0, None, None).is_err());
+        assert!(frame_info("1/0", row, vec![0; 24], 0., 17, 0, None, None).is_err());
         let reset = "[Parsed_showinfo_0] n: 0 pts: 901000 pts_time:901 fmt:bgra s:3x2";
-        let (_, offset) =
-            frame_info("1/1000", reset, vec![0; 24], 900., 18, 0, Some((2, 3))).unwrap();
+        let (_, offset) = frame_info(
+            "1/1000",
+            reset,
+            vec![0; 24],
+            900.,
+            18,
+            0,
+            Some((2, 3)),
+            None,
+        )
+        .unwrap();
         assert_eq!(offset, 18);
         let continued = reset
             .replace("n: 0", "n: 1")
@@ -1807,6 +1828,7 @@ mod tests {
             19,
             offset,
             Some((3, 2)),
+            None,
         )
         .unwrap();
         assert_eq!(f.id, 19);
@@ -1838,6 +1860,8 @@ mod tests {
             previous: None,
             next_id: 0,
             showinfo_offset: 0,
+            source_dimensions: None,
+            canvas: None,
             image_cache: Some((hash, 2, 2, lines)),
             recognition_ms: 0.,
             worker: None,
@@ -1926,7 +1950,7 @@ mod artifact_tests {
         .into_iter()
         .enumerate()
         {
-            let detections = if text.is_empty() {
+            let mut detections = if text.is_empty() {
                 vec![]
             } else {
                 vec![Line {
@@ -1944,10 +1968,19 @@ mod artifact_tests {
                     },
                 }]
             };
+            if slot == 2 {
+                detections.push(Line {
+                    label: "Preheat the oven to 350°F".into(),
+                    normalized: "Preheat the oven to 350°F".into(),
+                    score: 0.99,
+                    bbox: [0.1, 0.4, 0.8, 0.1],
+                    alternatives: vec![],
+                });
+            }
             writer
                 .add(Sample {
                     requested_ms: slot as u64 * 1000,
-                    timestamp_ms: Some(slot as u64 * 1000),
+                    timestamp_ms: Some(if slot == 2 { 1980 } else { slot as u64 * 1000 }),
                     frame_id: Some(slot as u64),
                     status: "ok".into(),
                     text: detections,
@@ -1968,6 +2001,33 @@ mod artifact_tests {
             &cancel,
         )
         .unwrap();
+        let review = crate::review::inspect(&root, &media, &cancel).unwrap();
+        let food = review.food_ocr.unwrap();
+        assert_eq!(review.id, saved.artifact.id);
+        assert_eq!(food.interval_ms, 1000);
+        assert_eq!(food.cues, vec![(1980, "Preheat the oven to 350°F".into())]);
+        assert!(crate::review::latest(&root, &media, &cancel).is_err());
+        {
+            let _lock = safety::lock_root(&root).unwrap();
+            for (ocr_id, should_save) in [("stale-ocr", false), (food.id.as_str(), true)] {
+                assert_eq!(
+                    crate::review::save_category_locked(
+                        &root,
+                        &media,
+                        (&review.id, Some(ocr_id)),
+                        Some("Food"),
+                        "",
+                        "",
+                        &cancel,
+                    )
+                    .is_ok(),
+                    should_save,
+                );
+            }
+        }
+        let approved = crate::review::latest(&root, &media, &cancel).unwrap();
+        assert_eq!(approved.category.as_deref(), Some("Food"));
+        assert_eq!(approved.ocr_id.as_deref(), Some(food.id.as_str()));
         let audio_path = safety::new_media_run(&root, Stage::Audio.folder(), &media).unwrap();
         safety::write_new(
             &audio_path.join("audio.wav"),
@@ -2051,7 +2111,7 @@ mod artifact_tests {
         let (matches, count) = query(Scope::Ocr, "alpha_101", None, [true; 3]);
         assert_eq!(count, 1);
         assert_eq!(matches[0].source, "ocr_alt");
-        assert_eq!(matches[0].start, 2000);
+        assert_eq!(matches[0].start, 1980);
         assert_eq!(query(Scope::Speech, "Spoken message", None, [true; 3]).1, 1);
         assert_eq!(query(Scope::Ocr, "Spoken message", None, [true; 3]).1, 0);
         let (timeline, _) = query(Scope::All, "", Some(media.key.as_str()), [true; 3]);
@@ -2065,7 +2125,7 @@ mod artifact_tests {
                 [true, false, false]
             )
             .1,
-            3
+            4
         );
         assert_eq!(
             std::fs::read_dir(root.join("content-index/snapshots"))
@@ -2129,6 +2189,7 @@ mod artifact_tests {
                 &cancel,
                 "test",
                 &revision,
+                false,
                 false,
                 &mut |_, _| {},
             )

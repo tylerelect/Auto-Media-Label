@@ -1,3 +1,8 @@
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+
+> See [current pilot validation](PILOT_VALIDATION.md) for December 15–16 OCR and classification evidence. The acceptance requirements below still apply.
+
 > **Round 5 development checkpoint (2026-12-04):** Per-revision OCR intervals, immutable forecast/observed receipts, retained-byte aggregation, identity fault latching and opt-in selected-frame PNG encoding added in source. Portable transport and scoring tests passed; Rust and macOS checks blocked. All five priority gates remain open. See [current audit](DEVELOPMENT_ROUND5_AUDIT.md) and [Codex continuation prompt](CODEX_MAC_NEXT.md). Earlier results below are historical; acceptance requirements remain unchanged.
 
 
@@ -27,3 +32,10 @@ The user also requires OCR of original screenshot/image files, not just screensh
 3. Temporary mode extracts and processes each observed image but retains no final screenshot exports; keep mode publishes one validated file per observed slot in the correct per-video folder. Same basename in two source paths cannot collide. Cancel/ENOSPC/disconnect leaves no successful partial manifest, no unintended output root. Budget includes actual file count, scratch and retry growth.
 4. Standalone PNG/JPEG/HEIC screenshots with known text, rotated EXIF, corrupted/oversized input, mixed image/video batches, no audio, reuse and legacy search. Text search finds both image and video and opens appropriate evidence; damaged artifact cannot block unrelated valid search.
 5. Verify Examples and artifact inventory, output paths, screenshots controls, refresh, timeline, progress/cancellation and all stage combinations and configurable intervals. Measure approved real clips on M3 Max: OCR quality (known expected strings), seconds/video minute, sampled frames/sec, peak memory, transfer, output size with temporary/retained screenshots, native vs fallback. Verify actual GPU use only with instrumentation. No complete-library unattended run before P0 gates and pilot pass.
+
+Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)
+
+
+## OCR pilot follow-up (2026-12-16)
+
+Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other stage artifacts validated; categories remained Unknown. See [detailed pilot output](PILOT_VALIDATION.md). Real-video OCR acceptance remains open.

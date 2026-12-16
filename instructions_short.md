@@ -1,12 +1,16 @@
 # Media Label quick guide
 
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](docs/PILOT_VALIDATION.md) · [Next work](docs/DEVELOPMENT_CHECKPOINT.md).
+
+
 ## Start
 
 1. Connect the Samsung SSD and PhotoPrism server.
 2. Open **Applications → Media Label**.
 3. Select **Options → Storage**. Confirm **Output root** is `/Volumes/Samsung PCIE 500g/Media Label Output` and **Local / other storage** is selected.
 4. Select **Run diagnostics**. Resolve failed checks before running their stages.
-5. Open **Stages → Media Library** and select **Refresh Library**.
+5. Open **Stages → Media Library** and select **Library**.
 
 The installed app is a development build. Start with a small selection and check the results.
 
@@ -28,18 +32,21 @@ With no rows selected, Run targets the whole discovered library after explicit c
 
 ## Find results
 
-- **Classification Review** shows a selected video's classification and approval controls.
+- **Classification Review → Load selected review** shows the category and approval controls.
+- **Journal entry:** run **Transcribe**, **Analyze selected frames** with a working local model, then **Classify**. Firsthand observations and stationary diaries can qualify. Check the result before approving.
 - **Text & timeline** searches saved speech, OCR, and sound evidence.
 - **Activity & Logs** shows output locations and errors.
-- **Refresh Local Results** reloads results without scanning PhotoPrism.
+- **Results** reloads results without scanning PhotoPrism.
 - **Examples** previews output paths and prerequisites without processing media.
 
 ## OCR and settings
 
-The **Video/Image OCR** tab provides OCR selection, filters, intervals, and **Run OCR on selected media**. Default video sampling is once per second. Text shown between samples can be missed. Videos that change resolution can currently fail OCR.
+The **Video/Image OCR** tab provides OCR selection, filters, intervals, and **Run OCR on selected media**. Default video sampling is once per second. Text shown between samples can be missed. Some resolution changes can recover by retrying in software.
 
-OCR works without speech and its text is searchable. It does not currently feed recognized text into automatic classification or retag PhotoPrism. You can review the text and local classification manually. Selected-frame analysis can provide visual suggestions for silent videos.
+OCR works without speech. Search its text or open **OCR food evidence** in Classification Review. OCR alone does not assign journal categories or apply labels to PhotoPrism.
 
 **Options** contains source, Whisper, storage, Qwen, OCR, thermal/GPU, diagnostics, and PhotoPrism settings. The active configuration path appears on the settings screen. **Save configuration** creates a new configuration file; follow the on-screen launch instruction to use it later.
 
 PhotoPrism access is read-only. Full-library output size and unattended operation remain unverified. Keep the output drive connected during jobs and review a small batch before scaling up.
+
+Developer navigation: [Session instructions](AGENTS.md) · [Current work queue](docs/DEVELOPMENT_CHECKPOINT.md)

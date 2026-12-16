@@ -1,9 +1,15 @@
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](docs/PILOT_VALIDATION.md) · [Next work](docs/DEVELOPMENT_CHECKPOINT.md).
+
 ## Unreleased macOS development continuation
 
 - Repair async WebDAV runtime entry and keyboard/accessibility dispatch for stage controls.
 - Add explicit bounded storage metadata probes, OCR search filters, and child capacity reservations.
 - Interrupt unsafe thermal units and retry from a fresh run after cooling; seal the local ARM64 bundle.
-- Verify synthetic native OCR, Whisper grouping, and a Qwen blank-frame smoke. Release gates remain open.
+- Verify synthetic native OCR, Whisper grouping, and a Qwen blank-frame smoke.
+- Add Food and SF – food review suggestions from saved OCR. Add Facetime/Call and Meeting as non-SF categories.
+- Give local vision timestamped transcript excerpts near selected frames. Recognize firsthand observations and stationary diaries, and preserve specific journal evidence when a separate speech chunk is generic.
+- Complete an eight-clip development pilot. See [pilot validation](docs/PILOT_VALIDATION.md). Release gates remain open.
 
 > **Round 5 development checkpoint (2026-12-04):** Per-revision OCR intervals, immutable forecast/observed receipts, retained-byte aggregation, identity fault latching and opt-in selected-frame PNG encoding added in source. Portable transport and scoring tests passed; Rust and macOS checks blocked. All five priority gates remain open. See [current audit](docs/DEVELOPMENT_ROUND5_AUDIT.md) and [Codex continuation prompt](docs/CODEX_MAC_NEXT.md). Earlier results below are historical; acceptance requirements remain unchanged.
 
@@ -140,3 +146,10 @@ Decisions: direct streaming opt-in; API preview HTTPS same origin and read-only,
 
 - Check saved-stage compatibility and output-root identity, and support independent automatic OCR and vision.
 - Support a durable local model folder and synthetic OCR fixtures without FFmpeg drawtext.
+
+Developer navigation: [Session instructions](AGENTS.md) · [Current work queue](docs/DEVELOPMENT_CHECKPOINT.md)
+
+
+## OCR pilot follow-up (2026-12-16)
+
+Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other stage artifacts validated; categories remained Unknown. See [detailed pilot output](docs/PILOT_VALIDATION.md). Real-video OCR acceptance remains open.

@@ -1,3 +1,8 @@
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+
+> **Current queue:** [Development checkpoint](DEVELOPMENT_CHECKPOINT.md#current-work-queue). Start with the classifier regression; the [pilot](PILOT_VALIDATION.md) records 5/8 current matches. Historical plans below retain their original requirements.
+
 > **Current open gates:** Use the [requirements matrix](REQUIREMENTS_TRACEABILITY.md) and [development checkpoint](DEVELOPMENT_CHECKPOINT.md). Prior implementation descriptions and runtime results apply to their original revisions.
 
 # Latest requirements — supersedes historical design below
@@ -61,6 +66,10 @@ Current behavior: Transcribe alone requires an existing validated WAV; a notice 
 - Show support files (job logs/receipts, batch plans, classification review files, index snapshots) separately from per-stage exports. Include exact paths when known. The OCR index uses `content-index/snapshots/<run-id>/index.sqlite` and `manifest.json`; it is built through evidence refresh/search, not guaranteed by every processing run.
 - Preserve the compact desktop layout, keyboard navigation, light/dark themes and copyable long paths. Provide Refresh Preview only if there is stale loaded real metadata; synthetic preview should update immediately from settings. Do not add a no-op refresh button. All refresh actions must remain distinct from processing.
 
+## Journal classification validation
+
+Use the [pilot validation baseline](PILOT_VALIDATION.md). Expand the labeled set with stationary reflections, firsthand walkthroughs, programming journals, social clips, and lookalike calls. Keep examples grouped by recording source. Report journal precision, recall, and abstentions separately before relying on default suggestions across a library.
+
 ## Acceptance checks for next Codex session
 
 1. Navigate Stages → Examples → Options → Stages via mouse and keyboard; stage preview has no Run/Run all and cannot start jobs. Real selection unchanged after preview edits. Existing active jobs and automatic schedules are independent of Examples.
@@ -71,3 +80,10 @@ Current behavior: Transcribe alone requires an existing validated WAV; a notice 
 6. Run rustfmt, cargo check, clippy, cargo test, native integration, UI smoke/accessibility tests on a Mac. Test long paths and small windows. This Linux source update did not compile or execute Rust or render the native UI.
 
 Current outstanding release gates include stalled WebDAV cancellation and mid-stage SMB disconnection; see [FINAL_AUDIT.md](FINAL_AUDIT.md).
+
+Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)
+
+
+## OCR pilot follow-up (2026-12-16)
+
+Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other stage artifacts validated; categories remained Unknown. See [detailed pilot output](PILOT_VALIDATION.md). Real-video OCR acceptance remains open.

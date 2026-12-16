@@ -1,3 +1,6 @@
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+
 ---
 name: rust-clean-ui
 description: Build, audit, or refactor Rust egui/eframe desktop interfaces for concise, functional, macOS-oriented design. Remove redundant AI-generated UI copy and decoration while preserving behavior, accessibility, safety, and necessary help.
@@ -68,3 +71,5 @@ PhotoPrism: read-only preview by default. Show match identity, existing labels, 
 ## References
 
 This is an original Rust/egui-specific skill, not a claim of a community standard. General references: https://github.com/claudiusararu/unslop-ui-skill ; https://github.com/andrasp/unslop-ui ; https://developer.apple.com/design/human-interface-guidelines/ ; https://docs.rs/egui/ .
+
+Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)

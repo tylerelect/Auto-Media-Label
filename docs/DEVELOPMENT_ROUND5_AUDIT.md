@@ -1,3 +1,8 @@
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+
+> Historical report. See the [current development checkpoint](DEVELOPMENT_CHECKPOINT.md) and [pilot validation](PILOT_VALIDATION.md) for later results.
+
 # Media Label v0.4.4 — development round 5
 
 **Disposition: development source only, not a verified release.** Extends round 4. Version and stage identities retained; 0/5 original priority release gates accepted. See `PRIORITY_HANDOFF.md` and its linked specifications for unchanged acceptance requirements. Earlier audit/test results are historical.
@@ -29,3 +34,5 @@ Portable FFmpeg smoke, six edge groups, four classification evaluator unit tests
 6. Verify asynchronous transport and stalled cancellation on actual Rust tests, TLS/NAS throughput, reconnect; assess pooling. Run legacy migration and artifact reuse tests, native GUI, actual signed/installed application and approved small pilot. Physical disconnect/full storage tests require explicitly disposable roots and authorization.
 
 Use `docs/CODEX_MAC_NEXT.md` for the continuation prompt. No unattended processing until safety and OCR pilot gates accepted. All previous specifications remain in force; this audit does not close an untested requirement.
+
+Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)

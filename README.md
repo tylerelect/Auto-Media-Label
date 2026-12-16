@@ -1,3 +1,8 @@
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](docs/PILOT_VALIDATION.md) · [Next work](docs/DEVELOPMENT_CHECKPOINT.md).
+
+> **Current source status (2026-12-16):** See the [pilot validation and journal follow-up](docs/PILOT_VALIDATION.md) and [development checkpoint](docs/DEVELOPMENT_CHECKPOINT.md). The dated reports below describe earlier revisions.
+
 > **Round 5 development checkpoint (2026-12-04):** Per-revision OCR intervals, immutable forecast/observed receipts, retained-byte aggregation, identity fault latching and opt-in selected-frame PNG encoding added in source. Portable transport and scoring tests passed; Rust and macOS checks blocked. All five priority gates remain open. See [current audit](docs/DEVELOPMENT_ROUND5_AUDIT.md) and [Codex continuation prompt](docs/CODEX_MAC_NEXT.md). Earlier results below are historical; acceptance requirements remain unchanged.
 
 > **2026-12-04 round 4:** Cancellation-aware WebDAV transport and per-attempt retained-storage observations implemented in source; new Rust tests not run. No priority release gate accepted. See [round 4 audit](docs/DEVELOPMENT_ROUND4_AUDIT.md) and current `TEST_RESULTS.txt`. Previous results below are historical.
@@ -71,9 +76,11 @@ In the app, run diagnostics and scan the network. Select recordings in **Stages*
 
 - Media Library filters combine filename/path text, folder, extension, date range, file size in MiB, and missing outputs. Filename dates come from patterns such as `20261128_230828000_iOS.mp4`, `VID_2026-11-28.mp4`, or `2026_11_28.mp4`. Unknown sizes and dates fall outside bounded filters. Choose **Select matches** to limit processing to the current results across all pages. Changing a filter does not clear existing selections.
 - Scans show the number of videos found while WebDAV enumerates the library. Processing shows separate batch and current-stage bars.
-- With Apple SoundAnalysis enabled, **Classification Review → Load selected classification** shows when music was first detected and the approximate intervals. It can read earlier runs that saved sound events. The reported start is the beginning of a classifier window, and confidence is the peak within an interval. Sustained music in two or more distinct detection windows adds `[music]` to a separate TXT/SRT pair during classification. For an older run, use **Save / show transcript with [music]** in the review panel. The generated Whisper files remain available.
+- With Apple SoundAnalysis enabled, **Classification Review → Load selected review** shows when music was first detected and the approximate intervals. It can read earlier runs that saved sound events. The reported start is the beginning of a classifier window, and confidence is the peak within an interval. Sustained music in two or more distinct detection windows adds `[music]` to a separate TXT/SRT pair during classification. For an older run, use **Save / show transcript with [music]** in the review panel. The generated Whisper files remain available.
 
 ## Vision and classification
+
+For journal suggestions, run **Transcribe**, **Analyze selected frames**, then **Classify**. With a working local Qwen backend, the source uses timestamped speech near the selected frames. A firsthand observation or stationary diary can qualify. Brief greetings, a selfie alone, and known short-form videos do not establish a journal. Review the local result before approval.
 
 1. Under **Stages**, select your videos, check **Analyze selected frames**, and click **Run**. Apple Vision samples up to six frames, including from direct WebDAV streams.
 2. Check **Classify** to combine saved visual evidence with any available transcript and SoundAnalysis results. Silent videos can use visual evidence alone.
@@ -201,3 +208,10 @@ References: https://github.com/ggml-org/whisper.cpp/blob/master/examples/cli/REA
 
 
 **Next implementation (proposed, not current behavior):** see [Video/Image OCR and tagging design](docs/VIDEO_IMAGE_OCR_AND_TAGGING.md) for the authoritative configurable frame extraction, tag-first workflow, UI order, and file modification map. See the priority handoff for storage and thermal gates.
+
+Developer navigation: [Session instructions](AGENTS.md) · [Current work queue](docs/DEVELOPMENT_CHECKPOINT.md)
+
+
+## OCR pilot follow-up (2026-12-16)
+
+Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other stage artifacts validated; categories remained Unknown. See [detailed pilot output](docs/PILOT_VALIDATION.md). Real-video OCR acceptance remains open.

@@ -1,3 +1,8 @@
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+
+> **Current next work:** [Development checkpoint](DEVELOPMENT_CHECKPOINT.md#current-work-queue). [Pilot](PILOT_VALIDATION.md) records the 8/8 development result; held-out accuracy remains open. Dated status below describes its original revision.
+
 > **macOS development continuation:** ARM64 build and synthetic checks passed. Review the [current audit](FINAL_AUDIT.md) and [requirements matrix](REQUIREMENTS_TRACEABILITY.md) before using the app unattended.
 
 > **Round 5 development checkpoint (2026-12-04):** Per-revision OCR intervals, immutable forecast/observed receipts, retained-byte aggregation, identity fault latching and opt-in selected-frame PNG encoding added in source. Portable transport and scoring tests passed; Rust and macOS checks blocked. All five priority gates remain open. See [current audit](DEVELOPMENT_ROUND5_AUDIT.md) and [Codex continuation prompt](CODEX_MAC_NEXT.md). Earlier results below are historical; acceptance requirements remain unchanged.
@@ -19,6 +24,23 @@ See [PRIORITY_HANDOFF.md](PRIORITY_HANDOFF.md) for current priority and test gat
 # v0.4.4 source additions
 
 Named Whisper presets, Apple Vision-only switch, PATH-first LM Studio discovery, minimum 1024 image tokens and abstention prompt restored from the separately tested Mac branch. Independent OCR remains intact; validated legacy OCR is searchable with scheduled timestamps. Library status filters, select unfinished, and dimmed saved-stage indicators use validated current-revision artifacts. One local or mounted SMB output root with optional SMB startup guard. Native runtime verification pending; older checklist below is historical.
+
+## Source map for Codex
+
+Use the [current work queue](DEVELOPMENT_CHECKPOINT.md#current-work-queue) for priority. Use the [requirements matrix](REQUIREMENTS_TRACEABILITY.md) for acceptance evidence.
+
+| When changing | Start in | Specification or evidence |
+| --- | --- | --- |
+| Desktop controls, labels, options | `src/main.rs`, `src/ribbon.rs`, `src/config.rs` | [UI rules](rust-clean-ui.md); preserve Whisper categories and validation |
+| Stages, dependencies, examples, resume | `src/stage_plan.rs`, `src/pipeline.rs`, `src/queue.rs`, `src/examples.rs`, `src/journal.rs`, `src/reuse_preview.rs` | [Feature specification](VIDEO_IMAGE_OCR_AND_TAGGING.md) |
+| Video or still OCR, search and filters | `src/ocr.rs`, `src/still_ocr.rs`, `src/ocr_policy.rs`, `src/index.rs`, `native/diagnostics.swift` | [Video OCR](video-ocr.md), [OCR completion](OCR_COMPLETION.md) |
+| Journal, short form, food, calls, meetings or tags | `src/vision.rs`, `src/vlm.rs`, `src/classification.rs`, `src/review.rs`, `src/sound.rs` | [Pilot evidence](PILOT_VALIDATION.md); recheck categories and tags separately |
+| Whisper, transcripts, music markers | `src/whisper_worker.rs`, `src/wav.rs`, `src/subtitles.rs`, `src/sound.rs`, `native/whisper-worker.cpp` | [Development guide](DEVELOPMENT.md) |
+| Output estimates, storage identity, safety | `src/storage_plan.rs`, `src/storage_observation.rs`, `src/safety.rs` | [Storage planning](STORAGE_PLANNING.md); use disposable roots |
+| Thermal dispatch and subprocesses | `src/thermal.rs`, `src/process.rs`, `src/stream.rs` | [Thermal protection](THERMAL_PROTECTION.md); simulated and physical evidence differ |
+| PhotoPrism, WebDAV, discovery | `src/photoprism.rs`, `src/webdav.rs`, `src/dav_transport.rs`, `src/inventory.rs`, `src/library.rs` | [Development guide](DEVELOPMENT.md); read-only requests only |
+| Build, signing, Finder launch | `scripts/build-prod.sh`, `scripts/sign-release.sh`, `native/Info.plist` | [Development guide](DEVELOPMENT.md), [handoff](../CODEX_TEST_HANDOFF.md) |
+| Regression and model evaluation | `src/integration_tests.rs`, `tests/`, `scripts/score-media-form.py`, `scripts/score-vision.py` | [Pilot validation](PILOT_VALIDATION.md), [requirements](REQUIREMENTS_TRACEABILITY.md) |
 
 # Feature development checklist
 
@@ -48,10 +70,26 @@ Use `SF` for short-form content, including TikTok videos and Instagram Reels. Th
 - SF – motivation
 - SF – sin/religion
 - SF – politics
+- SF – food
 - SF – other
+- Food
+- Facetime/Call
+- Meeting
 - Other
 
 Use visual, transcript, sound, and source evidence as available. A short or vertical clip alone does not establish short-form content. Keep instruments such as piano and organ as secondary tags. Use `SF – other` when short-form content is established but no listed topic fits, `Other` for supported out-of-scope content, and `Unknown` when evidence is insufficient.
+
+Facetime/Call covers informal voice or video calls. Meeting covers organized sessions. Both are non-short-form categories. Detection uses call or meeting controls in selected frames, or transcript evidence of an ongoing session. A mention alone does not establish the recording type.
+
+Journal entry includes firsthand documentation of ordinary experiences, including brief personal check-ins and reactions to an activity the recorder is showing. The local vision model uses bounded, timestamped excerpts from a validated transcript near the selected frames. A visual journal suggestion requires speech evidence and yields to confirmed short-form or call evidence. A focused journal retry reuses the loaded model when the first result has no subject and the recording has suitable speech. A selfie or casual greeting alone is insufficient.
+
+The **SF – health advice** category includes substantive health education, such as psychology explanations about emotions and behavior. Apply an SF category only when short-form source or visual evidence supports it.
+
+An MP4 can support a short-form suggestion when selected frames show an on-screen creator handle and two distinct captions that match speech at their timestamps. An MP4 extension alone leaves the format undecided. Trusted non-short-form folders and detected call or meeting controls still take precedence.
+
+For confirmed short-form media with speech, Qwen can classify the topic from transcript excerpts and cite the supporting words. If the text pass abstains, Qwen uses selected frames alongside the transcript. The current transcript revision reviews long recordings in sections and reserves the opening and closing speech in the final context. See [pilot validation](PILOT_VALIDATION.md) for measured results and limitations.
+
+Strength tags require native corroboration. Short-form branding must be accompanied by aligned captions; topic phrases can support a fallback. Journal versus meeting decisions require evidence of an actual session. Long transcript selection retains personal passages. The eight-clip development pilot matched all categories; independent accuracy remains unverified.
 
 ## Vision implementation and model evaluation
 
@@ -59,9 +97,15 @@ The app uses Apple Vision first. Qwen3.5-4B with Q4_K_M weights and a Q8_0 proje
 
 Native vision samples at 5%, 23%, 41%, 59%, 77%, and 95% of the duration. It records actual FFmpeg timestamps and reduces sampling to four frames under memory pressure. Vision and classification results are immutable. PhotoPrism access remains read-only.
 
-The integration test uses a synthetic silent video, actual FFmpeg and Apple Vision, and a simulated local model server. It verifies direct streaming, artifact reuse, silent classification, and the two benchmark image formats. Benchmarks record the sampled peak sum of the Organizer and local vision server physical footprints. The sum excludes external processes. Real Qwen and LFM3 results, accuracy on the approved clips, and measured combined Whisper and vision memory remain open.
+The integration test uses a synthetic silent video, actual FFmpeg and Apple Vision, and a simulated local model server. It verifies direct streaming, artifact reuse, silent classification, and the two benchmark image formats. Benchmarks record the sampled peak sum of the Organizer and local vision server physical footprints. The sum excludes external processes. The [development pilot](PILOT_VALIDATION.md) includes real Qwen3.5 4B through standalone llama.cpp. LFM3 comparison, broader held-out accuracy, and measured combined Whisper and vision memory remain open.
 
 Current release verification is incomplete; see [FINAL_AUDIT.md](FINAL_AUDIT.md).
 
 
 **Next implementation (proposed, not current behavior):** see [Video/Image OCR and tagging design](VIDEO_IMAGE_OCR_AND_TAGGING.md) for the authoritative configurable frame extraction, tag-first workflow, UI order, and file modification map. See the priority handoff for storage and thermal gates.
+
+Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)
+
+## Additional pilot: OCR blocked
+
+Two additional user-run videos failed native and raw OCR (`unsupportedVideo`, `unknownError`). Other artifacts validated; both categories were Unknown. See [pilot results](PILOT_VALIDATION.md#two-additional-clips-user-terminal-output-2026-12-16). OCR acceptance remains open.

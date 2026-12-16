@@ -10,6 +10,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    io::Read,
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc},
     time::Duration,
@@ -106,9 +107,10 @@ impl VisionProfile {
         c: &Config,
         media: &Media,
         source_hash: &Option<String>,
+        transcript_id: Option<&str>,
     ) -> Result<String> {
         Ok(safety::hash_bytes(&serde_json::to_vec(&(
-            "apple-vision-six-frames-v3",
+            "apple-vision-six-frames-v12",
             &self.ffmpeg_hash,
             &self.probe_hash,
             &self.helper_hash,
@@ -117,6 +119,7 @@ impl VisionProfile {
             &c.sf_source_folder,
             &c.non_sf_source_folder,
             c.vision_model.contact_sheet,
+            transcript_id,
             self.reduced,
             self.local_model
                 .as_ref()
@@ -127,6 +130,85 @@ impl VisionProfile {
         ))?))
     }
 }
+
+fn transcript_cues(transcript: &Saved) -> Result<Vec<crate::subtitles::Cue>> {
+    const MAX_SRT_BYTES: u64 = 2 * 1024 * 1024;
+    let mut text = Vec::new();
+    safety::open_artifact(&transcript.path.join("transcript.srt"))?
+        .take(MAX_SRT_BYTES + 1)
+        .read_to_end(&mut text)?;
+    ensure!(
+        text.len() as u64 <= MAX_SRT_BYTES,
+        "Transcript exceeds the 2 MiB vision limit. Speech review is incomplete."
+    );
+    crate::subtitles::cues(std::str::from_utf8(&text)?, transcript.artifact.duration)
+}
+
+fn cue_piece(text: &str) -> &str {
+    let end = text.floor_char_boundary(320);
+    if end == text.len() {
+        return text;
+    }
+    let cut = text[..end]
+        .rfind(char::is_whitespace)
+        .filter(|&i| i > end / 2)
+        .unwrap_or(end);
+    &text[..cut]
+}
+
+fn transcript_excerpt(
+    cues: &[crate::subtitles::Cue],
+    timestamps: &[u64],
+    confirmed_short_form: bool,
+) -> (String, Option<String>) {
+    let mut full = String::new();
+    for cue in cues {
+        // Split long cues without inventing more precise timestamps or losing the tail.
+        for mut text in cue.text.lines() {
+            while !text.is_empty() {
+                let piece = cue_piece(text);
+                full.push_str(&format!("[{}–{} ms] {piece}\n", cue.start, cue.end));
+                text = &text[piece.len()..];
+            }
+        }
+    }
+    if full.len() <= 1080 && !confirmed_short_form {
+        return (full, None);
+    }
+    (
+        speech_near_frames(cues, timestamps),
+        (!full.is_empty()).then_some(full),
+    )
+}
+
+fn speech_near_frames(cues: &[crate::subtitles::Cue], timestamps: &[u64]) -> String {
+    let mut excerpt = String::new();
+    let mut used = Vec::new();
+    for &at in timestamps {
+        let after = cues.partition_point(|cue| cue.end < at);
+        let candidates = [after.checked_sub(1), (after < cues.len()).then_some(after)];
+        let distance = |i: usize| {
+            let cue = &cues[i];
+            cue.start.saturating_sub(at).max(at.saturating_sub(cue.end))
+        };
+        let Some(i) = candidates
+            .into_iter()
+            .flatten()
+            .min_by_key(|&i| distance(i))
+        else {
+            continue;
+        };
+        if distance(i) > 15_000 || used.contains(&i) {
+            continue;
+        }
+        used.push(i);
+        let cue = &cues[i];
+        let text = cue_piece(cue.text.lines().next().unwrap_or_default());
+        excerpt.push_str(&format!("[{}–{} ms] {text}\n", cue.start, cue.end));
+    }
+    excerpt
+}
+
 /// Selected-frame pipeline: bounded samples, native Vision, optional Qwen review, immutable report.
 pub fn analyze(
     c: &Config,
@@ -172,7 +254,24 @@ pub fn analyze(
     }
     progress(0.26, "Checking local Vision configuration");
     let profile = VisionProfile::read(c, cancel)?;
-    let fingerprint = profile.fingerprint(c, media, &source_hash)?;
+    let transcript = if c.vision_model.configured() {
+        if let Some(audio) = pipeline::latest(root, media, Stage::Audio, None, None, cancel)? {
+            pipeline::latest(
+                root,
+                media,
+                Stage::Transcript,
+                Some(&audio.artifact.id),
+                None,
+                cancel,
+            )?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let transcript_id = transcript.as_ref().map(|run| run.artifact.id.as_str());
+    let fingerprint = profile.fingerprint(c, media, &source_hash, transcript_id)?;
     let VisionProfile {
         helper_hash,
         ffmpeg_hash,
@@ -373,29 +472,57 @@ pub fn analyze(
     let count = report.frames.len();
     let mut evidence = VisualEvidence::native(c, &media.relative, &frames, &report.frames);
     evidence.objects_assessed = report.classifier_available;
+    let cues = transcript
+        .as_ref()
+        .map(transcript_cues)
+        .transpose()
+        .map(Option::unwrap_or_default);
+    if let Ok(cues) = &cues {
+        evidence.apply_mp4_caption_evidence(&media.relative, &frames, &report.frames, cues);
+    }
     let native_evidence = evidence.clone();
     let mut local_status = if reduced { "deferred" } else { "disabled" };
     let mut local_detail = serde_json::Value::Null;
     match local_model {
-        Ok(Some(model)) if evidence.needs_review() => {
+        Ok(Some(model))
+            if evidence.needs_review()
+                || cues.as_ref().map_or(true, |speech| !speech.is_empty()) =>
+        {
             progress(0.91, "Reviewing selected frames with the local model");
             let evaluation = (|| -> Result<vlm::Evaluation> {
+                let cues = cues
+                    .as_deref()
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))?;
                 let indices = important_frames(&report.frames);
                 let timestamps: Vec<_> = indices.iter().map(|&i| frames[i].1).collect();
                 let images = prepare_images(c, &run, &run, &frames, &indices, cancel)?;
+                let (near, across) =
+                    transcript_excerpt(cues, &timestamps, evidence.sf_status == Some(true));
                 let evaluation = vlm::evaluate(
                     &model,
                     &c.native_helper,
                     &c.thermal_policy,
-                    &images,
-                    &timestamps,
-                    c.vision_model.contact_sheet,
+                    vlm::Input {
+                        images: &images,
+                        timestamps: &timestamps,
+                        contact_sheet: c.vision_model.contact_sheet,
+                        transcript: Some(near.as_str()).filter(|text| !text.is_empty()),
+                        topic_transcript: across.as_deref(),
+                        allow_journal_retry: evidence.sf_status != Some(true)
+                            && !evidence.sf_conflicted
+                            && evidence
+                                .subject
+                                .as_deref()
+                                .and_then(crate::classification::session_category)
+                                .is_none(),
+                        confirmed_short_form: evidence.sf_status == Some(true),
+                    },
                     cancel,
                 )?;
                 ensure!(
                     vlm::LocalModel::read(&c.vision_model, cancel)?.fingerprint
                         == model.fingerprint,
-                    "Local vision runtime or GGUF changed during analysis"
+                    "Local vision model or runtime identity changed during analysis"
                 );
                 names.extend(
                     images
@@ -463,7 +590,7 @@ pub fn analyze(
         "classifier_available":report.classifier_available,"ocr_available":report.ocr_available,
         "classifier_revision":report.classifier_revision,"ocr_revision":report.ocr_revision, "frames":observations,
             "sf_status": evidence.sf_status, "native_evidence":native_evidence,"evidence":evidence,
-            "local_model_status":local_status,"local_model":local_detail,
+            "local_model_status":local_status,"local_model":local_detail,"transcript_id":transcript_id,
             "timing_ms":{"decode":decode_ms,"apple_vision":native_ms,"total":started.elapsed().as_millis()},
             "review_required": true
         }),
@@ -488,6 +615,8 @@ type Frame = (u64, u64, String);
 pub struct VisualEvidence {
     pub sf_status: Option<bool>,
     pub sf_basis: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sf_conflicted: bool,
     #[serde(default)]
     pub objects_assessed: bool,
     pub tags: std::collections::BTreeMap<String, Vec<u64>>,
@@ -514,9 +643,16 @@ impl VisualEvidence {
         let sf = inside_folder(path, &c.sf_source_folder);
         let non_sf = inside_folder(path, &c.non_sf_source_folder);
         let mut branding = 0;
+        let mut call_frames = Vec::new();
+        let mut meeting_frames = Vec::new();
         let mut evidence = Self::default();
         for ((_, timestamp, _), sample) in frames.iter().zip(samples) {
             branding += usize::from(platform_branding(sample));
+            match session_controls(sample) {
+                Some(crate::classification::CALL) => call_frames.push(*timestamp),
+                Some(crate::classification::MEETING) => meeting_frames.push(*timestamp),
+                _ => (),
+            }
             for object in &sample.objects {
                 if object.score < 0.70 {
                     continue;
@@ -530,6 +666,7 @@ impl VisualEvidence {
                         "piano" | "upright piano" | "grand piano" => "piano_visible",
                         "pipe organ" | "electric organ" | "electronic organ" => "organ_visible",
                         "gymnasium" | "weight room" => "gym_visible",
+                        "bowling" => "bowling",
                         "weightlifting" | "weight lifting" | "deadlift" => {
                             "strength_training_activity"
                         }
@@ -542,33 +679,117 @@ impl VisualEvidence {
         (evidence.sf_status, evidence.sf_basis) = match (sf, non_sf, branding >= 2) {
             (true, false, _) => (Some(true), Some("Trusted short-form folder".into())),
             (false, true, false) => (Some(false), Some("Trusted non-short-form folder".into())),
+            // Branding can also appear in a recording of someone else's feed.
             (false, false, true) => (
-                Some(true),
-                Some("Platform branding and creator handle in multiple frames".into()),
+                None,
+                Some("Platform branding needs caption evidence".into()),
             ),
             (true, true, _) | (false, true, true) => {
                 (None, Some("Conflicting source and visual evidence".into()))
             }
             _ => (None, None),
         };
-        if let Some(times) = evidence
+        evidence.sf_conflicted = non_sf && (sf || branding >= 2);
+        if meeting_frames.first() != meeting_frames.last() && call_frames.is_empty() {
+            evidence.set_session(crate::classification::MEETING, meeting_frames[0]);
+        } else if call_frames.first() != call_frames.last() && meeting_frames.is_empty() {
+            evidence.set_session(crate::classification::CALL, call_frames[0]);
+        } else if let Some(times) = evidence
             .tags
             .get("strength_training_activity")
             .filter(|times| times.len() >= 2)
         {
             evidence.subject = Some("strength training".into());
             evidence.subject_timestamp_ms = times.first().copied();
+        } else if let Some(times) = evidence
+            .tags
+            .get("bowling")
+            .filter(|times| times.len() >= 2)
+        {
+            evidence.subject = Some("other".into());
+            evidence.subject_timestamp_ms = times.first().copied();
         }
         evidence
     }
 
+    fn apply_mp4_caption_evidence(
+        &mut self,
+        path: &str,
+        frames: &[Frame],
+        samples: &[Observations],
+        cues: &[crate::subtitles::Cue],
+    ) {
+        let is_mp4 = Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+        let branded = samples
+            .iter()
+            .filter(|sample| platform_branding(sample))
+            .count()
+            >= 2;
+        if self.sf_status.is_some()
+            || self.sf_conflicted
+            || (!is_mp4 && !branded)
+            || cues.is_empty()
+        {
+            return;
+        }
+        // A creator handle supports an edit only alongside two distinct captions aligned to speech.
+        if !samples.iter().any(|sample| {
+            sample
+                .text
+                .iter()
+                .any(|line| line.score >= 0.5 && line.label.split_whitespace().any(creator_handle))
+        }) {
+            return;
+        }
+        let mut matched = std::collections::BTreeSet::new();
+        for ((_, timestamp, _), sample) in frames.iter().zip(samples) {
+            let nearby: Vec<_> = cues
+                .iter()
+                .filter(|cue| {
+                    cue.start.saturating_sub(1600) <= *timestamp
+                        && *timestamp <= cue.end.saturating_add(1600)
+                })
+                .map(|cue| caption_words(&cue.text))
+                .collect();
+            if let Some(caption) = sample
+                .text
+                .iter()
+                .filter(|line| line.score >= 0.5)
+                .map(|line| caption_words(&line.label))
+                .find(|words| {
+                    words.len() >= 2
+                        && !matched.contains(words)
+                        && nearby.iter().any(|speech| {
+                            speech
+                                .windows(words.len())
+                                .any(|excerpt| excerpt == words.as_slice())
+                        })
+                })
+            {
+                matched.insert(caption);
+                if matched.len() == 2 {
+                    self.sf_status = Some(true);
+                    self.sf_basis = Some(
+                        "Format or repeated platform branding, handle and two captions matching speech"
+                            .into(),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
     fn needs_review(&self) -> bool {
         // Presence alone cannot answer whether a keyboard is being used. SF may need a visible subject.
+        // Calls and meetings can also need visual review in a non-short-form folder.
         self.tags.contains_key("piano_visible")
             || self.tags.contains_key("organ_visible")
             || self.tags.contains_key("gym_visible")
             || !self.objects_assessed
-            || (self.sf_status != Some(false) && self.subject.is_none())
+            || self.subject.is_none()
     }
 
     fn add_tag(&mut self, label: &str, timestamp: u64) {
@@ -581,14 +802,94 @@ impl VisualEvidence {
 
     fn with_model(mut self, answer: &vlm::Answer) -> Self {
         for item in &answer.observations {
+            if let Some(instrument) = item.label.strip_suffix("_interaction") {
+                let visible = format!("{instrument}_visible");
+                if !answer
+                    .observations
+                    .iter()
+                    .any(|other| other.label == visible && other.timestamp_ms == item.timestamp_ms)
+                {
+                    continue;
+                }
+            }
+            if matches!(
+                item.label.as_str(),
+                "gym_visible" | "strength_training_activity"
+            ) && self
+                .tags
+                .get("bowling")
+                .is_some_and(|times| times.contains(&item.timestamp_ms))
+            {
+                continue;
+            }
+            // A single model sighting can confuse similar objects or activities.
+            // Keep the raw answer in the report, but require corroboration for these tags.
+            if matches!(item.label.as_str(), "piano_visible" | "organ_visible")
+                && !self.tags.contains_key(&item.label)
+            {
+                continue;
+            }
+            // Repeated model guesses are not independent evidence of exercise.
+            if matches!(
+                item.label.as_str(),
+                "gym_visible" | "strength_training_activity"
+            ) && !self.tags.contains_key(&item.label)
+            {
+                continue;
+            }
             self.add_tag(&item.label, item.timestamp_ms);
         }
         self.objects_assessed = true;
-        if answer.subject.is_some() {
+        // Session controls or validated session speech must establish a call
+        // or meeting. Speaking to a camera is not session evidence.
+        if answer.subject.is_some()
+            && answer
+                .subject
+                .as_deref()
+                .and_then(crate::classification::session_category)
+                .is_none()
+            && !(answer.subject.as_deref() == Some("strength training")
+                && !self.tags.contains_key("strength_training_activity"))
+            && self
+                .subject
+                .as_deref()
+                .and_then(crate::classification::session_category)
+                .is_none()
+        {
             self.subject.clone_from(&answer.subject);
             self.subject_timestamp_ms = answer.subject_timestamp_ms;
         }
         self
+    }
+
+    fn set_session(&mut self, category: &str, timestamp_ms: u64) {
+        self.subject = Some(category.into());
+        self.subject_timestamp_ms = Some(timestamp_ms);
+        self.sf_status = Some(false);
+        self.sf_conflicted = false;
+        self.sf_basis = Some(format!("Visible session controls at {timestamp_ms} ms"));
+    }
+}
+
+fn session_controls(sample: &Observations) -> Option<&'static str> {
+    let has = |labels: &[&str]| {
+        sample.text.iter().any(|text| {
+            text.score >= 0.8
+                && labels
+                    .iter()
+                    .any(|label| text.label.trim().eq_ignore_ascii_case(label))
+        })
+    };
+    if has(&["Leave meeting", "End meeting", "End meeting for all"])
+        && has(&["Participants", "Share screen", "Meeting chat"])
+    {
+        Some(crate::classification::MEETING)
+    } else if has(&["End call", "Leave call"])
+        && has(&["FaceTime", "Mute", "Unmute", "Turn camera off"])
+    {
+        Some(crate::classification::CALL)
+    } else {
+        None
     }
 }
 
@@ -606,16 +907,26 @@ fn platform_branding(sample: &Observations) -> bool {
             || line
                 .windows(2)
                 .any(|pair| pair[0] == "instagram" && matches!(pair[1], "reel" | "reels"))
-    }) && text.iter().any(|line| {
-        line.split_whitespace().any(|token| {
-            token.strip_prefix('@').is_some_and(|name| {
-                name.len() >= 2
-                    && name
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.'))
-            })
-        })
+    }) && text
+        .iter()
+        .any(|line| line.split_whitespace().any(creator_handle))
+}
+
+fn creator_handle(token: &str) -> bool {
+    token.strip_prefix('@').is_some_and(|name| {
+        name.len() >= 2
+            && name.chars().any(|ch| ch.is_ascii_alphanumeric())
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.'))
     })
+}
+
+fn caption_words(text: &str) -> Vec<String> {
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 fn important_frames(samples: &[Observations]) -> Vec<usize> {
@@ -635,8 +946,18 @@ fn important_frames(samples: &[Observations]) -> Vec<usize> {
         .map(|band| {
             let start = band * samples.len() / bands;
             let end = (band + 1) * samples.len() / bands;
+            // When the last band has equally useful frames, show how the recording ends.
             (start..end)
-                .max_by_key(|&i| (score(&samples[i]), std::cmp::Reverse(i)))
+                .max_by_key(|&i| {
+                    (
+                        score(&samples[i]),
+                        if band > 0 && band + 1 == bands {
+                            i
+                        } else {
+                            samples.len() - i
+                        },
+                    )
+                })
                 .unwrap()
         })
         .collect()
@@ -726,6 +1047,10 @@ pub fn benchmark(
     cancel: &AtomicBool,
     mut progress: impl FnMut(f32, &str),
 ) -> Result<PathBuf> {
+    ensure!(
+        c.vision_model.backend == "llama.cpp",
+        "Cold/warm benchmark requires app-managed llama.cpp"
+    );
     let saved = pipeline::latest(root, media, Stage::Vision, None, None, cancel)?
         .context("Analyze frames before benchmarking")?;
     let report: serde_json::Value = safety::read_json(&saved.path.join("vision.json"))?;
@@ -778,15 +1103,30 @@ pub fn benchmark(
     } else {
         Vec::new()
     };
-    let predict = |visual: &VisualEvidence| {
+    let speech = pipeline::latest(root, media, Stage::Transcript, None, None, cancel)?
+        .filter(|run| report["transcript_id"].as_str() == Some(run.artifact.id.as_str()));
+    let cues = speech
+        .as_ref()
+        .map(transcript_cues)
+        .transpose()?
+        .unwrap_or_default();
+    let mut native = VisualEvidence::native(c, &media.relative, &frames, &observations);
+    native.objects_assessed = report["classifier_available"] == true;
+    native.apply_mp4_caption_evidence(&media.relative, &frames, &observations, &cues);
+    let (near, across) = transcript_excerpt(&cues, &timestamps, native.sf_status == Some(true));
+    let transcript = Some(near.as_str()).filter(|text| !text.is_empty());
+    let has_speech = !cues.is_empty();
+    let predict = |evidence: &VisualEvidence| {
+        let mut visual = evidence.clone();
+        crate::classification::resolve_keyboard(&sounds, &mut visual);
+        let visual = &visual;
+        let category = crate::classification::fuse_topic(&semantic, visual, has_speech);
         serde_json::json!({
-            "primary_category":crate::classification::fuse_topic(&semantic, visual),
-            "sf_status":visual.sf_status,
+            "primary_category":category,
+            "sf_status":crate::classification::short_form_status(category, visual.sf_status),
             "tags":crate::classification::signal_tags(&sounds, visual).into_iter().map(|tag| tag.label).collect::<Vec<_>>(),
         })
     };
-    let mut native = VisualEvidence::native(c, &media.relative, &frames, &observations);
-    native.objects_assessed = report["classifier_available"] == true;
     progress(0., "Verifying local vision model");
     let model = vlm::LocalModel::read(&c.vision_model, cancel)?;
     let directory = safety::new_media_run(root, "vision-benchmarks", media)?;
@@ -803,9 +1143,21 @@ pub fn benchmark(
             &model,
             &c.native_helper,
             &c.thermal_policy,
-            &images,
-            &timestamps,
-            contact_sheet,
+            vlm::Input {
+                images: &images,
+                timestamps: &timestamps,
+                contact_sheet,
+                transcript,
+                topic_transcript: across.as_deref(),
+                allow_journal_retry: native.sf_status != Some(true)
+                    && !native.sf_conflicted
+                    && native
+                        .subject
+                        .as_deref()
+                        .and_then(crate::classification::session_category)
+                        .is_none(),
+                confirmed_short_form: native.sf_status == Some(true),
+            },
             cancel,
             || {
                 completed += 1;
@@ -828,7 +1180,7 @@ pub fn benchmark(
     }
     ensure!(
         vlm::LocalModel::read(&c.vision_model, cancel)?.fingerprint == model.fingerprint,
-        "Local vision runtime or GGUF changed during benchmark"
+        "Local vision model or runtime identity changed during benchmark"
     );
     pipeline::validate_saved(root, &saved, cancel)?;
     let path = directory.join("benchmark.json");
@@ -842,7 +1194,7 @@ pub fn benchmark(
         "speech_status":semantic.status,
         "baseline":predict(&VisualEvidence::native(c, &media.relative, &[], &[])),
         "native_prediction":predict(&native),
-        "conditional_prediction":if native.needs_review() {results[0]["predictions"][0].clone()} else {predict(&native)},
+        "conditional_prediction":if native.needs_review() || has_speech {results[0]["predictions"][0].clone()} else {predict(&native)},
             "cold_definition":"new process, disk cache uncontrolled","memory_measure":"sampled process physical footprint",
             "results":results,
         }),
@@ -856,7 +1208,224 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_format_requires_provenance_or_branding_and_handle() {
+    fn isolated_model_sightings_need_corroboration() {
+        let answer: vlm::Answer = serde_json::from_value(serde_json::json!({
+            "observations":[
+                {"label":"gym_visible","timestamp_ms":100},
+                {"label":"gym_visible","timestamp_ms":100},
+                {"label":"piano_visible","timestamp_ms":100},
+                {"label":"organ_visible","timestamp_ms":100},
+                {"label":"organ_visible","timestamp_ms":500}
+            ],
+            "subject":"other","subject_timestamp_ms":100
+        }))
+        .unwrap();
+        let mut native = VisualEvidence::default();
+        native.add_tag("piano_visible", 500);
+        let fused = native.with_model(&answer);
+        assert!(!fused.tags.contains_key("gym_visible"));
+        assert_eq!(fused.tags["piano_visible"], [100, 500]);
+        assert!(!fused.tags.contains_key("organ_visible"));
+    }
+
+    #[test]
+    fn bowling_evidence_blocks_contradictory_strength_tags() {
+        let mut native = VisualEvidence {
+            subject: Some("other".into()),
+            ..Default::default()
+        };
+        native.add_tag("bowling", 100);
+        native.add_tag("bowling", 500);
+        let answer = serde_json::from_value(serde_json::json!({
+            "observations":[
+                {"label":"gym_visible","timestamp_ms":100},
+                {"label":"gym_visible","timestamp_ms":500},
+                {"label":"strength_training_activity","timestamp_ms":100}
+            ],
+            "subject":"strength training","subject_timestamp_ms":100
+        }))
+        .unwrap();
+        let visual = native.with_model(&answer);
+        assert_eq!(visual.subject.as_deref(), Some("other"));
+        assert_eq!(visual.tags.len(), 1);
+    }
+
+    #[test]
+    fn repeated_model_guesses_do_not_establish_strength() {
+        let answer = serde_json::from_value(serde_json::json!({
+            "observations":[
+                {"label":"strength_training_activity","timestamp_ms":100},
+                {"label":"strength_training_activity","timestamp_ms":500}
+            ],
+            "subject":"strength training","subject_timestamp_ms":100
+        }))
+        .unwrap();
+        let visual = VisualEvidence::default().with_model(&answer);
+        assert!(visual.tags.is_empty());
+        assert!(visual.subject.is_none());
+        let mut native = VisualEvidence::default();
+        native.add_tag("strength_training_activity", 100);
+        let visual = native.with_model(&answer);
+        assert_eq!(visual.subject.as_deref(), Some("strength training"));
+        assert!(visual.tags.contains_key("strength_training_activity"));
+    }
+
+    #[test]
+    fn camera_address_does_not_establish_a_meeting() {
+        let answer = serde_json::from_value(serde_json::json!({
+            "observations":[], "subject":"Meeting", "subject_timestamp_ms":100
+        }))
+        .unwrap();
+        let visual = VisualEvidence::default().with_model(&answer);
+        assert!(visual.subject.is_none());
+        assert_eq!(visual.sf_status, None);
+        let mut native = VisualEvidence::default();
+        native.set_session(crate::classification::MEETING, 100);
+        let visual = native.with_model(&answer);
+        assert_eq!(
+            visual.subject.as_deref(),
+            Some(crate::classification::MEETING)
+        );
+        assert_eq!(visual.sf_status, Some(false));
+    }
+
+    #[test]
+    fn transcript_keeps_multiline_and_long_unicode_endings() {
+        let text = format!("Opening\n{} final correction.", "é日".repeat(700));
+        let cues = [crate::subtitles::Cue {
+            start: 500,
+            end: 40000,
+            text: text.clone(),
+        }];
+        for sf in [true, false] {
+            let (near, full) = transcript_excerpt(&cues, &[1000], sf);
+            assert!(near.contains("Opening"));
+            let full = full.unwrap();
+            let pieces: Vec<_> = full
+                .lines()
+                .map(|line| {
+                    let piece = line.strip_prefix("[500–40000 ms] ").unwrap();
+                    assert!(piece.len() <= 320);
+                    piece
+                })
+                .collect();
+            assert_eq!(pieces.concat(), text.replace('\n', ""));
+        }
+    }
+
+    #[test]
+    fn journal_excerpt_follows_frame_times_and_omits_distant_speech() {
+        let cues = [
+            crate::subtitles::Cue {
+                start: 0,
+                end: 900,
+                text: "Opening greeting".into(),
+            },
+            crate::subtitles::Cue {
+                start: 60_000,
+                end: 64_000,
+                text: "What I noticed halfway through".into(),
+            },
+            crate::subtitles::Cue {
+                start: 120_000,
+                end: 125_000,
+                text: "What I decided after that".into(),
+            },
+        ];
+        let text = speech_near_frames(&cues, &[61_000, 62_000, 125_500]);
+        assert!(text.contains("[60000–64000 ms] What I noticed"));
+        assert!(text.contains("[120000–125000 ms] What I decided"));
+        assert_eq!(text.matches("What I noticed").count(), 1);
+        assert!(!text.contains("greeting"));
+        assert!(speech_near_frames(&cues, &[30_000]).is_empty());
+    }
+
+    #[test]
+    fn mp4_needs_a_handle_and_distinct_captions_aligned_with_speech() {
+        use crate::subtitles::Cue;
+        let frames = [(1_000, 1_000, String::new()), (8_000, 8_000, String::new())];
+        let cues = [
+            Cue {
+                start: 500,
+                end: 1_200,
+                text: "First, check the timer.".into(),
+            },
+            Cue {
+                start: 7_900,
+                end: 8_300,
+                text: "Then close the lid.".into(),
+            },
+        ];
+        let sample = |labels: &[&str]| Observations {
+            objects: Vec::new(),
+            text: labels
+                .iter()
+                .map(|label| Detection {
+                    label: (*label).into(),
+                    score: 0.5,
+                })
+                .collect(),
+        };
+        let samples = [
+            sample(&["@creator", "CHECK THE TIMER"]),
+            sample(&["Close the lid!"]),
+        ];
+        let evaluate = |path: &str, samples: &[Observations], cues: &[Cue]| {
+            let mut evidence = VisualEvidence::default();
+            evidence.apply_mp4_caption_evidence(path, &frames, samples, cues);
+            evidence.sf_status
+        };
+        assert_eq!(evaluate("example.MP4", &samples, &cues), Some(true));
+        assert_eq!(evaluate("example.mov", &samples, &cues), None);
+        let branded = [
+            sample(&["TikTok @creator", "CHECK THE TIMER"]),
+            sample(&["TikTok @creator", "Close the lid"]),
+        ];
+        let branded = branded.map(|mut sample| {
+            for line in &mut sample.text {
+                line.score = 0.98;
+            }
+            sample
+        });
+        assert_eq!(evaluate("example.mov", &branded, &cues), Some(true));
+        assert_eq!(evaluate("example.mov", &branded, &[]), None);
+        assert_eq!(evaluate("example.mp4", &samples, &cues[..1]), None);
+        assert_eq!(evaluate("example.mp4", &samples, &[]), None);
+        assert_eq!(
+            evaluate(
+                "example.mp4",
+                &[sample(&["Check the timer"]), sample(&["Close the lid"])],
+                &cues
+            ),
+            None
+        );
+        assert_eq!(
+            evaluate(
+                "example.mp4",
+                &[
+                    sample(&["@creator", "Close the lid"]),
+                    sample(&["Check the timer"])
+                ],
+                &cues
+            ),
+            None
+        );
+        let mut non_sf = VisualEvidence {
+            sf_status: Some(false),
+            ..Default::default()
+        };
+        non_sf.apply_mp4_caption_evidence("example.mp4", &frames, &samples, &cues);
+        assert_eq!(non_sf.sf_status, Some(false));
+        let mut conflicted = VisualEvidence {
+            sf_conflicted: true,
+            ..Default::default()
+        };
+        conflicted.apply_mp4_caption_evidence("example.mp4", &frames, &samples, &cues);
+        assert_eq!(conflicted.sf_status, None);
+    }
+
+    #[test]
+    fn native_format_requires_provenance_or_caption_evidence() {
         let frames = vec![(100, 100, String::new()), (500, 500, String::new())];
         let sample = |text: &[&str]| Observations {
             objects: vec![Detection {
@@ -884,7 +1453,7 @@ mod tests {
         assert!(!unknown.tags.contains_key("piano_playing"));
         assert_eq!(
             VisualEvidence::native(&config, path, &frames, &branding).sf_status,
-            Some(true)
+            None
         );
         config.non_sf_source_folder = "Camera Roll".into();
         assert_eq!(
@@ -900,5 +1469,31 @@ mod tests {
                 .sf_status,
             None
         );
+        for (category, controls) in [
+            (crate::classification::CALL, ["End call", "FaceTime"]),
+            (
+                crate::classification::MEETING,
+                ["Leave meeting", "Participants"],
+            ),
+        ] {
+            let labels = ["TikTok", "@someone", controls[0], controls[1]];
+            let evidence = VisualEvidence::native(
+                &Config::default(),
+                path,
+                &frames,
+                &[sample(&labels), sample(&labels)],
+            );
+            assert_eq!(evidence.subject.as_deref(), Some(category));
+            assert_eq!(evidence.subject_timestamp_ms, Some(100));
+            assert_eq!(evidence.sf_status, Some(false));
+
+            let mention = VisualEvidence::native(
+                &Config::default(),
+                path,
+                &frames,
+                &[sample(&[controls[1]]), sample(&[controls[1]])],
+            );
+            assert_eq!(mention.subject, None);
+        }
     }
 }

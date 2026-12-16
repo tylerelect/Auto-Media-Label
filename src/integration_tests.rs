@@ -21,6 +21,10 @@ struct Server {
 }
 impl Server {
     fn new(blob: Vec<u8>, fault: &'static str) -> Self {
+        Self::serve(blob, fault, "organ%20%25.wav".into())
+    }
+
+    fn serve(blob: Vec<u8>, fault: &'static str, source_name: String) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}/dav/", listener.local_addr().unwrap());
@@ -108,7 +112,12 @@ impl Server {
                         response.to_string().into_bytes(),
                     )
                 } else if method == "PROPFIND" {
-                    let item = format!("<d:response><d:href>/dav/organ%20%25.wav</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>\"v1\"</d:getetag><d:getcontentlength>{}</d:getcontentlength><d:getcontenttype>video/mp4</d:getcontenttype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>", blob.len());
+                    let names: Vec<_> = match fault {
+                        "thousand-videos" => (0..1000).map(|i| format!("clip-{i}.mp4")).collect(),
+                        "still-image" => vec!["caption.png".into()],
+                        _ => vec![source_name.clone()],
+                    };
+                    let item = names.into_iter().map(|name| format!("<d:response><d:href>/dav/{name}</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>\"v1\"</d:getetag><d:getcontentlength>{}</d:getcontentlength><d:getcontenttype>{}</d:getcontenttype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>", blob.len(), if name.ends_with(".png") { "image/png" } else { "video/mp4" })).collect::<String>();
                     let collection = "<d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>";
                     let content = if path == "/dav/" {
                         format!(
@@ -335,6 +344,168 @@ fn output() -> PathBuf {
     fs::create_dir(&p).unwrap();
     p.canonicalize().unwrap()
 }
+
+#[test]
+#[ignore = "requires explicitly approved local clips and installed native models"]
+fn real_pilot_labels_use_fresh_stage_artifacts() -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    use serde_json::{json, Value};
+
+    let source =
+        PathBuf::from(std::env::var_os("ORGANIZER_PILOT_INPUT").context(
+            "Set ORGANIZER_PILOT_INPUT to a directory of explicitly approved test clips",
+        )?);
+    let requested = std::env::var("ORGANIZER_PILOT_FILES")
+        .ok()
+        .map(|files| {
+            files.split(',').map(str::trim).map(str::to_owned)
+                .collect::<std::collections::BTreeSet<_>>()
+        });
+    if let Some(files) = &requested {
+        for name in files {
+            ensure!(
+                std::path::Path::new(name).file_name().and_then(|s| s.to_str()) == Some(name.as_str())
+                    && fs::symlink_metadata(source.join(name)).is_ok_and(|m| m.file_type().is_file()),
+                "Requested pilot file is missing or is not a regular file: {name}"
+            );
+        }
+    }
+    let vision_model = match std::env::var("ORGANIZER_PILOT_BACKEND").as_deref() {
+        Ok("oMLX") => crate::config::VisionModel::default(),
+        Ok("llama.cpp") | Err(_) => crate::config::VisionModel {
+            backend: "llama.cpp".into(),
+            server: std::env::var("ORGANIZER_PILOT_LLAMA_SERVER")?,
+            weights: std::env::var("ORGANIZER_PILOT_VISION_WEIGHTS")?,
+            projector: std::env::var("ORGANIZER_PILOT_VISION_PROJECTOR")?,
+            ..Default::default()
+        },
+        Ok(_) => anyhow::bail!("ORGANIZER_PILOT_BACKEND must be oMLX or llama.cpp"),
+    };
+    let root = output();
+    let c = Config {
+        native_helper: std::env::var("ORGANIZER_NATIVE_HELPER")?,
+        vision_model,
+        ..Default::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    println!("Pilot output: {}", root.display());
+    println!("{}", crate::vlm::diagnose(&c.vision_model, &cancel)?);
+    let mut clips = fs::read_dir(source)?.collect::<std::io::Result<Vec<_>>>()?;
+    clips.sort_by_key(|entry| entry.file_name());
+    let mut count = 0;
+    let mut errors = Vec::new();
+    let mut model_runs = 0;
+    for clip in clips {
+        let path = clip.path();
+        if requested.as_ref().is_some_and(|files| {
+            !clip.file_name().to_str().is_some_and(|name| files.contains(name))
+        }) {
+            continue;
+        }
+        let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
+            continue;
+        };
+        if !clip.file_type()?.is_file()
+            || !matches!(extension.to_ascii_lowercase().as_str(), "mp4" | "mov")
+        {
+            continue;
+        }
+        count += 1;
+        let name = clip.file_name();
+        let out = safety::dir(&root, std::path::Path::new(&name))?;
+        println!("Pilot clip {name:?}");
+        let source_hash = safety::hash_file(&path, &cancel)?;
+        let server = Server::serve(fs::read(&path)?, "", format!("clip.{extension}"));
+        let dav = server.dav();
+        let media = dav
+            .scan(&cancel, |_| {})?
+            .pop()
+            .context("Missing pilot clip")?;
+        let mut summary = serde_json::Map::new();
+        let mut run = |stage: &str, work: &mut dyn FnMut() -> anyhow::Result<Value>| {
+            let result = work().unwrap_or_else(|error| {
+                errors.push(format!("{name:?} {stage}: {error:#}"));
+                json!({"error": format!("{error:#}")})
+            });
+            println!(
+                "{name:?} {stage}: {}",
+                result
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("validated")
+            );
+            summary.insert(stage.to_owned(), result);
+        };
+        let validate = |saved: &pipeline::Saved| pipeline::validate_saved(&out, saved, &cancel);
+        run("audio", &mut || {
+            let saved =
+                pipeline::audio(&c, &out, &dav, &media, false, &cancel, |_, _| {}, || Ok(()))?;
+            validate(&saved)?;
+            Ok(json!({"path": saved.path, "details": saved.artifact.detail}))
+        });
+        run("transcript", &mut || {
+            let saved = pipeline::transcript(&c, &out, &media, false, &cancel, |_, _| {})?;
+            validate(&saved)?;
+            Ok(json!({"path": saved.path, "details": saved.artifact.detail}))
+        });
+        crate::whisper_worker::release()?;
+        run("vision", &mut || {
+            let saved = crate::vision::analyze(&c, &out, &dav, &media, &cancel, false, |_, _| {})?;
+            validate(&saved)?;
+            let report: Value = safety::read_json(&saved.path.join("vision.json"))?;
+            ensure!(
+                report["classifier_available"] == true && report["ocr_available"] == true,
+                "Apple Vision object and text recognition must both run"
+            );
+            match report["local_model_status"].as_str() {
+                Some("complete") => model_runs += 1,
+                Some("skipped") => (),
+                _ => anyhow::bail!("Qwen did not complete: {}", report["local_model"]),
+            }
+            Ok(json!({
+                "path": saved.path, "frame_count": report["frames"].as_array().map(Vec::len),
+                "model_status": report["local_model_status"], "model": report["local_model"],
+            }))
+        });
+        run("ocr", &mut || {
+            let saved = crate::ocr::analyze(&c, &out, &dav, &media, &cancel, false, |_, _| {})?;
+            validate(&saved)?;
+            Ok(json!({"path": saved.path, "details": saved.artifact.detail}))
+        });
+        run("classification", &mut || {
+            let saved = pipeline::classify(&c, &out, &media, false, &cancel, |_, _| {})?;
+            validate(&saved)?;
+            let report: Value = safety::read_json(&saved.path.join("classification.json"))?;
+            println!("{name:?}: category={} tags={}", report["primary_category"], report["tags"]);
+            ensure!(
+                report["audio_engine"] == "complete",
+                "Apple SoundAnalysis produced no windows"
+            );
+            Ok(json!({
+                "path": saved.path, "category": report["primary_category"], "tags": report["tags"],
+                "short_form": report["sf_status"], "short_form_basis": report["sf_basis"],
+            }))
+        });
+        ensure!(
+            safety::hash_file(&path, &cancel)? == source_hash,
+            "Original changed"
+        );
+        safety::json_new(&out.join("pilot-result.json"), &summary)?;
+    }
+    ensure!(count > 0, "No supported clips were tested");
+    if let Some(files) = requested {
+        ensure!(count == files.len(), "Some requested files have unsupported formats");
+    }
+    ensure!(model_runs > 0, "Qwen did not run on any clip");
+    ensure!(
+        errors.is_empty(),
+        "{} stage failures: {}",
+        errors.len(),
+        errors.join(" | ")
+    );
+    Ok(())
+}
+
 #[test]
 fn dav_scan_bridge_and_revision_validation() {
     let blob = b"synthetic source bytes".to_vec();
@@ -447,6 +618,42 @@ fn default_whisper_arguments_match_requested_command() {
     assert_eq!(custom.whisper_settings.beam, 3);
     assert!(!custom.whisper_settings.vad);
 }
+#[test]
+fn storage_probe_reports_all_thousand_tiny_videos_without_downloading() {
+    let server = Server::new(vec![0], "thousand-videos");
+    let dav = server.dav();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let media = dav.scan(&cancel, |_| {}).unwrap();
+    assert_eq!(media.len(), 1000);
+    let selected = media.iter().map(|m| m.key.clone()).collect();
+    let mut observed = std::collections::HashSet::new();
+    let mut progress_events = 0;
+    let result = crate::storage_plan::probe_selected(
+        &Config::default(),
+        &dav,
+        &media,
+        &selected,
+        &cancel,
+        |i, total| {
+            assert_eq!((i, total), (progress_events, 1000));
+            progress_events += 1;
+        },
+        |m, probe| {
+            assert!(probe.video_seconds.is_none() && probe.audio_seconds.is_none());
+            assert!(observed.insert(m.key.clone()));
+        },
+    )
+    .unwrap();
+    assert_eq!(result, (0, 1000));
+    assert_eq!(observed, selected);
+    assert!(server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| r.starts_with("PROPFIND ")));
+}
+
 #[test]
 #[ignore = "requires FFmpeg, FFprobe and loopback"]
 fn real_media_storage_probe_only_reads_bounded_ranges() {
@@ -1428,21 +1635,70 @@ fn real_qwen_blank_frame_abstains() {
         .unwrap();
     let helper = std::env::var("ORGANIZER_NATIVE_HELPER").expect("Set compiled Swift helper path");
     let cancel = AtomicBool::new(false);
-    let config = Config::default().vision_model.with_local_defaults();
+    let config = crate::config::VisionModel {
+        backend: "llama.cpp".into(),
+        ..Default::default()
+    }
+    .with_local_defaults();
     let model = crate::vlm::LocalModel::read(&config, &cancel).unwrap();
     let report = crate::vlm::evaluate(
         &model,
         &helper,
         &crate::thermal::Policy::default(),
-        &[image],
-        &[0],
-        false,
+        crate::vlm::Input {
+            images: &[image],
+            timestamps: &[0],
+            contact_sheet: false,
+            transcript: None,
+            topic_transcript: None,
+            allow_journal_retry: false,
+            confirmed_short_form: false,
+        },
         &cancel,
     )
     .unwrap();
     assert!(report.answer.observations.is_empty(), "{:?}", report.answer);
     assert!(report.answer.subject.is_none());
     println!("{}", serde_json::to_string(&report).unwrap());
+}
+
+#[test]
+#[ignore = "requires running local oMLX, a vision model and the macOS native helper"]
+fn real_omlx_blank_frame_abstains() {
+    let root = output();
+    let image = root.join("blank.png");
+    image::RgbImage::from_pixel(640, 640, image::Rgb([128, 128, 128]))
+        .save(&image)
+        .unwrap();
+    let helper = std::env::var("ORGANIZER_NATIVE_HELPER").expect("Set compiled Swift helper path");
+    let cancel = AtomicBool::new(false);
+    let config = crate::config::VisionModel {
+        base_url: std::env::var("OMLX_BASE_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:8000/v1".into()),
+        model_id: std::env::var("OMLX_MODEL_ID").unwrap_or_default(),
+        ..Default::default()
+    };
+    let model = crate::vlm::LocalModel::read(&config, &cancel).unwrap();
+    let report = crate::vlm::evaluate(
+        &model,
+        &helper,
+        &crate::thermal::Policy::default(),
+        crate::vlm::Input {
+            images: &[image],
+            timestamps: &[0],
+            contact_sheet: false,
+            transcript: None,
+            topic_transcript: None,
+            allow_journal_retry: false,
+            confirmed_short_form: false,
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(report.backend, "oMLX");
+    assert!(report.answer.observations.is_empty(), "{:?}", report.answer);
+    assert!(report.answer.subject.is_none());
+    assert!(report.peak_bytes.is_none());
 }
 
 #[test]
@@ -1591,6 +1847,8 @@ HTTPServer(('127.0.0.1', port), Handler).serve_forever()
             projector: projector.to_str().unwrap().into(),
             contact_sheet: false,
             gpu_layers: 12,
+            backend: "llama.cpp".into(),
+            ..Default::default()
         },
         ..stream_config
     };
@@ -1813,28 +2071,181 @@ fn real_native_video_ocr_webdav_reuse() {
 
 #[test]
 #[ignore = "requires macOS Vision helper, FFmpeg and generated OCR fixtures"]
-fn real_video_ocr_rejects_variable_frame_dimensions_without_committing() {
+fn real_video_ocr_variable_dimensions_and_mixed_search() {
+    use crate::{index, ocr::Sample, pipeline::Stage, storage_observation::Snapshot};
     let root = output();
     let fixtures = PathBuf::from(std::env::var("ORGANIZER_OCR_FIXTURES").unwrap());
-    let server = Server::new(
-        fs::read(fixtures.join("changing-dimensions.mkv")).unwrap(),
-        "",
-    );
+    let video_bytes = fs::read(fixtures.join("changing-dimensions.mkv")).unwrap();
+    let server = Server::new(video_bytes.clone(), "");
     let dav = server.dav();
     let cancel = Arc::new(AtomicBool::new(false));
-    let media = dav.scan(&cancel, |_| {}).unwrap().remove(0);
+    let video = dav.scan(&cancel, |_| {}).unwrap().remove(0);
     let config = Config {
         native_helper: std::env::var("ORGANIZER_NATIVE_HELPER").unwrap(),
-        ffmpeg: "ffmpeg".into(),
-        ffprobe: "ffprobe".into(),
+        discover_still_images: true,
         min_free_gib: 0,
         ..Config::default()
     };
-    let result = crate::ocr::analyze(&config, &root, &dav, &media, &cancel, false, |_, _| {});
-    assert!(result.is_err());
-    assert!(pipeline::artifacts(&root, &media, pipeline::Stage::Ocr)
+    for (file, selected, retain) in [
+        (false, false, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let config = Config {
+            ocr_file_extraction: file,
+            ocr_selected_png_encoding: selected,
+            ocr_keep_screenshots: retain,
+            ..config.clone()
+        };
+        let before = Snapshot::capture(&root, &video, "ocr").unwrap();
+        let result =
+            crate::ocr::analyze(&config, &root, &dav, &video, &cancel, false, |_, _| {}).unwrap();
+        let observed = before.finish().unwrap();
+        for (total, volumes) in [
+            (&observed.stage_retained, &observed.stage_by_volume),
+            (&observed.cache_retained, &observed.cache_by_volume),
+        ] {
+            assert_eq!(
+                total.logical,
+                volumes.values().map(|bytes| bytes.logical).sum::<u64>()
+            );
+            assert_eq!(
+                total.allocated_reported,
+                volumes
+                    .values()
+                    .map(|bytes| bytes.allocated_reported)
+                    .sum::<u64>()
+            );
+        }
+        assert_eq!(result.artifact.detail["normalized_canvas_px"], 960);
+        let rows: Vec<Sample> =
+            BufReader::new(fs::File::open(result.path.join("samples.jsonl")).unwrap())
+                .lines()
+                .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+                .collect();
+        assert!(rows
+            .iter()
+            .enumerate()
+            .all(|(i, s)| s.requested_ms == i as u64 * 1000));
+        assert!(rows
+            .iter()
+            .all(|s| s.timestamp_ms.is_none_or(|at| at <= s.requested_ms)));
+        assert!(rows
+            .first()
+            .unwrap()
+            .text
+            .iter()
+            .any(|l| l.label.contains("ALPHA 100")));
+        for (i, row) in rows.iter().enumerate() {
+            let caption = if i < 2 { "ALPHA 100" } else { "ALPHA 101" };
+            assert_eq!(row.status, "ok");
+            assert!(row.text.iter().any(|l| l.label.contains(caption)));
+        }
+        let forecast = crate::storage_plan::forecast(
+            &config,
+            &[Stage::Ocr],
+            false,
+            [crate::storage_plan::Input {
+                kind: video.kind,
+                source_bytes: video.bytes,
+                duration_seconds: Some(4.0),
+                audio_duration_seconds: None,
+                known_silent: false,
+                bounded_probe: false,
+                interval_ms: Some(1000),
+                saved: [false; 5],
+            }],
+        );
+        assert_eq!(forecast.ocr_slots, rows.len() as u128);
+        eprintln!("file={file} selected_png={selected} retained_screenshots={retain} slots={} output={} B cache={} B screenshot_peak={}",
+            rows.len(), observed.stage_retained.logical, observed.cache_retained.logical,
+            result.artifact.detail["screenshot_storage"]["peak_live_bytes"]);
+        let reused =
+            crate::ocr::analyze(&config, &root, &dav, &video, &cancel, false, |_, _| {}).unwrap();
+        assert_eq!(result.path, reused.path);
+    }
+    let cancelled_root = output();
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let error = crate::ocr::analyze(
+        &config,
+        &cancelled_root,
+        &dav,
+        &video,
+        &interrupted,
+        false,
+        |_, message| {
+            if message.starts_with("Video dimensions changed") {
+                interrupted.store(true, Ordering::Relaxed);
+            }
+        },
+    )
+    .expect_err("cancelled retry must fail");
+    assert!(format!("{error:#}").to_ascii_lowercase().contains("cancel"));
+    assert!(pipeline::artifacts(&cancelled_root, &video, Stage::Ocr)
         .unwrap()
         .is_empty());
+
+    let image_bytes = fs::read(fixtures.join("caption-0.png")).unwrap();
+    let image_server = Server::new(image_bytes.clone(), "still-image");
+    let image_dav = image_server.dav();
+    let image = image_dav
+        .scan_media(true, &cancel, |_| {})
+        .unwrap()
+        .remove(0);
+    assert!(image.is_still());
+    let saved = crate::ocr::analyze(
+        &config,
+        &root,
+        &image_dav,
+        &image,
+        &cancel,
+        false,
+        |_, _| {},
+    )
+    .unwrap();
+    let reused = crate::ocr::analyze(
+        &config,
+        &root,
+        &image_dav,
+        &image,
+        &cancel,
+        false,
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(saved.path, reused.path);
+    let media = [video, image];
+    let search = || {
+        index::search_evidence(
+            &root,
+            &media,
+            index::Scope::Ocr,
+            "ALPHA",
+            None,
+            None,
+            [true, false, false],
+            0,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap()
+        .0
+    };
+    let hits = search();
+    assert!(hits.iter().any(|h| h.source == "ocr" && h.start > 0));
+    assert!(hits.iter().any(|h| h.source == "ocr_image"
+        && h.time_basis == "image"
+        && h.requested_start.is_none()));
+    fs::write(saved.path.join("image.json"), b"corrupt").unwrap();
+    assert!(search().iter().all(|h| h.time_basis != "image"));
+    assert_eq!(
+        fs::read(fixtures.join("changing-dimensions.mkv")).unwrap(),
+        video_bytes
+    );
+    assert_eq!(
+        fs::read(fixtures.join("caption-0.png")).unwrap(),
+        image_bytes
+    );
 }
 
 #[test]

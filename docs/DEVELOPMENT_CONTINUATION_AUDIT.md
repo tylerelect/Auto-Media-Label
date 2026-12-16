@@ -1,3 +1,8 @@
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+
+> Historical report. See the [current development checkpoint](DEVELOPMENT_CHECKPOINT.md) and [pilot validation](PILOT_VALIDATION.md) for later results.
+
 # Media Label 0.4.4 — development continuation audit
 
 > **2026-12-04 round 3 development status:** See [current implementation audit](DEVELOPMENT_ROUND3_AUDIT.md) and the current `TEST_RESULTS.txt` at the repository root. New cumulative logical write controls, saved output identity, opt-in still-image OCR, advisory OCR rules and configurable thermal dispatch are implemented in source but not Rust-compiled or native-verified. Earlier results below are historical. All detailed acceptance requirements remain in force; 0/5 priority release gates accepted.
@@ -56,3 +61,5 @@ Prior session and baseline test counts remain historical; do not combine them wi
 3. Verify GPU-first execution with actual Whisper/Qwen offload and utilization telemetry. Validate cooling, Critical hold, fallback limits, controlled CPU operation, cancellation and automatic GPU recovery across stages.
 4. Run native screenshot-file OCR on fixtures for both sampling and retention modes, real timestamp provenance (including VFR/rotation/missing slots), readable and searchable exports, validated reuse and safe interruption. Optimize extraction/batching, complete independent still-image pipeline, taxonomy and held-out accuracy validation before any model-only selection automation.
 5. Complete native UI/Options validation and follow `CODEX_TEST_HANDOFF.md` for actual build, signing, installation, helper verification and explicitly authorized small pilot with measured storage, thermal, timing and backend evidence. No unattended processing or release until P0 and representative OCR pilot gates pass.
+
+Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)

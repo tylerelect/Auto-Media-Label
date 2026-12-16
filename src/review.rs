@@ -17,6 +17,8 @@ pub struct Review {
     pub key: String,
     pub revision: String,
     pub classification_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_id: Option<String>,
     #[serde(default)]
     pub category: Option<String>,
     pub labels: Vec<String>,
@@ -29,6 +31,12 @@ fn default_approval() -> bool {
 }
 
 pub(crate) fn current_classification(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Saved> {
+    find_classification(root, m, cancel)?.context(
+        "No validated classification for the latest audio, transcript or frames; classify again",
+    )
+}
+
+fn find_classification(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Option<Saved>> {
     let audio = pipeline::latest(root, m, Stage::Audio, None, None, cancel)?;
     let vision = pipeline::latest(root, m, Stage::Vision, None, None, cancel)?;
     let transcript = if let Some(audio) = &audio {
@@ -43,11 +51,9 @@ pub(crate) fn current_classification(root: &Path, m: &Media, cancel: &AtomicBool
     } else {
         None
     };
-    let parent = transcript
-        .as_ref()
-        .or(audio.as_ref())
-        .or(vision.as_ref())
-        .context("Extract audio or analyze frames first")?;
+    let Some(parent) = transcript.as_ref().or(audio.as_ref()).or(vision.as_ref()) else {
+        return Ok(None);
+    };
     // Match current audio/speech and selected-frame lineage, then validate the
     // bytes. A damaged newer run must not hide an intact matching older run.
     for s in pipeline::artifacts(root, m, Stage::Classification)?
@@ -60,13 +66,11 @@ pub(crate) fn current_classification(root: &Path, m: &Media, cancel: &AtomicBool
                 == vision.as_ref().map(|v| v.artifact.id.as_str())
             && pipeline::validate_saved(root, &s, cancel).is_ok()
         {
-            return Ok(s);
+            return Ok(Some(s));
         }
     }
     safety::check_cancel(cancel)?;
-    anyhow::bail!(
-        "No validated classification for the latest audio, transcript or frames; classify again"
-    )
+    Ok(None)
 }
 
 fn classification_tags(saved: &Saved) -> Result<Vec<Tag>> {
@@ -74,6 +78,7 @@ fn classification_tags(saved: &Saved) -> Result<Vec<Tag>> {
     Ok(serde_json::from_value(v["tags"].clone())?)
 }
 
+#[cfg(test)]
 pub fn suggestions(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<(String, Vec<Tag>)> {
     let saved = current_classification(root, m, cancel)?;
     let tags = classification_tags(&saved)?;
@@ -99,6 +104,63 @@ pub struct ClassificationReview {
     pub annotated_srt: Option<String>,
     pub transcript_folder: Option<PathBuf>,
     pub history: Vec<Review>,
+    pub food_ocr: Option<FoodOcr>,
+}
+
+pub struct FoodOcr {
+    pub id: String,
+    pub interval_ms: u64,
+    pub cues: Vec<(u64, String)>,
+}
+
+impl FoodOcr {
+    fn read(saved: &Saved, cancel: &AtomicBool) -> Result<Self> {
+        let mut cues = Vec::new();
+        crate::ocr::samples(saved, cancel, |sample| {
+            if let Some(at) = sample.timestamp_ms.filter(|_| cues.len() < 3) {
+                for line in sample.text.into_iter().filter(|line| line.score >= 0.8) {
+                    let words = line.normalized.to_lowercase();
+                    let words = words
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|word| !word.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let words = format!(" {words} ");
+                    if [
+                        " full recipe ",
+                        " recipe below ",
+                        " recipe in the caption ",
+                        " recipe ingredients ",
+                        " preheat the oven ",
+                        " tablespoons of ",
+                        " tablespoon of ",
+                        " teaspoons of ",
+                        " teaspoon of ",
+                        " bake for ",
+                        " food review ",
+                        " tasting menu ",
+                    ]
+                    .iter()
+                    .any(|phrase| words.contains(phrase))
+                        && !cues.iter().any(|(_, text)| text == &line.label)
+                    {
+                        cues.push((at, line.label));
+                        if cues.len() == 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(Self {
+            id: saved.artifact.id.clone(),
+            interval_ms: saved.artifact.detail["profile"]["sample_interval_ms"]
+                .as_u64()
+                .unwrap_or(1000),
+            cues,
+        })
+    }
 }
 
 fn detected_music(saved: &Saved, cancel: &AtomicBool) -> Result<Option<Vec<MusicWindow>>> {
@@ -128,11 +190,21 @@ fn detected_music(saved: &Saved, cancel: &AtomicBool) -> Result<Option<Vec<Music
 }
 
 pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<ClassificationReview> {
-    let saved = current_classification(root, m, cancel)?;
-    let tags = classification_tags(&saved)?;
-    let music = detected_music(&saved, cancel)?;
-    let classification: serde_json::Value =
-        safety::read_json(&saved.path.join("classification.json"))?;
+    let classified = find_classification(root, m, cancel)?;
+    let ocr = pipeline::latest(root, m, Stage::Ocr, None, None, cancel)?;
+    let saved = classified
+        .as_ref()
+        .or(ocr.as_ref())
+        .context("Run Classify or video OCR before loading review")?;
+    let (tags, music, classification) = if classified.is_some() {
+        (
+            classification_tags(saved)?,
+            detected_music(saved, cancel)?,
+            safety::read_json::<serde_json::Value>(&saved.path.join("classification.json"))?,
+        )
+    } else {
+        (Vec::new(), None, serde_json::Value::Null)
+    };
     let raw_preview = if saved.artifact.files.contains_key("sound-events.jsonl") {
         let file = safety::open_artifact(&saved.path.join("sound-events.jsonl"))?;
         BufReader::new(file)
@@ -177,7 +249,7 @@ pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Classifica
         apparent_tone: classification["apparent_transcript_tone"]
             .as_str()
             .map(str::to_owned),
-        folder: saved.path,
+        folder: saved.path.clone(),
         raw_preview,
         summary: summary
             .get("sounds")
@@ -192,8 +264,9 @@ pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Classifica
         history: history(root, m)?,
 
         sf_status: classification["sf_status"].as_bool(),
-        sf_basis: classification["visual"]["sf_basis"]
+        sf_basis: classification["sf_basis"]
             .as_str()
+            .or_else(|| classification["visual"]["sf_basis"].as_str())
             .map(str::to_owned),
         category: saved.artifact.detail["primary_category"]
             .as_str()
@@ -201,11 +274,15 @@ pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Classifica
             .into(),
         semantic_status: saved.artifact.detail["semantic_status"]
             .as_str()
-            .unwrap_or("unavailable")
+            .unwrap_or("not run")
             .into(),
-        id: saved.artifact.id,
+        id: saved.artifact.id.clone(),
         tags,
         music,
+        food_ocr: ocr
+            .as_ref()
+            .map(|ocr| FoodOcr::read(ocr, cancel))
+            .transpose()?,
     })
 }
 
@@ -302,12 +379,12 @@ pub fn save_category(
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
     let _lock = safety::lock_root(root)?;
-    save_category_locked(root, m, id, category, labels, note, cancel)
+    save_category_locked(root, m, (id, None), category, labels, note, cancel)
 }
 pub(crate) fn save_category_locked(
     root: &Path,
     m: &Media,
-    id: &str,
+    (id, ocr_id): (&str, Option<&str>),
     category: Option<&str>,
     labels: &str,
     note: &str,
@@ -337,6 +414,7 @@ pub(crate) fn save_category_locked(
         key: m.key.clone(),
         revision: m.revision.clone(),
         classification_id: id.into(),
+        ocr_id: ocr_id.map(str::to_owned),
         category: category.map(str::to_owned),
         labels: clean,
         note: note.into(),
@@ -371,6 +449,7 @@ pub(crate) fn reject_locked(
             key: m.key.clone(),
             revision: m.revision.clone(),
             classification_id: id.into(),
+            ocr_id: None,
             category: None,
             labels: Vec::new(),
             note: note.into(),
@@ -381,26 +460,59 @@ pub(crate) fn reject_locked(
 }
 
 fn save_record(root: &Path, m: &Media, record: &Review, cancel: &AtomicBool) -> Result<PathBuf> {
-    let current = current_classification(root, m, cancel)?;
+    let classified = find_classification(root, m, cancel)?;
+    let ocr = if classified.is_none() || record.ocr_id.is_some() {
+        pipeline::latest(root, m, Stage::Ocr, None, None, cancel)?
+    } else {
+        None
+    };
     ensure!(
-        current.artifact.id == record.classification_id,
-        "Classification changed; reload review before saving"
+        classified
+            .as_ref()
+            .or(ocr.as_ref())
+            .is_some_and(|current| current.artifact.id == record.classification_id),
+        "Review source changed. Reload review before saving."
+    );
+    ensure!(
+        record
+            .ocr_id
+            .as_ref()
+            .is_none_or(|id| ocr.as_ref().is_some_and(|run| &run.artifact.id == id)),
+        "OCR changed. Reload review before saving."
     );
     let p = safety::new_run(root, "reviews", &m.key)?.join("review.json");
     safety::json_new(&p, record)?;
     Ok(p)
 }
 pub fn latest(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Review> {
-    let (current, _) = suggestions(root, m, cancel)?;
+    let classified = find_classification(root, m, cancel)?;
+    let ocr = pipeline::latest(root, m, Stage::Ocr, None, None, cancel)?;
     let record = history(root, m)?
         .into_iter()
-        .find(|r| r.revision == m.revision && r.classification_id == current)
+        .find(|r| {
+            matches_source(
+                r,
+                m,
+                classified.as_ref().map(|run| run.artifact.id.as_str()),
+                ocr.as_ref().map(|run| run.artifact.id.as_str()),
+            )
+        })
         .context("No current approved review; load and save classification review first")?;
     ensure!(
         record.approved,
         "Latest review rejected this classification"
     );
     Ok(record)
+}
+
+pub fn matches_source(
+    record: &Review,
+    m: &Media,
+    classification: Option<&str>,
+    ocr: Option<&str>,
+) -> bool {
+    record.revision == m.revision
+        && [classification, ocr].contains(&Some(record.classification_id.as_str()))
 }
 
 pub fn history(root: &Path, m: &Media) -> Result<Vec<Review>> {

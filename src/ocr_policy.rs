@@ -84,12 +84,13 @@ pub fn is_default(rules: &[Rule]) -> bool {
 
 /// Conservative proposals from existing validated evidence, not confidence scores.
 /// Screen recording and audio-only remain unknown unless explicitly reviewed.
-pub fn propose(semantic: &Semantic, visual: &VisualEvidence) -> Tag {
-    let (label, evidence) = if visual.sf_status == Some(true)
-        && !matches!(
-            semantic.category.as_str(),
-            "Journal entry" | "Journal-programming ideas"
-        ) {
+pub fn propose(semantic: &Semantic, visual: &VisualEvidence, category: &str) -> Tag {
+    let (label, evidence) = if crate::classification::session_category(category).is_some() {
+        (
+            OTHER,
+            format!("Recording format suggested by {category} evidence"),
+        )
+    } else if crate::classification::short_form_status(category, visual.sf_status) == Some(true) {
         (
             REEL,
             visual
@@ -112,6 +113,14 @@ pub fn propose(semantic: &Semantic, visual: &VisualEvidence) -> Tag {
                 semantic.evidence.len()
             ),
         )
+    } else if category == crate::classification::JOURNAL_ENTRY
+        && visual.subject.as_deref() == Some(crate::classification::JOURNAL_ENTRY)
+    {
+        (
+            JOURNAL,
+            "Selected frames suggest a personal recording and the transcript contains speech"
+                .into(),
+        )
     } else {
         (
             UNKNOWN,
@@ -124,6 +133,10 @@ pub fn propose(semantic: &Semantic, visual: &VisualEvidence) -> Tag {
         confidence: None,
         evidence,
     }
+}
+
+pub fn visible_tags(approval: Option<bool>, include_provisional: bool) -> bool {
+    approval.unwrap_or(include_provisional)
 }
 
 pub fn recommend(
@@ -184,8 +197,36 @@ pub fn recommend(
     )
 }
 
+pub fn recommend_for_category(
+    rules: &[Rule],
+    still: bool,
+    tags: &[String],
+    approved: bool,
+    provisional: bool,
+    category: Option<&str>,
+) -> (Action, Option<u64>, String) {
+    if !still && (approved || provisional) && matches!(category, Some("Food" | "SF – food")) {
+        return (
+            Action::Recommend,
+            None,
+            "Check recipes, ingredients and food captions at the current sampling interval".into(),
+        );
+    }
+    recommend(rules, still, tags, approved, provisional)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rejected_tags_never_match_as_provisional() {
+        use super::visible_tags;
+        for provisional in [false, true] {
+            assert!(visible_tags(Some(true), provisional));
+            assert!(!visible_tags(Some(false), provisional));
+            assert_eq!(visible_tags(None, provisional), provisional);
+        }
+    }
+
     use super::*;
     #[test]
     fn recommendations_never_exclude_videos() {

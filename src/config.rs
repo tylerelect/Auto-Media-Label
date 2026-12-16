@@ -263,12 +263,15 @@ impl VisionModel {
         !self.disabled
             && (self.backend == "oMLX"
                 || (!self.server.is_empty()
-                || !self.weights.is_empty()
-                || !self.projector.is_empty()
-                || self.default_pair().is_some()))
+                    || !self.weights.is_empty()
+                    || !self.projector.is_empty()
+                    || self.default_pair().is_some()))
     }
 
     pub fn with_local_defaults(&self) -> Self {
+        if self.backend == "oMLX" {
+            return self.clone();
+        }
         let folder = self
             .default_pair()
             .and_then(|pair| pair[0].parent().map(Path::to_path_buf));
@@ -627,7 +630,10 @@ mod tests {
         let weights = folder.join("Qwen3.5-4B-Q4_K_M.gguf");
         let projector = folder.join("mmproj-Qwen3.5-4B-Q8_0.gguf");
         std::fs::File::create_new(&weights).unwrap();
-        let model = VisionModel::default();
+        let model = VisionModel {
+            backend: "llama.cpp".into(),
+            ..VisionModel::default()
+        };
         assert!(model.with_models_in(&folder).weights.is_empty());
         std::fs::File::create_new(&projector).unwrap();
         let defaults = model.with_models_in(&folder);
@@ -694,6 +700,22 @@ mod tests {
         assert!(a.contains(&"--carry-initial-prompt".into()));
         w.threads = 256;
         assert!(w.args().is_err());
+    }
+
+    #[test]
+    fn omlx_default_and_backend_settings_round_trip() {
+        let mut model: VisionModel = toml::from_str("weights = 'existing.gguf'").unwrap();
+        assert_eq!(model.backend, "oMLX");
+        assert!(model.configured());
+        assert_eq!(model.with_local_defaults().weights, "existing.gguf");
+        assert!(model.with_local_defaults().server.is_empty());
+        model.backend = "llama.cpp".into();
+        model.model_id = "my-qwen".into();
+        let saved = toml::to_string(&model).unwrap();
+        let restored: VisionModel = toml::from_str(&saved).unwrap();
+        assert_eq!(restored.backend, "llama.cpp");
+        assert_eq!(restored.weights, "existing.gguf");
+        assert_eq!(restored.model_id, "my-qwen");
     }
 
     #[test]

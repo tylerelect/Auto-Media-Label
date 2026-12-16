@@ -1,3 +1,8 @@
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+
+> See [current pilot validation](PILOT_VALIDATION.md) for December 15–16 OCR and classification evidence. The acceptance requirements below still apply.
+
 # Codex continuation prompt — Media Label v0.4.4 round 5
 
 Continue the actual source in `Media-Label-v0.4.4-development-round5.zip` on my target Apple Silicon Mac (M3 Max). Extract to an isolated working copy or import into the existing repo without overwriting my production files. This is an uncompiled checkpoint, not a release. Write and repair code, run tests and build; do not just provide a plan or repeat previous audits. Use the existing architecture and preserve stage IDs, settings compatibility and artifact reuse. Read AGENTS.md, CODEX_TEST_HANDOFF.md, docs/PRIORITY_HANDOFF.md, docs/DEVELOPMENT_ROUND5_AUDIT.md, every linked storage/thermal/OCR/classification/UI specification, prior audits and current TEST_RESULTS.txt. If a requirement or destructive test authorization is unclear, ask me before proceeding with that part; continue independent safe tasks.
@@ -35,3 +40,5 @@ Follow CODEX_TEST_HANDOFF.md and build/sign scripts to build ARM64 production ap
 ## Return deliverables
 
 Return full updated source ZIP (all source/manifests/tests/docs/scripts), exact code diff, comprehensive updated audit and real logs for all executed tests. Include production macOS app only if appropriate build and acceptance checks pass; otherwise label any development build unverified. Separate completed and verified, implemented but unverified, incomplete source and device/authorization blockers. Report each priority release gate and evidence; don't declare readiness from a synthetic check or source inspection. Continue debugging and implementing wherever technically possible rather than returning recommendations alone.
+
+Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)

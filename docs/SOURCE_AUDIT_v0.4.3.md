@@ -1,3 +1,8 @@
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+
+> Historical report. See the [current development checkpoint](DEVELOPMENT_CHECKPOINT.md) and [pilot validation](PILOT_VALIDATION.md) for later results.
+
 # Source audit — v0.4.3
 
 ## Scope and verification boundary
@@ -49,3 +54,5 @@ Swift frontend syntax, Python syntax, shell syntax and version metadata verified
 ## Required Mac-side follow-up
 
 Run existing regression tests and `python3 tests/ocr_worker.py /absolute/path/to/diagnostics /path/to/captions.mp4` after generating fixtures with `tests/ocr_fixture.py`. Test both OCR modes, rotated media, missing/repeated frames, interrupted/truncated worker protocol, cancellation, source/worker identity changes, 4K and VFR clips, and the three UI tabs. Compare throughput, memory, time to first OCR sample and accuracy against v0.4.2 using the same clips. Use the new UI tests for preview isolation and render smoke tests; they are written but not executed here. Verify color/rotation behavior, real audio start offsets, and that existing user settings and read-only protections are preserved. Library status summaries remain manifest-based; full integrity verification is performed for processing/reuse/search/Examples. Do not treat a summary as proof of current file hashes.
+
+Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)

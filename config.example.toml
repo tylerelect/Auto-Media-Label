@@ -60,8 +60,13 @@ minimum_seconds = 3.0
 merge_gap_seconds = 0.0
 
 [vision_model]
-# Optional. Disable Qwen without losing its settings. Blank server uses PATH or installed LM Studio.
+# Optional. Disable Qwen without losing its settings.
 disabled = false
+backend = "oMLX"
+base_url = "http://127.0.0.1:8000/v1"
+# Blank selects a compatible vision model from the running oMLX server.
+model_id = ""
+# llama.cpp only: blank server uses PATH or installed LM Studio.
 server = ""
 weights = ""
 projector = ""

@@ -1,5 +1,9 @@
 # Development checkpoint — macOS continuation
 
+<!-- current-pilot-status -->
+> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+
+
 ## Baseline and scope
 
 The source of truth is `/Users/tyler/dev/code_git/Auto-Media-Label`. The initial worktree contained 39 modified tracked files and existing untracked Round 5 modules, specs, tests and evidence. Preserve that work. Do not commit, push, reset, clean, stash, install over an existing app, or import a ZIP.
@@ -40,8 +44,67 @@ The local tree includes the named Round 5 modules and tests, revision-scoped OCR
 - Added a variable-resolution MKV fixture and ignored end-to-end test. Current helper/FFmpeg transport rejects this input; test proves it publishes no validated OCR artifact. No dynamic-resolution support.
 - Verification: production helper build, native fixture suite, fmt, check, Clippy, standard Rust tests (95 passed, 0 failed, 12 ignored), four targeted ignored native tests passed total (3 existing native tests plus the dimension fail-closed regression), `git diff --check`. The native trio completed in 48.91 s after sandbox-restricted subprocesses were rerun with approval. Python selected-PNG test was attempted but blocked by missing Pillow; no dependency installed. Exact results: `evidence/mac-video-ocr-round6.txt`.
 - Still open: native negative-offset file and discontinuity fixtures; dynamic-resolution support; full Python suite; all ignored integrations; UI/search acceptance; production Finder recheck; long-form representative performance. Do not claim video OCR complete.
-- Next focused command: `ORGANIZER_NATIVE_HELPER="$PWD/target/prod/native/diagnostics" ORGANIZER_OCR_FIXTURES=/tmp/media-label-ocr-round6-dimensions cargo test --locked real_video_ocr_rejects_variable_frame_dimensions_without_committing -- --ignored --test-threads=1 --nocapture` (already passed; rerun after any transport changes).
+- The old resolution-change rejection test is superseded by the coverage below.
 
 ## Storage estimate selection — 2026-12-08
 
 Removed the 32-video selection cap from the GUI and worker. Individual metadata probes retain existing byte and time limits and cancellation. A synthetic GUI test with 1,000 one-byte video records confirms the estimate button is enabled; it does not execute 1,000 WebDAV probes or prove forecast accuracy. `cargo test --locked --all-targets` passed 95 tests with 12 ignored before the new GUI test; that focused test passed separately. The sandboxed suite initially failed 14 tests due to denied loopback/subprocess access, and passed when rerun with access. `./scripts/build-prod.sh` succeeded. The rebuilt bundle is in `target/prod/Media Label.app`; the existing `/Applications` copy has not been replaced. Next: test the complete 1,000-item metadata-probe flow with a disposable mock server, then validate the installed app with user approval before replacing it.
+
+
+## Feature gaps — 2026-12-14
+
+- Changed `src/ocr.rs`, `src/main.rs`, `src/ocr_policy.rs`, `src/storage_plan.rs`, `src/storage_observation.rs`, `src/integration_tests.rs` and `tests/ocr_fixture.py`. Added one bounded software retry for FFmpeg resolution changes, a shared still/video OCR entry point, correct rejection of reviewed tags from provisional filtering, and per-device cache and stage measurements in retained-byte receipts.
+- `cargo fmt --check`, `cargo check --locked`, and `cargo clippy --locked --all-targets` passed. The standard suite passed with loopback/subprocess access (102 passed, 0 failed, 13 ignored). The 1,000-item estimate path tested 1,000 one-byte entries from mock DAV. All returned unknown duration without media reads. A separate native valid-duration probe passed with bounded range reads.
+- `real_video_ocr_variable_dimensions_and_mixed_search` passed with the bundled native helper and disposable fixtures. Each mode found four slots (forecast four), distinct text on both sides of the change, verified reuse and removed a corrupt still result from mixed search. Cancelling the retry left no validated OCR artifact.
+- The full Python Apple Vision fixture smoke passed 14 runs, including rotation, VFR, a positive offset and alternate sampling intervals. The native FFmpeg fallback and silent selected-frame classification tests also passed. The latter used a mock local vision response for its label assertion.
+- On this four-second fixture, stage bytes retained across each invocation (including incomplete retry directories) were 4,665 B for in-memory OCR, 73,976 B with retained PNGs and 6,432 B with temporary selected PNGs. First cache growth was 8,679 B including metadata versus 8,438 B listed source payload. Retained screenshots peaked at 48,550 B and temporary screenshots at 12,170 B. This measures screenshot peak only. Output-byte forecasts and unknown scratch across all stages remain uncalibrated.
+- Next: exercise installed UI and representative authorized batches; collect per-stage allocation and scratch evidence and an approved, grouped human-labeled corpus. Full-video OCR is searchable evidence. It does not directly retag a clip. Silent tagging currently uses selected-frame analysis and classification. Physical SSD/SMB, oMLX, and full-library readiness remain separate.
+
+## Journal classifier pilot follow-up — 2026-12-15
+
+- Journal entry includes brief firsthand documentation of ordinary experiences. The local vision model now receives a bounded excerpt from the validated transcript alongside selected frames. Saved vision results track the transcript version used. Visual journal suggestions require speech and yield to confirmed short-form or call evidence.
+- Local Qwen through standalone llama.cpp independently recovered the user-confirmed journal label and omitted a spurious piano tag. Two comparison clips stayed Unknown. The journal regression and three-clip recheck passed. The pilot test plan and results retain per-clip evidence.
+- This verifies the revised source on the pilot clips. The installed app has not been rebuilt for this change. Broader classification accuracy and the configured oMLX path remain unverified.
+
+## Journal evidence refinement — 2026-12-16
+
+- Replaced the opening-only excerpt with bounded, timestamped transcript cues near the selected frames. Updated the prompt to consider stationary diaries and firsthand observations. Generic transcript chunks no longer erase an otherwise supported journal category.
+- Rechecked the confirmed journal and three comparison clips through local Qwen. The journal was recognized, the piano tag was absent, and all three comparison clips stayed Unknown. Replacing a brief casual transcript with a synthetic firsthand reflection on the same selfie frames produced a journal suggestion. Focused cue selection and transcript aggregation tests passed.
+- See [pilot validation](PILOT_VALIDATION.md) for exact scope and remaining gates. The journal changes are still at source level.
+
+## Reference label follow-up — 2026-12-16
+
+- The user supplied labels or recording descriptions for all eight pilot clips. Brief firsthand check-ins and reactions count as journals. Psychology education falls under the existing SF – health advice category when short-form status is established.
+- A narrow journal retry runs only after an ambiguous first pass with speech and reuses the same model. Recognized native bowling evidence supports Other and rejects contradictory strength tags. Call and meeting disagreement stays Unknown.
+- The configured oMLX server listed only text models during this follow-up. Local model checks use the existing Qwen vision weights through standalone llama.cpp. See [pilot validation](PILOT_VALIDATION.md).
+- Local Qwen matched the six non-short-form categories, including three journals. Both short-form topics matched when the user's source confirmation was supplied separately. The classifier still returned Unknown for both short-form clips without that confirmation. The evidence uses saved artifacts and the source classifier. Independent accuracy and installed behavior remain open.
+
+## MP4 format evidence — 2026-12-16
+
+- The format classifier uses MP4 alongside a visible creator handle and two distinct captions aligned with Whisper speech. The existing source and session rules retain priority.
+- Five vision tests passed. Local Qwen matched seven of eight pilot categories without supplied labels or format confirmations, up from five. Both SF clips improved and all six MOV outcomes stayed the same. One unresolved journal and independent accuracy remain open.
+
+## Transcript and classifier recheck — 2026-12-16
+
+The current source compiled for a focused local oMLX recheck using saved, validated pilot evidence. Five of eight categories matched the user references (62.5%); the preceding recheck reported seven of eight. Two journals received false strength-training tags; one health short was classified SF – other. Seven clips used Qwen; bowling used native evidence. This did not rerun Whisper or video OCR. See [pilot validation](PILOT_VALIDATION.md). These clips were used for development.
+
+## Classifier evidence safeguards — 2026-12-16
+
+- Strength tags now require native corroboration. Short-form inference requires branding and aligned captions; a visible handle on MP4 with two aligned captions remains supported. Topic phrases provide a fallback. Long transcript selection retains personal passages; journal versus meeting requires evidence of an actual session.
+- Final development pilot matched 8/8 categories: three journals, two short-form topics and three other videos. No false strength tags in this pilot. Local oMLX and native SoundAnalysis used saved frames and transcripts; Whisper and OCR were not rerun. These clips were used for development, so this is not independent accuracy evidence.
+- Next: obtain an approved held-out corpus. The installed app has not been rebuilt for these source changes.
+
+## Current work queue
+
+| Priority | Do when | Source and specification | Acceptance |
+| --- | --- | --- | --- |
+| 1 | Further classifier checks | `src/vision.rs`, `src/vlm.rs`, `src/classification.rs`; [pilot](PILOT_VALIDATION.md) | Check new approved clips without reference labels in prompts. Report categories and tags separately. |
+| 2 | Before claiming classifier accuracy | [Requirements TAG-05/06](REQUIREMENTS_TRACEABILITY.md), `scripts/score-media-form.py` | Obtain an approved, grouped, human-labeled held-out corpus. Freeze the model and prompts; report confusion, precision, recall, coverage, confidence and false exclusions. Do not automate exclusion from pilot results. |
+| 3 | Before full-library processing | [Storage](STORAGE_PLANNING.md), [thermal](THERMAL_PROTECTION.md), [OCR](VIDEO_IMAGE_OCR_AND_TAGGING.md); requirement IDs in the matrix | Complete authorized disposable storage/thermal tests, OCR and search acceptance, and representative pilot measurements. Never interrupt the real NAS or run the whole library automatically. |
+| 4 | Before release | [UI, app and integration gates](REQUIREMENTS_TRACEABILITY.md), `scripts/build-prod.sh` | Run applicable Rust/native checks and installed app checks. Verify settings, Keychain, backend and Finder behavior. Obtain approval before replacing an installed app. |
+
+For a focused code change, run the relevant named tests first. For classifier changes, start with `cargo test --locked vision::`, `cargo test --locked vlm::` and `cargo test --locked classification::`. Local model checks require the configured local server and approved evidence. For integration milestones run `cargo fmt --all -- --check`, `cargo check --locked --all-targets`, `cargo clippy --locked --all-targets` and `cargo test --locked --all-targets`. Record exact results here and in the matrix. Preserve existing work and update this queue after each phase.
+
+## Additional pilot OCR failure — 2026-12-16
+
+User terminal run on two additional clips failed OCR on both: native `unsupportedVideo`, raw `unknownError`. Audio, transcript, vision and classification artifacts validated; both categories Unknown. See [detailed output](PILOT_VALIDATION.md#two-additional-clips-user-terminal-output-2026-12-16). Next: reproduce on approved clips, isolate native decoder versus Vision recognition failure, verify OCR text and timestamps before full-library use.
