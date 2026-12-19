@@ -17,6 +17,28 @@ use std::{
     time::Instant,
 };
 
+pub fn is_screenshot_dimensions(width: u32, height: u32) -> bool {
+    matches!((width, height), (1206, 2622) | (2622, 1206))
+}
+
+/// Strong dimensional or explicit capture metadata evidence. Camera metadata
+/// is contradictory, so abstain rather than tag a camera photo as a screenshot.
+pub fn detect_screenshot(metadata: &webdav::StillMetadata) -> Option<String> {
+    if metadata.camera_metadata {
+        return None;
+    }
+    if is_screenshot_dimensions(metadata.width, metadata.height) {
+        Some(format!(
+            "Exact screenshot dimensions: {} × {} pixels",
+            metadata.width, metadata.height
+        ))
+    } else if metadata.screenshot_metadata {
+        Some("Explicit screenshot metadata".into())
+    } else {
+        None
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Detection {
@@ -229,21 +251,19 @@ pub fn analyze(
                 && media.bytes.is_some_and(|n| n > 0)),
         "Vision streaming requires a strong ETag, known size and no mounted source"
     );
-    let input = if c.direct_stream {
-        None
+    let (input, source_hash) = if c.direct_stream {
+        (None, None)
     } else if c.mounted_source.is_empty() {
-        Some(webdav::cached_input(c, root, dav, media, cancel, |n| {
+        let (path, hash) = webdav::cached_input(c, root, dav, media, cancel, |n| {
             progress(n * 0.25, "Downloading video")
-        })?)
+        })?;
+        (Some(path), Some(hash))
     } else {
         let path = webdav::mounted(c, media)?;
         ensure!(!path.starts_with(root), "Input overlaps output root");
-        Some(path)
+        let hash = safety::hash_file(&path, cancel)?;
+        (Some(path), Some(hash))
     };
-    let source_hash = input
-        .as_ref()
-        .map(|p| safety::hash_file(p, cancel))
-        .transpose()?;
     if !c.mounted_source.is_empty() {
         let (_, expected) =
             dav.original_hashes(media, cancel, |n| progress(n * 0.25, "Verifying mount"))?;

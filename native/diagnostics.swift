@@ -296,8 +296,7 @@ private struct OCRCompletion: Encodable {
 private func recognizeOCRImage(_ path: String, correction: Bool) throws {
     try emit(recognizeFile(path, ocrRequest(), correction ? ocrRequest(corrected: true) : nil))
 }
-private func recognizeFile(_ path: String, _ raw: VNRecognizeTextRequest,
-                           _ corrected: VNRecognizeTextRequest?) throws -> [OCRLine] {
+private func stillImageSource(_ path: String) throws -> (CGImageSource, [String: Any], Int, Int) {
     let url = URL(fileURLWithPath: path)
     let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
     guard values.isRegularFile == true, let size = values.fileSize, size > 0, size <= 128 * 1024 * 1024,
@@ -307,11 +306,44 @@ private func recognizeFile(_ path: String, _ raw: VNRecognizeTextRequest,
           let height = props[kCGImagePropertyPixelHeight as String] as? Int else { throw VideoOCRError.unsupportedVideo }
     _ = try rawFrameSize(width, height)
     guard let type = CGImageSourceGetType(source),
-          ["public.png", "public.jpeg", "public.heic", "public.heif", "public.tiff", "org.webmproject.webp", "public.webp"].contains(type as String),
-          let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+          ["public.png", "public.jpeg", "public.heic", "public.heif", "public.tiff", "org.webmproject.webp", "public.webp"].contains(type as String) else { throw VideoOCRError.unsupportedVideo }
+    return (source, props, width, height)
+}
+private func recognizeFile(_ path: String, _ raw: VNRecognizeTextRequest,
+                           _ corrected: VNRecognizeTextRequest?) throws -> [OCRLine] {
+    let (source, props, width, height) = try stillImageSource(path)
+    guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
           image.width == width, image.height == height else { throw VideoOCRError.decodeFailed }
     let orientation = CGImagePropertyOrientation(rawValue: props[kCGImagePropertyOrientation as String] as? UInt32 ?? 1) ?? .up
     return try recognizeBoth(VNImageRequestHandler(cgImage: image, orientation: orientation, options: [:]), raw, corrected)
+}
+private func imageMetadata(_ path: String) throws {
+    let (source, props, width, height) = try stillImageSource(path)
+    guard CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
+        throw VideoOCRError.decodeFailed
+    }
+    let tiff = props[kCGImagePropertyTIFFDictionary as String] as? [String: Any] ?? [:]
+    let exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
+    let png = props[kCGImagePropertyPNGDictionary as String] as? [String: Any] ?? [:]
+    let camera = [kCGImagePropertyTIFFMake, kCGImagePropertyTIFFModel].contains {
+        guard let value = tiff[$0 as String] as? String else { return false }
+        return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    } || exif[kCGImagePropertyExifExposureTime as String] != nil
+      || exif[kCGImagePropertyExifFocalLength as String] != nil
+    let textFields = [tiff[kCGImagePropertyTIFFSoftware as String],
+                      tiff[kCGImagePropertyTIFFImageDescription as String],
+                      png["Description"], png["Software"]]
+    let screenshot = textFields.compactMap { $0 as? String }.contains {
+        let text = $0.lowercased()
+        return ["screenshot", "screen shot", "screen capture", "screencapture"].contains { text.contains($0) }
+    }
+    struct Metadata: Encodable {
+        let width: Int
+        let height: Int
+        let camera_metadata: Bool
+        let screenshot_metadata: Bool
+    }
+    try emit(Metadata(width: width, height: height, camera_metadata: camera, screenshot_metadata: screenshot))
 }
 private func recognizeOCRFileStream(correction: Bool) throws {
     let raw = ocrRequest()
@@ -422,6 +454,9 @@ case "sound", "analyze":
             print("{\"completed\":true}")
         }
     } catch { fail("SoundAnalysis: \(error)") }
+case "image-metadata":
+    guard args.count == 2 else { fail("image-metadata requires a local image") }
+    do { try imageMetadata(args[1]) } catch { fail("Image metadata: \(error)") }
 case "ocr-profile":
     let request = ocrRequest()
     do { try emit(["revision": request.revision, "raw_frame_protocol": 2, "image_file_protocol": 1, "still_image_validation": 1]) } catch { fail("OCR: \(error)") }
@@ -451,5 +486,5 @@ case "vision":
         FileHandle.standardOutput.write(encoded)
         FileHandle.standardOutput.write(Data([10]))
     } catch { fail("Vision: \(error)") }
-default: fail("Use metal, sound, analyze <wav>, vision <image> ..., video-ocr <video>, ocr-image <image>, ocr-raw <width> <height>, ocr-raw-stream <raw|corrected>, or ocr-profile")
+default: fail("Use metal, sound, analyze <wav>, vision <image> ..., video-ocr <video>, ocr-image <image>, ocr-raw <width> <height>, ocr-raw-stream <raw|corrected>, image-metadata <image>, or ocr-profile")
 }

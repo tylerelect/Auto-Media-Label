@@ -109,3 +109,30 @@ Developer navigation: [Session instructions](../AGENTS.md) · [Current work queu
 ## Additional pilot: OCR blocked
 
 Two additional user-run videos failed native and raw OCR (`unsupportedVideo`, `unknownError`). Other artifacts validated; both categories were Unknown. See [pilot results](PILOT_VALIDATION.md#two-additional-clips-user-terminal-output-2026-12-16). OCR acceptance remains open.
+
+## Screenshot detection — 2026-12-17
+
+- [x] Exact 1206 × 2622 and landscape equivalent; near-match dimensions abstain.
+- [x] Read bounded actual pixel metadata; contradictory camera evidence suppresses screenshot proposal. Explicit screenshot metadata supports other resolutions.
+- [x] Independent Classify stage for still images, stable stage IDs, metadata before OCR in combined plans; no media model needed.
+- [x] Immutable classification report, reuse, separate topic and screenshot tag, library and content-index search.
+- [x] Synthetic native regression with matching portrait and landscape and a non-matching image; existing OCR artifacts preserved.
+- [ ] Real-library screenshot precision/recall and installed UI acceptance.
+
+See [screenshot rule](VIDEO_IMAGE_OCR_AND_TAGGING.md#standalone-screenshot-dimension-rule--2026-12-17).
+
+## Library performance — 2026-12-17
+
+- [x] Buffered scan/manifest JSON reads and in-memory key/revision comparison with duplicate-key rejection.
+- [x] Share cache verification digest with stage preparation and previews; share validated row results within one library refresh.
+- [x] Paired 6,269-record benchmark and corruption/reuse regressions passed.
+- [ ] Representative end-to-end timings and installed UI refresh measurement.
+
+See [development checkpoint](DEVELOPMENT_CHECKPOINT.md#library-and-processing-performance--2026-12-17).
+
+## Library location and completion controls — 2026-12-19
+
+- Source URL, mounted originals and output root are visible at the top of Media Library.
+- Native folder choices are available from the Library and relevant Options pages. Output rebinding and diagnostic checks remain explicit.
+- A component-aware library folder filter, filename selection and existing bulk selection actions narrow targets.
+- Selected-file details show actual validated stage folders, original URL and mounted location, with copy and Finder actions. Stage status distinguishes compatible, validated, pending, legacy and inapplicable results.

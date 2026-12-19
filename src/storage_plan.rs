@@ -125,6 +125,7 @@ pub struct Forecast {
     pub wav_unknown: usize,
     pub ocr_slots: u128,
     pub still_observations: usize,
+    pub still_metadata_checks: usize,
     pub still_conflicts: usize,
     pub ocr_unknown: usize,
     pub unbounded_outputs: usize,
@@ -179,6 +180,13 @@ pub fn forecast(
         } else {
             f.source_unknown += 1;
         }
+        if i.kind == crate::webdav::MediaKind::StillImage
+            && (c.direct_stream
+                || i.source_bytes
+                    .is_some_and(|n| n == 0 || n > crate::webdav::MAX_STILL_BYTES))
+        {
+            f.still_conflicts += 1;
+        }
         let mut cache_possible = false;
         for &stage in stages {
             if !stage.applies_to(i.kind) {
@@ -201,7 +209,11 @@ pub fn forecast(
             // A snapshot is a candidate, not a promise. Still budget a possible new run.
             f.stage_attempts[index] += 1;
             let files = if i.kind == crate::webdav::MediaKind::StillImage {
-                4
+                if stage == Stage::Classification {
+                    2
+                } else {
+                    4
+                }
             } else {
                 counts[index][usize::from(!i.known_silent)]
             };
@@ -211,7 +223,10 @@ pub fn forecast(
                 f.reuse_candidates += 1;
                 f.stage_reuse_candidates[index] += 1;
             }
-            if matches!(stage, Stage::Audio | Stage::Vision | Stage::Ocr) {
+            if matches!(stage, Stage::Audio | Stage::Vision | Stage::Ocr)
+                || (stage == Stage::Classification
+                    && i.kind == crate::webdav::MediaKind::StillImage)
+            {
                 cache_possible = true;
             }
             match stage {
@@ -231,13 +246,13 @@ pub fn forecast(
                     }
                     None => f.wav_unknown += 1,
                 },
-                Stage::Ocr if i.kind == crate::webdav::MediaKind::StillImage => {
-                    f.still_observations += 1;
-                    if c.direct_stream
-                        || i.source_bytes
-                            .is_some_and(|n| n == 0 || n > crate::webdav::MAX_STILL_BYTES)
-                    {
-                        f.still_conflicts += 1;
+                Stage::Ocr | Stage::Classification
+                    if i.kind == crate::webdav::MediaKind::StillImage =>
+                {
+                    if stage == Stage::Ocr {
+                        f.still_observations += 1;
+                    } else {
+                        f.still_metadata_checks += 1;
                     }
                 }
                 Stage::Ocr => match i
@@ -303,8 +318,11 @@ pub fn show(ui: &mut eframe::egui::Ui, f: &Forecast, c: &Config, capacity: Optio
             f.ocr_slots, f.ocr_unknown
         ));
     }
-    if f.still_observations > 0 {
-        ui.label(format!("Still-image OCR: {} observations, {} known mode/size conflicts; no video sampling or WAV.", f.still_observations, f.still_conflicts));
+    if f.still_observations > 0 || f.still_metadata_checks > 0 {
+        ui.label(format!(
+            "Still images: {} metadata checks, {} OCR observations, {} known mode/size conflicts.",
+            f.still_metadata_checks, f.still_observations, f.still_conflicts
+        ));
     }
     for (index, label) in [
         (0, "WAV"),

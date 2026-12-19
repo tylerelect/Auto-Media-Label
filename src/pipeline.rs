@@ -44,7 +44,7 @@ pub enum Stage {
 }
 impl Stage {
     pub fn applies_to(self, kind: crate::webdav::MediaKind) -> bool {
-        kind == crate::webdav::MediaKind::Video || self == Self::Ocr
+        kind == crate::webdav::MediaKind::Video || matches!(self, Self::Ocr | Self::Classification)
     }
     pub fn folder(self) -> &'static str {
         match self {
@@ -91,6 +91,9 @@ pub fn artifacts(root: &Path, m: &Media, stage: Stage) -> Result<Vec<Saved>> {
                     && a.stage == stage.folder()
                     && (stage != Stage::Ocr
                         || (a.detail["algorithm"].as_str() == Some(crate::still_ocr::VERSION))
+                            == m.is_still())
+                    && (stage != Stage::Classification
+                        || (a.detail["algorithm"].as_str() == Some(STILL_CLASSIFICATION_VERSION))
                             == m.is_still())
                     && e.file_name().to_string_lossy() == a.id
                 {
@@ -157,6 +160,11 @@ pub fn validate_saved(root: &Path, s: &Saved, cancel: &AtomicBool) -> Result<()>
         } else {
             crate::ocr::validate_saved(s, cancel)?;
         }
+    }
+    if s.artifact.stage == "metadata"
+        && s.artifact.detail["algorithm"].as_str() == Some(STILL_CLASSIFICATION_VERSION)
+    {
+        validate_still_classification(s)?;
     }
     Ok(())
 }
@@ -233,6 +241,101 @@ pub(crate) fn commit(
     safety::json_new(&s.path.join("manifest.json"), &s.artifact)?;
     Ok(s)
 }
+pub const STILL_CLASSIFICATION_VERSION: &str = "still-metadata-v1";
+
+pub fn still_classification_fingerprint(m: &Media, hash: &str) -> Result<String> {
+    Ok(safety::hash_bytes(&serde_json::to_vec(&(
+        STILL_CLASSIFICATION_VERSION,
+        &m.revision,
+        hash,
+    ))?))
+}
+
+fn validate_still_classification(s: &Saved) -> Result<()> {
+    let report: Value = safety::read_json(&s.path.join("classification.json"))?;
+    let metadata: crate::webdav::StillMetadata =
+        serde_json::from_value(report["image_metadata"].clone())?;
+    metadata.validate()?;
+    let tags = crate::classification::still_tags(&metadata);
+    ensure!(
+        s.artifact.duration == 0.
+            && s.artifact.parent.len() == 64
+            && s.artifact.parent.bytes().all(|b| b.is_ascii_hexdigit())
+            && report["source_sha256"].as_str() == Some(&s.artifact.parent)
+            && report["tags"] == serde_json::to_value(&tags)?
+            && s.artifact.detail["tags"]
+                == json!(tags.iter().map(|t| &t.label).collect::<Vec<_>>())
+            && report["primary_category"] == "Unknown"
+            && s.artifact.detail["primary_category"] == "Unknown",
+        "Invalid still-image classification evidence"
+    );
+    Ok(())
+}
+
+/// Classify still-image form independently of OCR or any vision/language model.
+pub fn classify_still(
+    c: &Config,
+    root: &Path,
+    dav: &Dav,
+    m: &Media,
+    force: bool,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(f32, &str),
+) -> Result<Saved> {
+    let (input, hash, _) =
+        crate::webdav::verified_still_input(c, root, dav, m, cancel, &mut progress)?;
+    let fingerprint = still_classification_fingerprint(m, &hash)?;
+    if !force {
+        if let Some(saved) = reusable(root, m, Stage::Classification, None, &fingerprint, cancel)? {
+            dav.verify(m, cancel)?;
+            progress(1., "Reused image classification");
+            return Ok(saved);
+        }
+    }
+    progress(0.3, "Reading image metadata");
+    let helper_hash = safety::executable_hash(&c.native_helper, cancel)?;
+    let output = MediaSandbox::default().short(
+        &c.native_helper,
+        &["image-metadata", &string(&input)?],
+        cancel,
+    )?;
+    let metadata: crate::webdav::StillMetadata = serde_json::from_str(&output.stdout)?;
+    metadata.validate()?;
+    ensure!(
+        safety::hash_file(&input, cancel)? == hash
+            && safety::executable_hash(&c.native_helper, cancel)? == helper_hash,
+        "Image or metadata helper changed during classification"
+    );
+    dav.verify(m, cancel)?;
+    let tags = crate::classification::still_tags(&metadata);
+    let path = safety::new_media_run(root, Stage::Classification.folder(), m)?;
+    safety::json_new(
+        &path.join("classification.json"),
+        &json!({
+            "primary_category": "Unknown",
+            "image_metadata": metadata,
+            "source_sha256": hash,
+            "tags": tags,
+        }),
+    )?;
+    let saved = commit(
+        root,
+        path,
+        m,
+        Stage::Classification,
+        fingerprint,
+        hash,
+        0.,
+        &["classification.json"],
+        json!({"algorithm": STILL_CLASSIFICATION_VERSION, "primary_category": "Unknown",
+            "tags": tags.iter().map(|t| &t.label).collect::<Vec<_>>(),
+            "review_required": true, "helper_sha256": helper_hash}),
+        cancel,
+    )?;
+    progress(1., "Validated image classification");
+    Ok(saved)
+}
+
 pub fn probe(c: &Config, p: &Path, cancel: &AtomicBool) -> Result<Value> {
     probe_input(c, &string(p)?, None, cancel)
 }
@@ -413,27 +516,20 @@ pub fn audio(
     } else {
         None
     };
-    let local = if let Some((path, _)) = &mounted {
-        Some(path.clone())
+    let (local, source_hash) = if let Some((path, hash)) = mounted {
+        (Some(path), Some(hash))
     } else if bridge.is_none() {
-        Some(crate::webdav::cached_input(c, root, dav, m, cancel, |p| {
+        let (path, hash) = crate::webdav::cached_input(c, root, dav, m, cancel, |p| {
             progress(p * 0.25, "Receiving source from WebDAV")
-        })?)
+        })?;
+        (Some(path), Some(hash))
     } else {
-        None
+        (None, None)
     };
     let input = match (&bridge, &local) {
         (Some(b), _) => b.url.clone(),
         (_, Some(p)) => string(p)?,
         _ => bail!("No source input"),
-    };
-    let source_hash = if let Some((_, hash)) = &mounted {
-        Some(hash.clone())
-    } else {
-        local
-            .as_ref()
-            .map(|p| safety::hash_file(p, cancel))
-            .transpose()?
     };
     let bridge_port = bridge.as_ref().map(|b| b.port);
     let meta = probe_input(c, &input, bridge_port, cancel)?;

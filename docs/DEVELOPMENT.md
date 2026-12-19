@@ -384,3 +384,11 @@ Developer navigation: [Session instructions](../AGENTS.md) · [Current work queu
 ## OCR pilot follow-up (2026-12-16)
 
 Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other stage artifacts validated; categories remained Unknown. See [detailed pilot output](PILOT_VALIDATION.md). Real-video OCR acceptance remains open.
+
+### Still-image metadata classification
+
+Rebuild the native helper with Rust when changing `native/diagnostics.swift`. The Classify stage for still images reads metadata with `image-metadata <image>` and writes independently validated classification outputs. Dimensions are available after verified image inspection, not in standard DAV listings. For regression use the helper path from the current build and run `ORGANIZER_NATIVE_HELPER="$PWD/target/prod/native/diagnostics" cargo test --locked real_still_screenshot_metadata_reuse_and_search -- --ignored --nocapture --test-threads=1`. The test uses synthetic PNGs and loopback WebDAV only. See [rules](VIDEO_IMAGE_OCR_AND_TAGGING.md#standalone-screenshot-dimension-rule--2026-12-17).
+
+### Library performance benchmark
+
+Run `cargo test --locked benchmark_library_json_and_diff -- --ignored --nocapture --test-threads=1`. The test creates 6,269 synthetic media records and compares the original unbuffered parser and SQLite change count against buffered parsing and hash maps. It reports the median of three runs and checks that both implementations return identical results. This is an operation-level debug benchmark, not an inference or end-to-end throughput measurement. Cache-backed stage preparation now passes the SHA-256 already checked during cache lookup through to the caller. UI compatibility checks reuse the records validated for that row within one refresh. Actual execution revalidates source and artifacts independently.

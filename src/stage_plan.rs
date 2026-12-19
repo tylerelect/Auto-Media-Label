@@ -54,7 +54,7 @@ mod tests {
         assert_eq!(automatic(&roundtrip), vec![Stage::Ocr]);
     }
     #[test]
-    fn still_images_only_use_ocr_for_all_stage_combinations() {
+    fn still_images_use_metadata_and_ocr_for_all_stage_combinations() {
         for mask in 0..32 {
             let stages = crate::selected_stages(std::array::from_fn(|i| mask & (1 << i) != 0));
             let applicable: Vec<_> = resolve(stages.clone(), true, true)
@@ -63,11 +63,10 @@ mod tests {
                 .collect();
             assert_eq!(
                 applicable,
-                if stages.contains(&Stage::Ocr) {
-                    vec![Stage::Ocr]
-                } else {
-                    vec![]
-                }
+                [Stage::Classification, Stage::Ocr]
+                    .into_iter()
+                    .filter(|stage| stages.contains(stage))
+                    .collect::<Vec<_>>()
             );
         }
     }

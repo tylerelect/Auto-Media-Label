@@ -16,6 +16,24 @@ pub const CALL: &str = "Facetime/Call";
 pub const MEETING: &str = "Meeting";
 pub const JOURNAL_ENTRY: &str = "Journal entry";
 
+pub const SCREENSHOT: &str = "screenshot";
+
+pub fn still_tags(metadata: &crate::webdav::StillMetadata) -> Vec<Tag> {
+    let mut tags = vec![Tag {
+        label: crate::ocr_policy::STILL.into(),
+        confidence: None,
+        evidence: "Verified still-image metadata".into(),
+    }];
+    if let Some(evidence) = crate::vision::detect_screenshot(metadata) {
+        tags.push(Tag {
+            label: SCREENSHOT.into(),
+            confidence: None,
+            evidence,
+        });
+    }
+    tags
+}
+
 pub const CATEGORIES: &[&str] = &[
     JOURNAL_ENTRY,
     "Journal-programming ideas",

@@ -87,12 +87,16 @@ fn source(c: &Config, root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Sou
             cache: None,
         });
     }
-    let cache = webdav::existing_cached_input(root, m, cancel)?;
-    let hash = cache
-        .as_ref()
-        .map(|p| safety::hash_artifact(p, cancel))
-        .transpose()?;
-    Ok(Source { hash, cache })
+    Ok(match webdav::existing_cached_input(root, m, cancel)? {
+        Some((path, hash)) => Source {
+            hash: Some(hash),
+            cache: Some(path),
+        },
+        None => Source {
+            hash: None,
+            cache: None,
+        },
+    })
 }
 
 pub struct Preview {
@@ -110,8 +114,10 @@ pub fn evaluate(
     profiles: &Profiles,
     cancel: &AtomicBool,
 ) -> Result<Preview> {
-    evaluate_inner(c, root, m, plan, force, profiles, cancel, false)
+    evaluate_inner(c, root, m, plan, force, profiles, cancel, None)
 }
+/// The library already validated these runs for the same row. Share that
+/// snapshot within this refresh only; execution independently revalidates.
 pub(crate) fn evaluate_status(
     c: &Config,
     root: &Path,
@@ -119,8 +125,9 @@ pub(crate) fn evaluate_status(
     plan: &[Stage],
     profiles: &Profiles,
     cancel: &AtomicBool,
+    validated: &[(Stage, Option<&Saved>)],
 ) -> Result<Preview> {
-    evaluate_inner(c, root, m, plan, false, profiles, cancel, true)
+    evaluate_inner(c, root, m, plan, false, profiles, cancel, Some(validated))
 }
 fn evaluate_inner(
     c: &Config,
@@ -130,18 +137,27 @@ fn evaluate_inner(
     force: bool,
     profiles: &Profiles,
     cancel: &AtomicBool,
-    status_only: bool,
+    validated: Option<&[(Stage, Option<&Saved>)]>,
 ) -> Result<Preview> {
     safety::check_cancel(cancel)?;
+    let status_only = validated.is_some();
+    let latest = |stage, parent: Option<&str>| {
+        if let Some((_, known)) = validated.and_then(|runs| runs.iter().find(|(s, _)| *s == stage))
+        {
+            Ok(known.cloned())
+        } else {
+            pipeline::latest(root, m, stage, parent, None, cancel)
+        }
+    };
     if m.is_still() {
-        let saved = pipeline::latest(root, m, Stage::Ocr, None, None, cancel)?;
+        let source_info = OnceLock::new();
         let mut preview = Preview {
             stages: vec![],
             cache: None,
             scratch: vec![],
         };
         for &stage in plan {
-            if stage != Stage::Ocr {
+            if !stage.applies_to(m.kind) {
                 preview.stages.push((
                     stage,
                     None,
@@ -149,8 +165,11 @@ fn evaluate_inner(
                 ));
                 continue;
             }
+            let saved = latest(stage, None)?;
             let decision = if c.direct_stream {
-                Decision::Blocked("Still OCR needs mounted input or explicit cache mode".into())
+                Decision::Blocked(
+                    "Still-image processing needs mounted input or explicit cache mode".into(),
+                )
             } else if m
                 .bytes
                 .is_some_and(|n| n == 0 || n > webdav::MAX_STILL_BYTES)
@@ -160,17 +179,20 @@ fn evaluate_inner(
                 Decision::New("No reusable image result requested")
             } else {
                 match (|| -> Result<Decision> {
-                    let profile = check(
-                        profiles
-                            .still
-                            .get_or_init(|| capture(crate::still_ocr::Profile::read(c, cancel))),
-                    )?;
-                    let src = source(c, root, m, cancel)?;
-                    preview.cache = src.cache;
-                    Ok(match src.hash {
+                    let src =
+                        check(source_info.get_or_init(|| capture(source(c, root, m, cancel))))?;
+                    preview.cache = src.cache.clone();
+                    Ok(match src.hash.as_deref() {
                         Some(hash) => compare(
                             saved.as_ref(),
-                            &profile.fingerprint(c, m, &hash)?,
+                            &if stage == Stage::Classification {
+                                pipeline::still_classification_fingerprint(m, hash)?
+                            } else {
+                                let profile = check(profiles.still.get_or_init(|| {
+                                    capture(crate::still_ocr::Profile::read(c, cancel))
+                                }))?;
+                                profile.fingerprint(c, m, hash)?
+                            },
                             false,
                             m.reliable || !c.mounted_source.is_empty(),
                         ),
@@ -193,34 +215,20 @@ fn evaluate_inner(
         }
         return Ok(preview);
     }
-    let audio = pipeline::latest(root, m, Stage::Audio, None, None, cancel)?;
-    let vision = pipeline::latest(root, m, Stage::Vision, None, None, cancel)?;
+    let audio = latest(Stage::Audio, None)?;
+    let vision = latest(Stage::Vision, None)?;
     let speech = if let Some(a) = &audio {
-        pipeline::latest(
-            root,
-            m,
-            Stage::Transcript,
-            Some(&a.artifact.id),
-            None,
-            cancel,
-        )?
+        latest(Stage::Transcript, Some(&a.artifact.id))?
     } else {
         None
     };
     let parent = speech.as_ref().or(audio.as_ref()).or(vision.as_ref());
     let classification = if let Some(p) = parent {
-        pipeline::latest(
-            root,
-            m,
-            Stage::Classification,
-            Some(&p.artifact.id),
-            None,
-            cancel,
-        )?
+        latest(Stage::Classification, Some(&p.artifact.id))?
     } else {
         None
     };
-    let ocr = pipeline::latest(root, m, Stage::Ocr, None, None, cancel)?;
+    let ocr = latest(Stage::Ocr, None)?;
     let src = if plan
         .iter()
         .any(|s| matches!(s, Stage::Audio | Stage::Vision | Stage::Ocr))

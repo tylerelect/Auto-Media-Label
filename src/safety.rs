@@ -5,7 +5,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::{BufReader, Read, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -538,7 +538,7 @@ fn validate_artifact_file(file: &File) -> Result<()> {
     Ok(())
 }
 pub fn read_json<T: DeserializeOwned>(p: &Path) -> Result<T> {
-    Ok(serde_json::from_reader(open_artifact(p)?)?)
+    Ok(serde_json::from_reader(BufReader::new(open_artifact(p)?))?)
 }
 pub fn free(root: &Path, min: u64, extra: u64) -> Result<u64> {
     check_output_path(root, None)?;

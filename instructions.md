@@ -10,8 +10,8 @@ Media Label finds videos in a PhotoPrism library and creates local audio, transc
 
 1. In Finder, open **Applications**, then **Media Label**.
 2. Connect the output drive and the PhotoPrism server.
-3. Open **Options → Application settings**. Check the WebDAV folder URL and account. The originals endpoint is the source; a favorites page is not a WebDAV folder.
-4. Open **Options → Storage**. Check **Output root** points to an existing folder on the desired drive. For this Mac, the intended folder is `/Volumes/Samsung PCIE 500g/Media Label Output`. Select **Local / other storage** for this USB drive.
+3. Open **Stages → Media Library → Locations**. Check the WebDAV originals URL. **Edit source URL** opens the source settings, and **Choose source folder…** selects a mounted folder matching the WebDAV originals. A favorites page is not a WebDAV folder.
+4. Use **Choose output folder…** to select an existing separate folder on the desired drive. For this Mac, the intended folder is `/Volumes/Samsung PCIE 500g/Media Label Output`. **Storage settings** opens the storage mode and binding controls. Select **Local / other storage** for this USB drive.
 5. If the app asks to bind the output directory, verify the path and choose **Bind intended output directory**. Follow the on-screen instructions to save the configuration.
 6. Click **Run diagnostics** and check the stages you want show as available. Keychain may request permission to read the saved credential.
 
@@ -21,7 +21,9 @@ HTTP sends credentials and media without encryption. Use it only on a trusted ne
 
 ## Find media
 
-Open **Stages → Media Library** and select **Library**. This reads the source listing. Use search and filters to narrow by path, filename date, size, category, tag, and processing status. Dates depend on recognizable filenames. Select individual rows or use **Select matches**. Changing a filter does not clear earlier selections; use **Clear selection** when needed.
+Open **Stages → Media Library** and select **Library**. This reads the source listing. Choose a discovered **Library folder** to filter that folder and its descendants, then use search and filters to narrow by filename date, size, category, tag, and processing status. Dates depend on recognizable filenames. Click a filename to select one file, use Command-click or selection boxes to select multiple files, or use **Select matches** and **Select unfinished**. Changing a filter does not clear earlier selections; use **Clear selection** when needed.
+
+Select exactly one file to see **Selected file · locations and results**, including its actual WebDAV URL, mounted original path when configured, and validated output folders by stage. Use Finder or copy-path buttons. The table shows the completion state of each stage independently and the saved-result counts for the current filter. Done means a compatible result, Saved means a validated result whose reuse is checked at execution, Legacy means earlier OCR, Pending means no validated current result and N/A means the stage does not apply.
 
 **Results** reloads saved results. **Recover scan** rebuilds a scan without using the previous snapshot. **Resume batch** resumes an interrupted batch when available. **Benchmark Whisper** and **Benchmark vision** measure a selected item with their configured tools.
 
@@ -56,6 +58,8 @@ Compatible completed results can be reused. **Create a new version** or **Reproc
 Use the **Video/Image OCR** tab to filter media, select items, adjust applicable intervals, estimate storage, and choose **Run OCR on selected media**. The OCR settings control sampling and optional screenshot retention. Still-image discovery must be enabled in **Options → Application settings**, followed by a library refresh.
 
 OCR can miss text that appears between samples or is unclear. Some changes in video resolution can recover by retrying in software. Unsupported inputs can still fail safely. Inspect results before depending on them.
+
+For screenshots, enable still-image discovery, refresh the library, select images and run **Classify** only. Exact 1206 × 2622 and 2622 × 1206 dimensions suggest the `screenshot` tag unless camera metadata conflicts. Filter **Tag contains** by `screenshot` or use **Text & timeline → Image tags**. To find screenshot suggestions in the OCR tab, enable provisional tags. Classify does not repeat OCR.
 
 OCR works without speech. Search recognized text or use **OCR food evidence** in Classification Review to inspect timestamped cues and manually approve **Food** or **SF – food**. OCR alone does not assign journal categories or apply labels to PhotoPrism.
 

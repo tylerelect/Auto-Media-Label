@@ -153,3 +153,18 @@ Developer navigation: [Session instructions](AGENTS.md) · [Current work queue](
 ## OCR pilot follow-up (2026-12-16)
 
 Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other stage artifacts validated; categories remained Unknown. See [detailed pilot output](docs/PILOT_VALIDATION.md). Real-video OCR acceptance remains open.
+
+### 2026-12-17 — Screenshot detection
+
+- Added metadata-only still-image classification with exact 1206 × 2622 and landscape matching, explicit screenshot metadata and camera-conflict abstention.
+- Added searchable provisional screenshot tags, independent artifact reuse, and still-image classification stage preview and storage budgeting.
+
+### 2026-12-17 — Performance
+
+- Buffered manifest and snapshot JSON reads, replaced temporary SQLite scan comparisons with hash maps, and reused validated artifacts during library row construction.
+- Eliminated redundant full-file hashing after cache verification while retaining revision checks and artifact validation.
+
+### 2026-12-19 — Library navigation
+
+- Show WebDAV originals, mounted source and output folders with native folder selection and Finder/copy actions.
+- Filter discovered folders directly, select by filename, and inspect each saved stage and actual validated output directory.

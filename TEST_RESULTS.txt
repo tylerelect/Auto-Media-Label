@@ -205,3 +205,33 @@ PASS: native ignored OCR integration tests, 3 passed, 0 failed, 48.91 s; exact o
 Both: audio/transcript/vision/classification artifacts validated; OCR failed
 with Video OCR: unsupportedVideo and Raw video OCR: unknownError.
 Detailed results: docs/PILOT_VALIDATION.md. User-provided output.
+
+2026-12-17 — still-image screenshot metadata classification
+- cargo fmt --all -- --check: PASS.
+- cargo check --locked --all-targets: PASS (existing dead-code warnings).
+- cargo clippy --locked --all-targets: PASS (warnings).
+- cargo test --locked --all-targets --quiet: 119 passed, 0 failed, 15 ignored; 1.17 s.
+- Native diagnostics helper compiled with swiftc into target/screenshot-validation/diagnostics (existing AVFoundation deprecation warnings).
+- ORGANIZER_NATIVE_HELPER="$PWD/target/screenshot-validation/diagnostics" cargo test --locked real_still_screenshot_metadata_reuse_and_search -- --ignored --nocapture --test-threads=1: 1 passed, 0 failed, 133 filtered out; 0.73 s.
+- Synthetic 1206×2622 and 2622×1206 PNGs received screenshot tags; 1205×2622 did not. Prior validated OCR artifacts retained unchanged, metadata classification reused, search returned exactly two screenshot hits, cache SHA-256 matched the synthetic source and mock DAV saw only GET/PROPFIND.
+- Pure regression includes camera conflicts and explicit screenshot metadata at other sizes. No real-library image accuracy measurement or installed app rebuild. Previously reported real-video OCR failures remain open.
+
+2026-12-17 — library performance and cache integrity
+- cargo fmt --all -- --check: PASS.
+- cargo check --locked --all-targets: PASS (existing warnings).
+- cargo clippy --locked --all-targets --quiet: PASS (warnings).
+- cargo test --locked --all-targets --quiet: 121 passed; 0 failed; 16 ignored; 1.06 s.
+- cargo test --locked benchmark_library_json_and_diff -- --ignored --nocapture --test-threads=1: 1 passed; 136 filtered out; 3.11 s. Synthetic 6,269 records, 2,162,807 bytes, median of 3: JSON raw 817.358 ms, buffered 76.760 ms; scan diff SQLite 79.357 ms, hash maps 7.836 ms. Identical parsed records and counts (1 added, 1 modified, 6,267 unchanged, 1 removed).
+- ORGANIZER_NATIVE_HELPER="$PWD/target/screenshot-validation/diagnostics" cargo test --locked real_still_screenshot_metadata_reuse_and_search -- --ignored --nocapture --test-threads=1: 1 passed; 136 filtered out; 0.70 s.
+- Cache regression: identical cache path/digest reused without a second GET; same-length local corruption rejected; new cache preserved damaged previous artifact and matched original SHA-256. Duplicate-key scan comparison regression passed.
+- Removed one redundant whole-file hash pass in cache-backed preparation and removed duplicate validation of per-row audio, transcript, vision and OCR artifacts. Still classification shares its validated record within the same row. These reductions follow from the source paths; end-to-end runtime has not been measured.
+
+2026-12-19 — local production install
+bash scripts/build-prod.sh: PASS. Main app and diagnostics helper ARM64. Source, staged and installed codesign --verify --deep --strict --verbose=2: PASS. Installed executable and helper exactly matched production bundle. Backup retained in target/installed-backups/release-20261219.t0VBty/Media Label.app. open /Applications/Media Label.app: PASS; process verified at /Applications/Media Label.app/Contents/MacOS/photoprism-organizer (PID 42987 at verification). Whisper worker linker warned about newer macOS 27.2 ggml libraries. No full-library job started.
+
+2026-12-19 — location controls and library completion
+- cargo fmt --all -- --check, cargo check --locked --all-targets, cargo clippy --locked --all-targets: PASS (existing warnings).
+- cargo test --locked ui_tests::: 7 passed, 0 failed.
+- cargo test --locked --all-targets --quiet: 123 passed, 0 failed, 16 ignored; 1.09 s.
+- macOS osacompile exact folder chooser script: PASS outside sandbox; in-sandbox Standard Additions compilation unavailable. No live folder choice automated.
+- bash scripts/build-prod.sh: PASS; ARM64, strict signature and matching installed app/helper verified. Installed app running at PID 45627 at check. Previous bundle: target/installed-backups/library-20261219.XDRaIe/Media Label.app.

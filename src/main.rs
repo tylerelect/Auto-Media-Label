@@ -60,6 +60,7 @@ struct Check {
 struct Row {
     media: Media,
     compatible: [bool; 5],
+    stage_paths: [Option<PathBuf>; 5],
     date: Option<library::Date>,
     audio: bool,
     transcript: bool,
@@ -87,7 +88,7 @@ impl Row {
                 true,
                 true,
                 self.compatible[3] && self.ocr_samples.is_some(),
-                true,
+                self.compatible[4] && self.tags,
             ];
         }
         [
@@ -98,11 +99,31 @@ impl Row {
             self.compatible[4],
         ]
     }
+    fn stage_status(&self, index: usize) -> &'static str {
+        let stage = RUNNABLE_STAGES[index].0;
+        if !stage.applies_to(self.media.kind) || (self.no_audio && index < 2) {
+            return "N/A";
+        }
+        if index == 1 && self.review {
+            return "Review";
+        }
+        if index == 3 && self.ocr_samples.is_none() && self.legacy_ocr_samples.is_some() {
+            return "Legacy";
+        }
+        if self.stage_paths[index].is_none() {
+            return "Pending";
+        }
+        if self.saved_stages()[index] {
+            "Done"
+        } else {
+            "Saved"
+        }
+    }
     fn processing(&self) -> library::Processing {
         if self.media.is_still() {
-            return if self.compatible[3] && self.ocr_samples.is_some() {
+            return if self.saved_stages().iter().all(|x| *x) {
                 library::Processing::Complete
-            } else if self.ocr_samples.is_some() {
+            } else if self.ocr_samples.is_some() || self.tags {
                 library::Processing::Partial
             } else {
                 library::Processing::Unprocessed
@@ -324,28 +345,52 @@ fn media_row(
 ) -> Result<Row> {
     if m.is_still() {
         let saved = pipeline::latest(root, m, Stage::Ocr, None, None, cancel)?;
+        let classification = pipeline::latest(root, m, Stage::Classification, None, None, cancel)?;
         let mut compatible = [false; 5];
-        if let Ok(preview) =
-            reuse_preview::evaluate_status(c, root, m, &[Stage::Ocr], profiles, cancel)
-        {
-            compatible[3] = preview
-                .stages
-                .iter()
-                .any(|(_, _, d)| matches!(d, reuse_preview::Decision::Reuse(_)));
+        if let Ok(preview) = reuse_preview::evaluate_status(
+            c,
+            root,
+            m,
+            &[Stage::Ocr, Stage::Classification],
+            profiles,
+            cancel,
+            &[
+                (Stage::Ocr, saved.as_ref()),
+                (Stage::Classification, classification.as_ref()),
+            ],
+        ) {
+            for (stage, _, decision) in preview.stages {
+                if matches!(decision, reuse_preview::Decision::Reuse(_)) {
+                    compatible[if stage == Stage::Ocr { 3 } else { 4 }] = true;
+                }
+            }
         }
         safety::check_cancel(cancel)?;
         return Ok(Row {
             media: m.clone(),
             compatible,
+            stage_paths: [
+                None,
+                None,
+                None,
+                saved.as_ref().map(|r| r.path.clone()),
+                classification.as_ref().map(|r| r.path.clone()),
+            ],
             date: library::filename_date(&m.relative),
             audio: false,
             transcript: false,
-            tags: false,
-            category: None,
+            tags: classification.is_some(),
+            category: classification.as_ref().map(|_| "Unknown".into()),
             vision_frames: None,
             ocr_samples: saved.as_ref().map(|_| (1, 1)),
             legacy_ocr_samples: None,
-            tag_names: vec![],
+            tag_names: classification
+                .as_ref()
+                .and_then(|run| run.artifact.detail["tags"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|tag| tag.as_str().map(str::to_owned))
+                .collect(),
             review: false,
             approval: None,
             duration: None,
@@ -411,7 +456,22 @@ fn media_row(
     let approved = decision.as_ref().filter(|r| r.approved);
     let mut compatible = [false; 5];
     let stages = RUNNABLE_STAGES.map(|(stage, _)| stage);
-    if let Ok(preview) = reuse_preview::evaluate_status(c, root, m, &stages, profiles, cancel) {
+    // Share the runs already validated for the row. Classification's preview
+    // still checks the latest parent lineage used by actual execution.
+    if let Ok(preview) = reuse_preview::evaluate_status(
+        c,
+        root,
+        m,
+        &stages,
+        profiles,
+        cancel,
+        &[
+            (Stage::Audio, audio.as_ref()),
+            (Stage::Transcript, tr),
+            (Stage::Vision, latest_vision),
+            (Stage::Ocr, ocr.as_ref()),
+        ],
+    ) {
         for (stage, _, decision) in preview.stages {
             if matches!(decision, reuse_preview::Decision::Reuse(_)) {
                 if let Some(index) = stages.iter().position(|s| *s == stage) {
@@ -424,6 +484,13 @@ fn media_row(
     Ok(Row {
         media: m.clone(),
         compatible,
+        stage_paths: [
+            audio.as_ref().map(|r| r.path.clone()),
+            tr.map(|r| r.path.clone()),
+            latest_vision.map(|r| r.path.clone()),
+            ocr.as_ref().or(legacy.as_ref()).map(|r| r.path.clone()),
+            classification.map(|r| r.path.clone()),
+        ],
         date: library::filename_date(&m.relative),
         audio: audio.is_some(),
         transcript: tr.is_some(),
@@ -924,8 +991,8 @@ fn worker(
             .collect();
         let has_video = targets.iter().any(|m| !m.is_still());
         let has_image = targets.iter().any(|m| m.is_still());
-        if has_image && stages.contains(&Stage::Ocr) {
-            ensure!(!c.direct_stream, "Still OCR requires mounted input or explicit caching. Select only videos for direct mode.");
+        if has_image && (stages.contains(&Stage::Ocr) || stages.contains(&Stage::Classification)) {
+            ensure!(!c.direct_stream, "Still-image processing requires mounted input or explicit caching. Select only videos for direct mode.");
             ensure!(
                 c.discover_still_images,
                 "Enable still-image discovery and rescan first"
@@ -955,6 +1022,8 @@ fn worker(
                     !audio_planned || available[0] || !matches!(s, Stage::Transcript);
                 let ready = if *s == Stage::Ocr {
                     (!has_video || available[3]) && (!has_image || available[4])
+                } else if *s == Stage::Classification && !has_video {
+                    true // Metadata-only image classification needs no video inference engine.
                 } else {
                     available[n]
                 };
@@ -1211,6 +1280,9 @@ fn worker(
                             Stage::Ocr => {
                                 ocr::analyze(&c, &root, &dav, m, &cancel, force, progress)
                             }
+                            Stage::Classification if m.is_still() => pipeline::classify_still(
+                                &c, &root, &dav, m, force, &cancel, progress,
+                            ),
                             Stage::Classification => {
                                 pipeline::classify(&c, &root, m, force, &cancel, progress)
                             }
@@ -1530,11 +1602,20 @@ fn worker(
     }
     let _ = tx.send(Msg::Done(res.is_ok()));
 }
+#[derive(Clone, Copy)]
+enum FolderTarget {
+    MountedSource,
+    Output,
+}
+
 struct App {
     config: Config,
     config_path: String,
     storage_capacity: Option<(String, u64, Instant)>,
     save_path: String,
+    folder_picker: Option<(FolderTarget, mpsc::Receiver<Result<Option<String>, String>>)>,
+    location_status: String,
+    folder_scope: Option<String>,
     options_open: bool,
     examples_open: bool,
     ocr_open: bool,
@@ -1655,6 +1736,9 @@ impl App {
                 .join(format!("config-{}.toml", safety::id()))
                 .to_string_lossy()
                 .into_owned(),
+            folder_picker: None,
+            location_status: String::new(),
+            folder_scope: None,
             options_open: false,
             examples_open: false,
             ocr_open: false,
@@ -1721,8 +1805,70 @@ impl App {
             evidence_loaded: false,
         }
     }
+    fn choose_folder(&mut self, target: FolderTarget) {
+        if self.rx.is_some() || self.folder_picker.is_some() {
+            return;
+        }
+        let (prompt, initial) = match target {
+            FolderTarget::MountedSource => (
+                "Choose the mounted folder matching your WebDAV originals",
+                self.config.mounted_source.clone(),
+            ),
+            FolderTarget::Output => (
+                "Choose the separate output folder",
+                self.config.output.clone(),
+            ),
+        };
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let result = pick_folder(prompt, &initial).map_err(|error| format!("{error:#}"));
+            let _ = tx.send(result);
+        });
+        self.folder_picker = Some((target, rx));
+    }
+
+    fn apply_folder(&mut self, target: FolderTarget, folder: String) {
+        let old = serde_json::to_vec(&self.config).ok();
+        match target {
+            FolderTarget::MountedSource => {
+                self.config.mounted_source = folder;
+                self.config.direct_stream = false;
+            }
+            FolderTarget::Output => {
+                if self.config.output != folder {
+                    self.config.output = folder;
+                    self.config.output_identity = None;
+                }
+            }
+        }
+        self.invalidate_after_config_edit(old);
+        self.location_status =
+            "Location selected. Run diagnostics; use Save configuration in Options to keep it."
+                .into();
+    }
+
+    fn poll_folder_picker(&mut self) {
+        let Some((target, receiver)) = &self.folder_picker else {
+            return;
+        };
+        let target = *target;
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("Folder chooser closed unexpectedly".into())
+            }
+        };
+        self.folder_picker = None;
+        match result {
+            Ok(Some(folder)) => self.apply_folder(target, folder),
+            Ok(None) => (),
+            Err(error) => self.location_status = error,
+        }
+    }
+
     fn start(&mut self, j: Job) {
-        if self.rx.is_some() {
+        if self.rx.is_some() || self.folder_picker.is_some() {
             return;
         }
         if matches!(j, Job::Stages(_))
@@ -1834,6 +1980,14 @@ impl App {
                         self.selected
                             .retain(|key| r.iter().any(|row| &row.media.key == key));
                         self.rows = r;
+                        if self.folder_scope.as_ref().is_some_and(|folder| {
+                            !self
+                                .rows
+                                .iter()
+                                .any(|row| Path::new(&row.media.relative).starts_with(folder))
+                        }) {
+                            self.folder_scope = None;
+                        }
                         self.library_page = 0;
                     }
                     Ok(Msg::MediaRow(mut updated)) => {
@@ -2383,7 +2537,35 @@ impl App {
 
     fn show_library_page(&mut self, ui: &mut egui::Ui, busy: bool) {
         const PAGE_SIZE: usize = 50;
-        let mut changed = Self::media_search_filters(ui, &mut self.search);
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Library folder");
+            egui::ComboBox::from_id_salt("library-folder")
+                .width(260.)
+                .selected_text(self.folder_scope.as_deref().unwrap_or("All folders"))
+                .show_ui(ui, |ui| {
+                    changed |= ui
+                        .selectable_value(&mut self.folder_scope, None, "All folders")
+                        .changed();
+                    let folders: std::collections::BTreeSet<_> = self
+                        .rows
+                        .iter()
+                        .flat_map(|row| Path::new(&row.media.relative).ancestors().skip(1))
+                        .filter_map(Path::to_str)
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    for folder in folders {
+                        changed |= ui
+                            .selectable_value(
+                                &mut self.folder_scope,
+                                Some(folder.to_owned()),
+                                folder,
+                            )
+                            .changed();
+                    }
+                });
+        });
+        changed |= Self::media_search_filters(ui, &mut self.search);
         ui.horizontal_wrapped(|ui| {
             ui.label("Processing");
             for state in library::Processing::ALL {
@@ -2413,6 +2595,7 @@ impl App {
                 });
             if ui.button("Reset search").clicked() {
                 self.search = library::Search::default();
+                self.folder_scope = None;
                 self.processing_filter = library::Processing::All;
                 self.category_filter.clear();
                 self.tag_filter.clear();
@@ -2462,6 +2645,11 @@ impl App {
             .rows
             .iter()
             .filter(|r| filter.matches(&r.media, r.date, r.transcript, r.tags))
+            .filter(|r| {
+                self.folder_scope
+                    .as_ref()
+                    .is_none_or(|folder| Path::new(&r.media.relative).starts_with(folder))
+            })
             .filter(|r| {
                 self.processing_filter == library::Processing::All
                     || r.processing() == self.processing_filter
@@ -2566,97 +2754,147 @@ impl App {
                 self.library_page += 1;
             }
         });
-        egui::Grid::new("library").striped(true).show(ui, |ui| {
-            for label in [
-                "Select",
-                "Path",
-                "Filename date",
-                "Size",
-                "Duration",
-                "Processing",
-                "WAV",
-                "TXT/SRT",
-                "Classification",
-                "Category",
-                "Tags",
-                "Vision frames",
-                "OCR slots (saved)",
-            ] {
-                ui.strong(label);
+        let mut saved_counts = [0; 5];
+        for row in &filtered {
+            for (count, path) in saved_counts.iter_mut().zip(&row.stage_paths) {
+                *count += usize::from(path.is_some());
             }
-            ui.end_row();
-            for r in filtered
-                .into_iter()
-                .skip(self.library_page * PAGE_SIZE)
-                .take(PAGE_SIZE)
-            {
-                let mut selected = self.selected.contains(&r.media.key);
-                if ui.checkbox(&mut selected, "").changed() {
-                    if selected {
-                        self.selected.insert(r.media.key.clone());
-                    } else {
-                        self.selected.remove(&r.media.key);
+        }
+        ui.label(format!("Saved results in matches · WAV {} · Speech {} · Frames {} · OCR {} · Classification {}",
+            saved_counts[0], saved_counts[1], saved_counts[2], saved_counts[3], saved_counts[4]));
+        ui.small("Done = compatible · Saved = validated, reuse rechecked on Run · Legacy = earlier OCR · N/A = not applicable");
+        egui::ScrollArea::horizontal()
+            .id_salt("library-columns")
+            .show(ui, |ui| {
+                egui::Grid::new("library").striped(true).show(ui, |ui| {
+                    for label in [
+                        "Select",
+                        "File",
+                        "Source folder",
+                        "Processing",
+                        "WAV",
+                        "Speech",
+                        "Frames",
+                        "OCR",
+                        "Classify",
+                        "Review",
+                        "Category",
+                        "Tags",
+                        "Filename date",
+                        "Size",
+                        "Duration",
+                    ] {
+                        ui.strong(label);
                     }
-                }
-                ui.label(&r.media.relative);
-                ui.label(
-                    r.date
-                        .map(|date| date.to_string())
-                        .unwrap_or_else(|| "—".into()),
-                );
-                ui.label(
-                    r.media
-                        .bytes
-                        .map(|bytes| format!("{:.1} MiB", bytes as f64 / 1_048_576.))
-                        .unwrap_or_else(|| "—".into()),
-                );
-                ui.label(
-                    r.duration
-                        .map(|seconds| format!("{seconds:.1} s"))
-                        .unwrap_or_else(|| "—".into()),
-                );
-                ui.label(r.processing().label());
-                ui.label(if r.audio {
-                    "Saved"
-                } else if r.no_audio {
-                    "No audio"
-                } else {
-                    "Pending"
+                    ui.end_row();
+                    for r in filtered
+                        .into_iter()
+                        .skip(self.library_page * PAGE_SIZE)
+                        .take(PAGE_SIZE)
+                    {
+                        let mut selected = self.selected.contains(&r.media.key);
+                        let path = Path::new(&r.media.relative);
+                        let filename = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or(&r.media.relative);
+                        let folder = path
+                            .parent()
+                            .and_then(Path::to_str)
+                            .filter(|p| !p.is_empty())
+                            .unwrap_or("Root");
+                        let changed = ui
+                            .push_id((&r.media.key, "select"), |ui| {
+                                ui.checkbox(&mut selected, "")
+                                    .on_hover_text(filename)
+                                    .changed()
+                            })
+                            .inner;
+                        let clicked = ui
+                            .push_id((&r.media.key, "file"), |ui| {
+                                ui.add_sized(
+                                    [190., 22.],
+                                    egui::Button::new(filename).selected(selected).truncate(),
+                                )
+                                .on_hover_text(&r.media.relative)
+                                .clicked()
+                            })
+                            .inner;
+                        if clicked {
+                            if ui.input(|input| input.modifiers.command) {
+                                selected = !selected;
+                            } else {
+                                self.selected.clear();
+                                selected = true;
+                            }
+                        }
+                        if changed || selected != self.selected.contains(&r.media.key) {
+                            if selected {
+                                self.selected.insert(r.media.key.clone());
+                            } else {
+                                self.selected.remove(&r.media.key);
+                            }
+                        }
+                        ui.add_sized([145., 22.], egui::Label::new(folder).truncate())
+                            .on_hover_text(folder);
+                        ui.label(r.processing().label());
+                        for index in 0..5 {
+                            let status = r.stage_status(index);
+                            let detail = match index {
+                                2 => r.vision_frames.map(|count| format!(" ({count})")),
+                                3 => r
+                                    .ocr_samples
+                                    .map(|(ok, total)| format!(" ({ok}/{total})"))
+                                    .or_else(|| {
+                                        r.legacy_ocr_samples.map(|count| format!(" ({count})"))
+                                    }),
+                                _ => None,
+                            };
+                            let text = format!("{status}{}", detail.unwrap_or_default());
+                            let response = match status {
+                                "Done" | "Saved" | "Review" => ui.strong(text),
+                                "Pending" | "N/A" => ui.weak(text),
+                                _ => ui.label(text),
+                            };
+                            if let Some(path) = &r.stage_paths[index] {
+                                response.on_hover_text(path.to_string_lossy());
+                            }
+                        }
+                        ui.label(match r.approval {
+                            Some(true) => "Approved",
+                            Some(false) => "Rejected",
+                            None if r.tags => "Suggested",
+                            None => "Pending",
+                        });
+                        ui.label(r.category.as_deref().unwrap_or("Pending"));
+                        let tags = r.tag_names.join(", ");
+                        ui.add_sized([180., 22.], egui::Label::new(&tags).truncate())
+                            .on_hover_text(tags);
+                        ui.label(
+                            r.date
+                                .map(|date| date.to_string())
+                                .unwrap_or_else(|| "—".into()),
+                        );
+                        ui.label(
+                            r.media
+                                .bytes
+                                .map(|bytes| library::source_size(u128::from(bytes)))
+                                .unwrap_or_else(|| "—".into()),
+                        );
+                        ui.label(
+                            r.duration
+                                .map(|seconds| format!("{seconds:.1} s"))
+                                .unwrap_or_else(|| "—".into()),
+                        );
+                        ui.end_row();
+                    }
                 });
-                ui.label(if r.review {
-                    "Review empty"
-                } else if r.transcript {
-                    "Saved"
-                } else {
-                    "Pending"
-                });
-                ui.label(match r.approval {
-                    Some(true) => "Approved",
-                    Some(false) => "Rejected",
-                    None if r.tags => "Suggested",
-                    None => "Pending",
-                });
-                ui.label(r.category.as_deref().unwrap_or("Pending"));
-                ui.label(r.tag_names.join(", "));
-                ui.label(
-                    r.vision_frames
-                        .map(|count| count.to_string())
-                        .unwrap_or_else(|| "—".into()),
-                );
-                ui.label(
-                    r.ocr_samples
-                        .map(|(ok, total)| format!("{ok}/{total}"))
-                        .or_else(|| r.legacy_ocr_samples.map(|n| format!("Legacy · {n}")))
-                        .unwrap_or_else(|| "—".into()),
-                );
-                ui.end_row();
-            }
-        });
+            });
     }
 }
 impl App {
     fn start_review(&mut self, media: Media, action: ReviewAction) {
-        if self.rx.is_some() {
+        if self.rx.is_some() || self.folder_picker.is_some() {
             return;
         }
         if media.is_still() {
@@ -3051,7 +3289,8 @@ impl eframe::App for App {
 impl App {
     fn render(&mut self, ctx: &egui::Context) {
         self.poll();
-        let busy = self.rx.is_some();
+        self.poll_folder_picker();
+        let busy = self.rx.is_some() || self.folder_picker.is_some();
         if busy {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else if self.config.auto_scan && self.ready {
@@ -3062,8 +3301,9 @@ impl App {
                 self.start(Job::RefreshScan);
             }
         }
-        let busy = self.rx.is_some();
-        let diagnosing = busy && matches!(self.active_job, Job::Diagnose);
+        let job_busy = self.rx.is_some();
+        let busy = job_busy || self.folder_picker.is_some();
+        let diagnosing = job_busy && matches!(self.active_job, Job::Diagnose);
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ribbon::stages_tab(ui, !self.options_open && !self.examples_open && !self.ocr_open).clicked() {
@@ -3138,12 +3378,12 @@ impl App {
                     self.start(Job::Diagnose);
                 }
                 if ui
-                    .add_enabled(busy, egui::Button::new("Cancel active job"))
+                    .add_enabled(job_busy, egui::Button::new("Cancel active job"))
                     .clicked()
                 {
                     self.cancel.store(true, Ordering::Relaxed);
                 }
-                if busy && matches!(self.active_job, Job::Stages(_) | Job::Resume | Job::Scan) {
+                if job_busy && matches!(self.active_job, Job::Stages(_) | Job::Resume | Job::Scan) {
                     let paused = self.pause.load(Ordering::Relaxed);
                     if ui
                         .add_enabled(
@@ -3163,7 +3403,9 @@ impl App {
                     ui.spinner();
                 }
             });
-            if busy {
+            if self.folder_picker.is_some() {
+                ui.label("Choose a folder in the system dialog.");
+            } else if job_busy {
                 if let Some(count) = self.scan_count {
                     ui.label(format!("Scanning WebDAV · {count} videos found"));
                 } else {
@@ -3255,6 +3497,7 @@ impl App {
             self.checks.clear();
             self.rows.clear();
             self.selected.clear();
+            self.folder_scope = None;
             self.example_verification.reset();
             self.review_media = None;
             self.review_data = None;
@@ -3668,9 +3911,12 @@ impl App {
                     && !self.config.direct_stream
                     && self.config.discover_still_images));
         if !has_video {
-            for i in [0, 1, 2, 4] {
+            for i in [0, 1, 2] {
                 ready[i] = true;
             }
+            ready[4] = !self.config.direct_stream && self.config.discover_still_images;
+        } else if has_image {
+            ready[4] &= !self.config.direct_stream && self.config.discover_still_images;
         }
         ui.add_enabled(!busy, egui::Checkbox::new(&mut self.config.include_required_wav, "Automatically extract required audio"))
             .on_hover_text("Explicit permission to extract or reuse WAV before speech or enabled sound classification. Also applies to automatic jobs; saved batches retain their stage plan.");
@@ -3734,7 +3980,7 @@ impl App {
                     !busy
                         && library_confirmed
                         && self.ready
-                        && (has_video || (has_image && selected[3]))
+                        && (has_video || (has_image && (selected[3] || selected[4])))
                         && selected.iter().any(|checked| *checked)
                         && selected
                             .into_iter()
@@ -3787,7 +4033,198 @@ impl App {
             });
         }
     }
+    fn show_locations(&mut self, ui: &mut egui::Ui, busy: bool) {
+        ui.heading("Locations");
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("WebDAV originals");
+            if ui
+                .add_enabled(!busy, egui::Button::new("Edit source URL"))
+                .clicked()
+            {
+                self.options_open = true;
+                self.tab = 2;
+            }
+            if ui
+                .add_enabled(
+                    !self.config.source.is_empty(),
+                    egui::Button::new("Copy source URL"),
+                )
+                .clicked()
+            {
+                ui.ctx().copy_text(self.config.source.clone());
+            }
+        });
+        ui.label(if self.config.source.is_empty() {
+            "Not configured"
+        } else {
+            &self.config.source
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Source folder");
+            if ui
+                .add_enabled(!busy, egui::Button::new("Choose source folder…"))
+                .clicked()
+            {
+                self.choose_folder(FolderTarget::MountedSource);
+            }
+            if ui
+                .add_enabled(
+                    Path::new(&self.config.mounted_source).is_absolute(),
+                    egui::Button::new("Open source folder"),
+                )
+                .clicked()
+            {
+                if let Err(error) = open_output(Path::new(&self.config.mounted_source)) {
+                    self.location_status = format!("Open source: {error:#}");
+                }
+            }
+            if ui
+                .add_enabled(
+                    !busy && !self.config.mounted_source.is_empty(),
+                    egui::Button::new("Use WebDAV cache"),
+                )
+                .clicked()
+            {
+                let old = serde_json::to_vec(&self.config).ok();
+                self.config.mounted_source.clear();
+                self.config.direct_stream = false;
+                self.invalidate_after_config_edit(old);
+                self.location_status =
+                    "WebDAV cache selected. Run diagnostics; save configuration in Options.".into();
+            }
+        });
+        ui.label(if self.config.mounted_source.is_empty() {
+            if self.config.direct_stream {
+                "Direct WebDAV streaming"
+            } else {
+                "WebDAV cache (no mounted folder)"
+            }
+        } else {
+            &self.config.mounted_source
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Output folder");
+            if ui
+                .add_enabled(!busy, egui::Button::new("Choose output folder…"))
+                .clicked()
+            {
+                self.choose_folder(FolderTarget::Output);
+            }
+            if ui
+                .add_enabled(
+                    Path::new(&self.config.output).is_absolute(),
+                    egui::Button::new("Open output folder"),
+                )
+                .clicked()
+            {
+                if let Err(error) = open_output(Path::new(&self.config.output)) {
+                    self.location_status = format!("Open output: {error:#}");
+                }
+            }
+            if ui
+                .add_enabled(
+                    !self.config.output.is_empty(),
+                    egui::Button::new("Copy output path"),
+                )
+                .clicked()
+            {
+                ui.ctx().copy_text(self.config.output.clone());
+            }
+            if ui
+                .add_enabled(!busy, egui::Button::new("Storage settings"))
+                .clicked()
+            {
+                self.options_open = true;
+                self.tab = 4;
+            }
+        });
+        ui.label(if self.config.output.is_empty() {
+            "Not configured"
+        } else {
+            &self.config.output
+        });
+        if !self.location_status.is_empty() {
+            ui.label(&self.location_status);
+        }
+        ui.separator();
+    }
+
+    fn show_selected_locations(&mut self, ui: &mut egui::Ui) {
+        if self.selected.len() != 1 {
+            return;
+        }
+        let Some(row) = self
+            .rows
+            .iter()
+            .find(|r| self.selected.contains(&r.media.key))
+        else {
+            return;
+        };
+        egui::CollapsingHeader::new("Selected file · locations and results")
+            .default_open(true)
+            .id_salt(&row.media.key)
+            .show(ui, |ui| {
+                ui.strong(&row.media.relative);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Original URL");
+                    if ui.button("Copy original URL").clicked() {
+                        ui.ctx().copy_text(row.media.url.clone());
+                    }
+                });
+                ui.label(&row.media.url);
+                if !self.config.mounted_source.is_empty()
+                    && Path::new(&self.config.mounted_source).is_absolute()
+                {
+                    let path = Path::new(&self.config.mounted_source).join(&row.media.relative);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Mounted original");
+                        if ui.button("Reveal original in Finder").clicked() {
+                            if let Err(error) = reveal_original(&path) {
+                                self.location_status = format!("Reveal original: {error:#}");
+                            }
+                        }
+                        if ui.button("Copy original path").clicked() {
+                            ui.ctx().copy_text(path.to_string_lossy().into_owned());
+                        }
+                    });
+                    ui.label(path.to_string_lossy());
+                }
+                ui.strong("Saved outputs");
+                for (index, label) in [
+                    "WAV",
+                    "Transcript",
+                    "Selected frames",
+                    "OCR",
+                    "Classification",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    ui.push_id(index, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(label);
+                            ui.strong(row.stage_status(index));
+                            if let Some(path) = &row.stage_paths[index] {
+                                if ui.button(format!("Open {label} folder")).clicked() {
+                                    if let Err(error) = open_output(path) {
+                                        self.location_status = format!("Open output: {error:#}");
+                                    }
+                                }
+                                if ui.button(format!("Copy {label} path")).clicked() {
+                                    ui.ctx().copy_text(path.to_string_lossy().into_owned());
+                                }
+                            }
+                        });
+                        if let Some(path) = &row.stage_paths[index] {
+                            ui.label(path.to_string_lossy());
+                        }
+                    });
+                }
+            });
+    }
+
     fn show_library(&mut self, ui: &mut egui::Ui, busy: bool) {
+        self.show_locations(ui, busy);
         ui.horizontal_wrapped(|ui| {
             if ribbon::refresh(ui, !busy && self.ready, "Library")
                 .on_hover_text("Rediscover videos over read-only WebDAV; does not run stages.")
@@ -3838,7 +4275,7 @@ impl App {
                 }
             }
         });
-        ui.label("With no selection, Run requires confirmation of every discovered video. Dimmed stages have saved results or are not applicable; Run rechecks compatibility. Reprocessing saves a separate version.");
+        ui.small("Select files below or confirm the entire library before running. Saved results are rechecked before reuse.");
         ui.horizontal(|ui| {
             ui.label("Search");
             if ui.text_edit_singleline(&mut self.search.text).changed() {
@@ -3852,6 +4289,7 @@ impl App {
         if ui.button("Search video text / speech").clicked() {
             self.stage_page = 3;
         }
+        self.show_selected_locations(ui);
         self.show_library_page(ui, busy);
     }
 
@@ -3919,10 +4357,13 @@ impl App {
         let old = serde_json::to_vec(&self.config).ok();
         let previous_output = self.config.output.clone();
         let mut bind = false;
+        let mut pick = None;
         ui.add_enabled_ui(!busy, |ui| {
             match self.tab {
                 4 => {
-                    storage_fields(ui, &mut self.config);
+                    if storage_fields(ui, &mut self.config) {
+                        pick = Some(FolderTarget::Output);
+                    }
                     if previous_output != self.config.output { self.config.output_identity = None; }
                     ui.label(if self.config.output_identity.is_some() { "Saved directory identity bound" } else { "Output directory identity not bound" });
                     bind = ui.button("Bind intended output directory").on_hover_text("Only after verifying that this is the intended disk or share. Rebinding after a remount is an explicit decision. Save a new configuration to persist.").clicked();
@@ -3942,8 +4383,13 @@ impl App {
                     ui.horizontal(|ui| { ui.label("Stable Nominal/Fair recovery");ui.add(egui::DragValue::new(&mut p.recovery_seconds).range(10..=300).suffix(" s")); });
                     if let Err(e)=p.validate(){ui.label(e.to_string());}
                 },
-                _ => application_fields(ui, &mut self.config),
+                _ => {
+                    if application_fields(ui, &mut self.config) {
+                        pick = Some(FolderTarget::MountedSource);
+                    }
+                }
             }
+            if !self.location_status.is_empty() { ui.label(&self.location_status); }
             ui.separator();
             ui.label(format!("Configuration: {}", self.config_path));
             field(
@@ -3968,6 +4414,8 @@ impl App {
         self.invalidate_after_config_edit(old);
         if bind {
             self.start(Job::BindStorage);
+        } else if let Some(target) = pick {
+            self.choose_folder(target);
         }
     }
 
@@ -4047,7 +4495,7 @@ impl App {
         }
     }
 }
-fn application_fields(ui: &mut egui::Ui, c: &mut Config) {
+fn application_fields(ui: &mut egui::Ui, c: &mut Config) -> bool {
     field(
         ui,
         "WebDAV folder URL",
@@ -4081,6 +4529,7 @@ fn application_fields(ui: &mut egui::Ui, c: &mut Config) {
         "Only for trusted LAN; HTTP does not encrypt credentials or files.",
     );
     field(ui,"Mounted source root",&mut c.mounted_source,"Optional direct network-mounted folder matching WebDAV root; blank uses retained HTTP download cache.");
+    let choose = ui.button("Choose source folder…").clicked();
     toggle(ui, "Discover still images", &mut c.discover_still_images, "Opt in to JPEG, PNG, HEIC/HEIF, TIFF and WebP discovery; rescan to update the library. Animated and multi-image files are rejected by the worker.");
     toggle(ui,"Direct WebDAV range streaming",&mut c.direct_stream,"Experimental; requires strong ETag, byte ranges and exact Content-Length. Blank mount required. No fallback.");
     field(ui, "FFmpeg", &mut c.ffmpeg, "Executable path or PATH name.");
@@ -4109,14 +4558,16 @@ fn application_fields(ui: &mut egui::Ui, c: &mut Config) {
         "Bundled 2-second silent WAV.",
     );
     application_processing_fields(ui, c);
+    choose
 }
-fn storage_fields(ui: &mut egui::Ui, c: &mut Config) {
+fn storage_fields(ui: &mut egui::Ui, c: &mut Config) -> bool {
     field(
         ui,
         "Output root",
         &mut c.output,
         "Existing separate absolute folder; local disk or mounted SMB share.",
     );
+    let choose = ui.button("Choose output folder…").clicked();
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(&mut c.output_require_smb, false, "Local / other storage");
         ui.selectable_value(&mut c.output_require_smb, true, "Require SMB share");
@@ -4144,6 +4595,7 @@ fn storage_fields(ui: &mut egui::Ui, c: &mut Config) {
         "Per-file logical limit for Rust writers and supervised media tools. Zero disables this cap.");
     number(ui, "Maximum job writes MiB", &mut c.max_job_mib,
         "Cumulative allowance for guarded writes and full child output ceilings, including failed attempts. Requires a positive artifact cap. Zero disables the job allowance. Resume starts a new allowance.");
+    choose
 }
 fn application_processing_fields(ui: &mut egui::Ui, c: &mut Config) {
     toggle(
@@ -4254,8 +4706,67 @@ fn bundle_resources(executable: Option<&Path>) -> Option<PathBuf> {
         .then(|| contents.join("Resources"))
 }
 
+/// Runs on a background thread: the system dialog may stay open indefinitely.
+fn pick_folder(prompt: &str, initial: &str) -> Result<Option<String>> {
+    let initial = if Path::new(initial).is_absolute() && Path::new(initial).is_dir() {
+        initial
+    } else {
+        ""
+    };
+    let script = r#"on run argv
+        try
+            if item 2 of argv is "" then
+                set picked to choose folder with prompt (item 1 of argv)
+            else
+                set picked to choose folder with prompt (item 1 of argv) default location (POSIX file (item 2 of argv) as alias)
+            end if
+            return POSIX path of picked
+        on error number -128
+            return ""
+        end try
+    end run"#;
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", script, prompt, initial])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "Folder chooser: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    let folder = stdout.strip_suffix('\n').unwrap_or(&stdout);
+    if folder.is_empty() {
+        return Ok(None);
+    }
+    let path = Path::new(folder);
+    ensure!(
+        path.is_absolute() && path.is_dir(),
+        "Choose an existing folder"
+    );
+    Ok(Some(
+        path.canonicalize()?
+            .to_str()
+            .context("Folder path is not UTF-8")?
+            .to_owned(),
+    ))
+}
+
 fn open_output(path: &Path) -> Result<()> {
+    ensure!(path.is_absolute(), "Folder path must be absolute");
     let mut child = std::process::Command::new("/usr/bin/open")
+        .args(["-a", "Finder"])
+        .arg(path)
+        .spawn()?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn reveal_original(path: &Path) -> Result<()> {
+    ensure!(path.is_absolute(), "Original path must be absolute");
+    let mut child = std::process::Command::new("/usr/bin/open")
+        .args(["-R"])
         .arg(path)
         .spawn()?;
     thread::spawn(move || {
@@ -4413,6 +4924,157 @@ mod ui_tests {
     use super::*;
 
     #[test]
+    fn folder_selection_invalidates_readiness_and_preserves_storage_binding_rules() {
+        let mut config = Config::default();
+        config.output = "/Volumes/Old/Output".into();
+        config.output_require_smb = true;
+        config.output_identity = Some(safety::OutputIdentity {
+            canonical_path: PathBuf::from(&config.output),
+            device: "1".into(),
+            inode: "2".into(),
+        });
+        config.direct_stream = true;
+        let mut app = App::empty(config, "config.toml".into(), "Fixture".into());
+        app.ready = true;
+        app.apply_folder(FolderTarget::MountedSource, "/Volumes/Originals".into());
+        assert_eq!(app.config.mounted_source, "/Volumes/Originals");
+        assert!(!app.config.direct_stream);
+        assert!(!app.ready);
+        assert!(app.config.output_identity.is_some());
+        app.apply_folder(FolderTarget::Output, "/Volumes/New Drive/Results".into());
+        assert_eq!(app.config.output, "/Volumes/New Drive/Results");
+        assert!(app.config.output_identity.is_none());
+        assert!(app.config.output_require_smb);
+        assert!(!app.ready);
+    }
+
+    #[test]
+    fn library_shows_locations_selects_filename_and_reports_saved_stages() {
+        use egui::accesskit::{Action, ActionRequest};
+        let config = Config {
+            source: "https://example.invalid/originals/".into(),
+            mounted_source: "/Volumes/Originals".into(),
+            output: "/Volumes/Results".into(),
+            ..Config::default()
+        };
+        let mut app = App::empty(config, "config.toml".into(), "Fixture".into());
+        app.folder_scope = Some("Camera Roll/2025".into());
+        let row = Row {
+            media: Media {
+                kind: webdav::MediaKind::Video,
+                url: "https://example.invalid/originals/Camera%20Roll/2025/clip.mp4".into(),
+                relative: "Camera Roll/2025/clip.mp4".into(),
+                etag: String::new(),
+                modified: String::new(),
+                bytes: Some(1234),
+                key: "fixture".into(),
+                revision: "revision".into(),
+                reliable: false,
+            },
+            compatible: [true, false, false, false, false],
+            stage_paths: [
+                Some(PathBuf::from("/Volumes/Results/audio/run")),
+                None,
+                None,
+                None,
+                None,
+            ],
+            date: None,
+            audio: true,
+            transcript: false,
+            tags: false,
+            category: None,
+            vision_frames: None,
+            ocr_samples: None,
+            legacy_ocr_samples: None,
+            tag_names: vec![],
+            review: false,
+            approval: None,
+            duration: None,
+            audio_duration: None,
+            video_duration: None,
+            storage_probe: None,
+            no_audio: false,
+        };
+        assert_eq!(row.stage_status(0), "Done");
+        assert_eq!(row.stage_status(1), "Pending");
+        let mut other = row.clone();
+        other.media.key = "other".into();
+        other.media.relative = "Camera Roll/20250/other.mp4".into();
+        app.rows = vec![row, other];
+        app.selected.insert("other".into());
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440., 1000.),
+            )),
+            ..Default::default()
+        };
+        let render = |ctx: &egui::Context, app: &mut App| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| app.show_library(ui, false));
+            });
+        };
+        let frame = ctx.run(input(), |ctx| render(ctx, &mut app));
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        for label in [
+            "Choose source folder…",
+            "Choose output folder…",
+            "Open output folder",
+            "clip.mp4",
+        ] {
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(label)
+                        && node.supports_action(Action::Click)),
+                "Missing {label}"
+            );
+        }
+        assert!(!tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("other.mp4")));
+        let id = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label() == Some("clip.mp4") && node.supports_action(Action::Click)
+            })
+            .unwrap()
+            .0;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target: id,
+                    data: None,
+                })],
+                ..input()
+            },
+            |ctx| render(ctx, &mut app),
+        );
+        assert_eq!(app.selected, HashSet::from(["fixture".to_owned()]));
+        let frame = ctx.run(input(), |ctx| render(ctx, &mut app));
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        for label in [
+            "Copy original URL",
+            "Reveal original in Finder",
+            "Open WAV folder",
+        ] {
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(label)
+                        && node.supports_action(Action::Click)),
+                "Missing {label}"
+            );
+        }
+    }
+
+    #[test]
     fn storage_estimate_accepts_one_thousand_selected_videos() {
         let mut app = App::empty(Config::default(), "config.toml".into(), "Fixture".into());
         app.ready = true;
@@ -4432,6 +5094,7 @@ mod ui_tests {
                     reliable: false,
                 },
                 compatible: [false; 5],
+                stage_paths: std::array::from_fn(|_| None),
                 date: None,
                 audio: false,
                 transcript: false,
@@ -4498,6 +5161,7 @@ mod ui_tests {
             app.rows.push(Row {
                 media,
                 compatible: [false; 5],
+                stage_paths: std::array::from_fn(|_| None),
                 date: None,
                 audio: false,
                 transcript: false,
@@ -4735,7 +5399,7 @@ mod ui_tests {
 
 impl App {
     fn start_evidence(&mut self) {
-        if self.rx.is_some() {
+        if self.rx.is_some() || self.folder_picker.is_some() {
             return;
         }
         let config = self.config.clone();

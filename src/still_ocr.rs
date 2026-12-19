@@ -138,37 +138,7 @@ pub fn analyze(
     force: bool,
     mut progress: impl FnMut(f32, &str),
 ) -> Result<Saved> {
-    ensure!(m.is_still() && !c.direct_stream, "Still OCR requires mounted originals or explicit caching; no implicit direct-stream download");
-    ensure!(
-        m.bytes
-            .is_none_or(|n| n > 0 && n <= webdav::MAX_STILL_BYTES),
-        "Still image exceeds supported byte bound"
-    );
-    safety::free(root, c.min_free_gib, 0)?;
-    dav.verify(m, cancel)?;
-    let input = if c.mounted_source.is_empty() {
-        webdav::cached_input(c, root, dav, m, cancel, |n| {
-            progress(n * 0.2, "Caching image")
-        })?
-    } else {
-        let p = webdav::mounted(c, m)?;
-        ensure!(!p.starts_with(root), "Input overlaps output root");
-        p
-    };
-    let len = std::fs::metadata(&input)?.len();
-    ensure!(
-        len > 0 && len <= webdav::MAX_STILL_BYTES,
-        "Still image exceeds supported byte bound"
-    );
-    let hash = safety::hash_file(&input, cancel)?;
-    if !c.mounted_source.is_empty() {
-        let (_, expected) =
-            dav.original_hashes(m, cancel, |n| progress(n * 0.2, "Verifying mounted image"))?;
-        ensure!(
-            expected == hash,
-            "Mounted image differs from WebDAV original"
-        );
-    }
+    let (input, hash, len) = webdav::verified_still_input(c, root, dav, m, cancel, &mut progress)?;
     let profile = Profile::read(c, cancel)?;
     let fingerprint = profile.fingerprint(c, m, &hash)?;
     if !force {

@@ -108,3 +108,27 @@ For a focused code change, run the relevant named tests first. For classifier ch
 ## Additional pilot OCR failure — 2026-12-16
 
 User terminal run on two additional clips failed OCR on both: native `unsupportedVideo`, raw `unknownError`. Audio, transcript, vision and classification artifacts validated; both categories Unknown. See [detailed output](PILOT_VALIDATION.md#two-additional-clips-user-terminal-output-2026-12-16). Next: reproduce on approved clips, isolate native decoder versus Vision recognition failure, verify OCR text and timestamps before full-library use.
+
+## Still-image screenshot detection — 2026-12-17
+
+Implemented the independent still-image Classify stage. Source: `webdav.rs` (verified input and StillMetadata), `native/diagnostics.swift` (ImageIO metadata), `vision.rs` (exact dimensions and capture evidence), `classification.rs` (secondary tags), `pipeline.rs` (immutable classification and reuse), `main.rs` (stage and library routing), `index.rs` (image tags), `reuse_preview.rs`, `inventory.rs`, and `storage_plan.rs` (preview and budgeting). Existing OCR can remain untouched by selecting Classify alone. The native helper must be rebuilt with the app. See [specification](VIDEO_IMAGE_OCR_AND_TAGGING.md#standalone-screenshot-dimension-rule--2026-12-17). Prior real-video OCR failures remain open. Next: approved real images and installed UI verification; do not start a full-library run.
+
+Verification: format, locked check and Clippy passed (warnings). Full Rust suite 119 passed, 0 failed, 15 ignored. Separately ran the native screenshot metadata regression, 1 passed, 133 filtered, 0.73 s. The synthetic test preserved old OCR, reused metadata artifacts and found exactly two matching tags. See [test results](../TEST_RESULTS.txt). Production app installation and real-library accuracy remain unverified.
+
+## Library and processing performance — 2026-12-17
+
+Buffered descriptor-safe JSON parsing in `src/safety.rs`, hash-map discovery comparisons in `src/index.rs`, and per-row sharing of validated stage artifacts in `src/main.rs` and `src/reuse_preview.rs` remove repeated disk reads and manifest validation. `src/webdav.rs` returns a verified cache path and SHA-256 together, removing one full-file read from cache-backed audio extraction, selected-frame analysis, video OCR, still-image classification/OCR and cache-backed preview. Source revision checks, cache receipt verification, actual execution checks and post-processing source verification remain in place.
+
+Paired synthetic benchmark, 6,269 records and 2,162,807 bytes, median of three debug runs: unbuffered JSON parsing 817.358 ms versus buffered 76.760 ms (10.65×); SQLite discovery comparison 79.357 ms versus hash maps 7.836 ms (10.13×). Same decoded records and change counts. Timings cover those two operations, not an entire library refresh or inference job. No live library processing.
+
+Validation: locked check, formatting and Clippy passed (warnings); 121 Rust tests passed, 0 failed, 16 ignored. Separately ran the paired benchmark and native screenshot integration, both passed. Cache corruption regression proves same-length damage is rejected and a fresh immutable cache is created. See [TEST_RESULTS.txt](../TEST_RESULTS.txt). Real-video OCR failures, representative overnight timing, physical-device safety and installed app acceptance remain open.
+
+## Installed development release — 2026-12-19
+
+Production build succeeded using `bash scripts/build-prod.sh`. The latest ARM64 Rust executable and native diagnostics helper were copied to `/Applications/Media Label.app`. Both matched the production bundle byte-for-byte, and strict deep signature verification passed. Previous bundle preserved in `target/installed-backups/release-20261219.t0VBty/Media Label.app`. Finder launch succeeded and the running process was verified at the installed executable path. Existing user configuration and output data are outside the bundle. The installed build includes screenshot metadata detection and the measured library/cache optimizations. Remaining real-video OCR and full-library acceptance gates are still open. The Whisper worker linked against installed ggml libraries built for a newer macOS deployment version, so compatibility with older systems remains unverified.
+
+## Library location and completion controls — 2026-12-19
+
+Updated `src/main.rs`: visible source/output locations, asynchronous macOS folder picker, folder-prefix filtering, filename selection, per-stage validated paths and clear completion states. Existing binding, diagnostic, explicit save and read-only protections remain. Source and output choices are configuration edits only; the app clears stale rows and readiness after a changed path. Finder reveals or opens locations on explicit user action. Native folder dialog acceptance remains a manual installed-app check.
+
+Verification: seven egui accessibility/render/selection tests passed, including folder selection, output binding invalidation, component-prefix selection and actual saved folders. Final Rust suite 123 passed, 0 failed, 16 ignored. Format, locked check and Clippy passed (warnings). Exact folder picker AppleScript compiled with macOS Standard Additions. Production ARM64 bundle rebuilt, installed and launched at /Applications/Media Label.app; strict signature and executable/helper byte comparisons passed. Previous bundle preserved at target/installed-backups/library-20261219.XDRaIe/Media Label.app. User interaction with the native folder dialog remains unverified.

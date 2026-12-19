@@ -866,21 +866,19 @@ pub fn analyze(
             "Direct OCR requires a strong source ETag and known size"
         );
     }
-    let input = if c.direct_stream {
-        None
+    let (input, hash) = if c.direct_stream {
+        (None, None)
     } else if c.mounted_source.is_empty() {
-        Some(webdav::cached_input(c, root, dav, media, cancel, |n| {
+        let (path, hash) = webdav::cached_input(c, root, dav, media, cancel, |n| {
             progress(n * 0.15, "Downloading video")
-        })?)
+        })?;
+        (Some(path), Some(hash))
     } else {
-        let p = webdav::mounted(c, media)?;
-        ensure!(!p.starts_with(root), "Input overlaps output root");
-        Some(p)
+        let path = webdav::mounted(c, media)?;
+        ensure!(!path.starts_with(root), "Input overlaps output root");
+        let hash = safety::hash_file(&path, cancel)?;
+        (Some(path), Some(hash))
     };
-    let hash = input
-        .as_ref()
-        .map(|p| safety::hash_file(p, cancel))
-        .transpose()?;
     if !c.mounted_source.is_empty() {
         let (_, expected) =
             dav.original_hashes(media, cancel, |n| progress(n * 0.15, "Verifying mount"))?;

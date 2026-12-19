@@ -53,6 +53,28 @@ impl Media {
     }
 }
 pub const MAX_STILL_BYTES: u64 = 128 * 1024 * 1024;
+/// Pixel dimensions and capture evidence read from a verified original.
+/// Standard WebDAV listings do not expose image dimensions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StillMetadata {
+    pub width: u32,
+    pub height: u32,
+    pub camera_metadata: bool,
+    pub screenshot_metadata: bool,
+}
+impl StillMetadata {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=16_384).contains(&self.width)
+                && (1..=16_384).contains(&self.height)
+                && u64::from(self.width) * u64::from(self.height) * 4 <= MAX_STILL_BYTES,
+            "Unsupported still-image dimensions"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
     url: Url,
@@ -614,12 +636,13 @@ struct CacheReceipt {
     sha256: String,
 }
 /// Read-only cache lookup shared by the preview and real media preparation.
+/// Return the verified digest with the path so callers need not read the file again.
 /// Never creates a directory or contacts PhotoPrism.
 pub(crate) fn existing_cached_input(
     root: &Path,
     m: &Media,
     cancel: &AtomicBool,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<(PathBuf, String)>> {
     safety::validate_media(m)?;
     if !m.reliable {
         return Ok(None);
@@ -648,7 +671,7 @@ pub(crate) fn existing_cached_input(
                 && m.bytes.is_none_or(|n| n == meta.len())
         }) && safety::hash_artifact(&input, cancel).is_ok_and(|h| h == receipt.sha256)
         {
-            return Ok(Some(input));
+            return Ok(Some((input, receipt.sha256)));
         }
         safety::check_cancel(cancel)?;
     }
@@ -661,7 +684,7 @@ pub fn cached_input(
     m: &Media,
     cancel: &AtomicBool,
     progress: impl FnMut(f32),
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, String)> {
     if let Some(input) = existing_cached_input(root, m, cancel)? {
         dav.verify(m, cancel)?;
         return Ok(input);
@@ -670,17 +693,17 @@ pub fn cached_input(
     let p = path.join(m.cache_filename());
     dav.download(m, &p, root, c.min_free_gib, cancel, progress)?;
     dav.verify(m, cancel)?;
-    let sha256 = safety::hash_file(&p, cancel)?;
+    let sha256 = safety::hash_artifact(&p, cancel)?;
     safety::check_cancel(cancel)?;
     safety::json_new(
         &path.join("receipt.json"),
         &CacheReceipt {
             key: m.key.clone(),
             revision: m.revision.clone(),
-            sha256,
+            sha256: sha256.clone(),
         },
     )?;
-    Ok(p)
+    Ok((p, sha256))
 }
 impl Dav {
     pub(crate) fn original_hashes(
@@ -789,4 +812,50 @@ impl Dav {
         );
         Ok(r)
     }
+}
+
+/// Verify the source identity before reading any image metadata or pixels.
+pub fn verified_still_input(
+    c: &Config,
+    root: &Path,
+    dav: &Dav,
+    m: &Media,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(f32, &str),
+) -> Result<(PathBuf, String, u64)> {
+    ensure!(m.is_still() && !c.direct_stream, "Still-image processing requires mounted originals or explicit caching; no implicit direct-stream download");
+    ensure!(
+        m.bytes.is_none_or(|n| n > 0 && n <= MAX_STILL_BYTES),
+        "Still image exceeds supported byte bound"
+    );
+    safety::free(root, c.min_free_gib, 0)?;
+    dav.verify(m, cancel)?;
+    let (input, cached_hash) = if c.mounted_source.is_empty() {
+        let (path, hash) = cached_input(c, root, dav, m, cancel, |n| {
+            progress(n * 0.2, "Caching image")
+        })?;
+        (path, Some(hash))
+    } else {
+        let p = mounted(c, m)?;
+        ensure!(!p.starts_with(root), "Input overlaps output root");
+        (p, None)
+    };
+    let len = std::fs::metadata(&input)?.len();
+    ensure!(
+        len > 0 && len <= MAX_STILL_BYTES,
+        "Still image exceeds supported byte bound"
+    );
+    let hash = match cached_hash {
+        Some(hash) => hash,
+        None => safety::hash_file(&input, cancel)?,
+    };
+    if !c.mounted_source.is_empty() {
+        let (_, expected) =
+            dav.original_hashes(m, cancel, |n| progress(n * 0.2, "Verifying mounted image"))?;
+        ensure!(
+            expected == hash,
+            "Mounted image differs from WebDAV original"
+        );
+    }
+    Ok((input, hash, len))
 }

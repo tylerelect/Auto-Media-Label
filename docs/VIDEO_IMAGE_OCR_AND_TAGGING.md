@@ -139,3 +139,11 @@ Developer navigation: [Session instructions](../AGENTS.md) · [Current work queu
 ## OCR pilot follow-up (2026-12-16)
 
 Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other stage artifacts validated; categories remained Unknown. See [detailed pilot output](PILOT_VALIDATION.md). Real-video OCR acceptance remains open.
+
+## Standalone screenshot dimension rule — 2026-12-17
+
+With still-image discovery enabled, Classify reads metadata from the verified mounted or cached original through the native ImageIO helper. Standard WebDAV listings do not supply pixel dimensions and scanning still does not download images simply to obtain them. The immutable classification report records actual width and height, screenshot/camera metadata flags, source SHA-256 and evidence-backed tags. PNG, JPEG, HEIC/HEIF, TIFF and WebP use the existing single-image format, byte and pixel bounds.
+
+Exactly 1206 × 2622 or 2622 × 1206 pixels is strong screenshot evidence. Explicit screenshot metadata can also support other dimensions. Camera make/model, exposure time or focal length are contradictory evidence and suppress the screenshot proposal. The rule runs without OCR, Qwen, Whisper or SoundAnalysis. Still images already supported OCR; there was no separate standalone screenshot visual classifier. Existing video classification and visual heuristics remain independent.
+
+Classify generates `media-form:still-image` and, when supported, the secondary `screenshot` tag. The topic stays Unknown. These are provisional proposals, not proof of screenshot provenance or approval to change PhotoPrism. Select Classify alone to backfill existing stills without repeating completed OCR. Compatible metadata runs are reused; forcing a run creates a separate immutable version. In Library filter Tag contains `screenshot`, or search Text & timeline → Image tags. In Video/Image OCR enable provisional tags and filter by `screenshot`. Manual still-image tag review is still open.

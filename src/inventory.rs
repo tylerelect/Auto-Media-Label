@@ -47,6 +47,14 @@ pub fn outputs_for(
                 file("image.csv", "Searchable text and confidence."),
                 file("manifest.json", "Immutable validated result receipt."),
             ]
+        } else if stage == Stage::Classification {
+            vec![
+                file(
+                    "classification.json",
+                    "Image dimensions, screenshot evidence and proposed tags.",
+                ),
+                file("manifest.json", "Immutable validated result receipt."),
+            ]
         } else {
             vec![]
         };

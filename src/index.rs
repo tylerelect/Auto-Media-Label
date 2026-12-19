@@ -60,22 +60,30 @@ pub fn load_scan(root: &Path, source: &str) -> Result<Vec<Media>> {
     Ok(vec![])
 }
 pub fn changes(old: &[Media], new: &[Media]) -> Result<(usize, usize, usize, usize)> {
-    let db = Connection::open_in_memory()?;
-    db.execute_batch("CREATE TABLE old(key TEXT PRIMARY KEY, revision TEXT); CREATE TABLE new(key TEXT PRIMARY KEY, revision TEXT);")?;
-    for m in old {
-        db.execute("INSERT INTO old VALUES (?1,?2)", params![m.key, m.revision])?;
+    // Only key equality and revision equality are needed. Avoid creating and
+    // populating two SQLite tables on every library scan or snapshot load.
+    fn revisions(media: &[Media]) -> Result<std::collections::HashMap<&str, &str>> {
+        let mut result = std::collections::HashMap::with_capacity(media.len());
+        for m in media {
+            ensure!(
+                result.insert(m.key.as_str(), m.revision.as_str()).is_none(),
+                "Duplicate media key in discovery snapshot"
+            );
+        }
+        Ok(result)
     }
-    for m in new {
-        db.execute("INSERT INTO new VALUES (?1,?2)", params![m.key, m.revision])?;
+    let old = revisions(old)?;
+    let new = revisions(new)?;
+    let (mut added, mut modified, mut unchanged) = (0, 0, 0);
+    for (key, revision) in &new {
+        match old.get(key) {
+            None => added += 1,
+            Some(previous) if previous == revision => unchanged += 1,
+            Some(_) => modified += 1,
+        }
     }
-    let q =
-        |s: &str| -> Result<usize> { Ok(db.query_row(s, [], |r| r.get::<_, i64>(0))? as usize) };
-    Ok((
-        q("SELECT count(*) FROM new LEFT JOIN old USING(key) WHERE old.key IS NULL")?,
-        q("SELECT count(*) FROM new JOIN old USING(key) WHERE new.revision != old.revision")?,
-        q("SELECT count(*) FROM new JOIN old USING(key) WHERE new.revision = old.revision")?,
-        q("SELECT count(*) FROM old LEFT JOIN new USING(key) WHERE new.key IS NULL")?,
-    ))
+    let removed = old.keys().filter(|key| !new.contains_key(*key)).count();
+    Ok((added, modified, unchanged, removed))
 }
 
 // Derived immutable content index. The original artifact manifests remain authoritative.
@@ -96,14 +104,16 @@ pub enum Scope {
     Speech,
     Sound,
     Filename,
+    Tags,
 }
 impl Scope {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::All,
         Self::Ocr,
         Self::Speech,
         Self::Sound,
         Self::Filename,
+        Self::Tags,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -112,6 +122,7 @@ impl Scope {
             Self::Speech => "Speech — Whisper",
             Self::Sound => "Sound — SoundAnalysis",
             Self::Filename => "Filename",
+            Self::Tags => "Image tags",
         }
     }
     fn key(self) -> &'static str {
@@ -121,6 +132,7 @@ impl Scope {
             Self::Speech => "speech",
             Self::Sound => "sound",
             Self::Filename => "filename",
+            Self::Tags => "tag",
         }
     }
 }
@@ -146,6 +158,7 @@ impl Evidence {
             "ocr_legacy" => "On-screen text — legacy Apple Vision",
             "speech" => Scope::Speech.label(),
             "sound" => Scope::Sound.label(),
+            "tag" => Scope::Tags.label(),
             _ => Scope::Filename.label(),
         }
     }
@@ -162,6 +175,7 @@ struct Inputs<'a> {
     speech: Option<Saved>,
     sound: Option<Saved>,
     audio: Option<Saved>,
+    still_classification: Option<Saved>,
 }
 
 /// WAV has no original container clock. Estimate its origin from the first
@@ -193,6 +207,14 @@ fn inputs<'a>(root: &Path, m: &'a Media, cancel: &AtomicBool) -> Result<Inputs<'
             speech: None,
             sound: None,
             audio: None,
+            still_classification: pipeline::latest(
+                root,
+                m,
+                Stage::Classification,
+                None,
+                None,
+                cancel,
+            )?,
         });
     }
     let legacy_ocr = if ocr.is_none() {
@@ -224,6 +246,7 @@ fn inputs<'a>(root: &Path, m: &'a Media, cancel: &AtomicBool) -> Result<Inputs<'
         speech,
         sound,
         audio,
+        still_classification: None,
     })
 }
 /// Rebuild or reopen a derived index keyed by the current validated evidence lineage.
@@ -241,19 +264,25 @@ fn content_db(
     }
     let fingerprint = safety::hash_bytes(&serde_json::to_vec(&(
         if media.iter().any(Media::is_still) {
-            "content-index-v5-images"
+            "content-index-v6-image-tags"
         } else {
             "content-index-v4"
         },
         sources
             .iter()
             .map(|i| {
+                let mut artifacts = [&i.ocr, &i.legacy_ocr, &i.speech, &i.sound, &i.audio].to_vec();
+                if i.media.is_still() {
+                    artifacts.push(&i.still_classification);
+                }
                 (
                     &i.media.key,
                     &i.media.revision,
                     &i.media.relative,
-                    [&i.ocr, &i.legacy_ocr, &i.speech, &i.sound, &i.audio]
-                        .map(|v| v.as_ref().map(|s| (&s.artifact.id, &s.artifact.files))),
+                    artifacts
+                        .into_iter()
+                        .map(|v| v.as_ref().map(|s| (&s.artifact.id, &s.artifact.files)))
+                        .collect::<Vec<_>>(),
                 )
             })
             .collect::<Vec<_>>(),
@@ -330,7 +359,7 @@ fn content_db(
                         None => (0, "audio_relative"),
                     },
                     "ocr" | "ocr_alt" => (0, "video_sample"),
-                    "ocr_image" | "ocr_image_alt" => (0, "image"),
+                    "ocr_image" | "ocr_image_alt" | "tag" => (0, "image"),
                     "ocr_legacy" => (0, "legacy_sample"),
                     _ => (0, "none"),
                 };
@@ -353,6 +382,13 @@ fn content_db(
                 Ok(())
             };
             add("filename", 0, 0, None, &i.media.relative)?;
+            if let Some(s) = &i.still_classification {
+                if let Some(tags) = s.artifact.detail["tags"].as_array() {
+                    for tag in tags.iter().filter_map(|tag| tag.as_str()) {
+                        add("tag", 0, 0, None, tag)?;
+                    }
+                }
+            }
             if let Some(s) = &i.ocr {
                 if i.media.is_still() {
                     for line in crate::still_ocr::read(s)?.text {
@@ -490,7 +526,7 @@ pub fn search_evidence(
     let key = key.unwrap_or("");
     let scope = scope.key();
     let anchor = anchor.unwrap_or(0);
-    let filter="WHERE (?1='' OR source=?1 OR (?1='ocr' AND source IN ('ocr_alt','ocr_legacy','ocr_image','ocr_image_alt'))) AND instr(folded,?2)>0 AND (?3='' OR (key=?3 AND source!='filename')) AND (end>=?4 OR requested_end>=?4 OR time_basis='audio_relative') AND (source NOT IN ('ocr_alt','ocr_image_alt') OR ?2!='') AND ((source IN ('ocr','ocr_alt','ocr_legacy','ocr_image','ocr_image_alt') AND ?5) OR (source='speech' AND ?6) OR (source='sound' AND ?7) OR source='filename')";
+    let filter="WHERE (?1='' OR source=?1 OR (?1='ocr' AND source IN ('ocr_alt','ocr_legacy','ocr_image','ocr_image_alt'))) AND instr(folded,?2)>0 AND (?3='' OR (key=?3 AND source!='filename')) AND (end>=?4 OR requested_end>=?4 OR time_basis='audio_relative') AND (source NOT IN ('ocr_alt','ocr_image_alt') OR ?2!='') AND ((source IN ('ocr','ocr_alt','ocr_legacy','ocr_image','ocr_image_alt') AND ?5) OR (source='speech' AND ?6) OR (source='sound' AND ?7) OR source IN ('filename','tag'))";
     // SQLite instr treats an empty needle as a match; underscores and percent are literal.
     let count: u64 = db.query_row(
         &format!("SELECT count(*) FROM evidence {filter}"),

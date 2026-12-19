@@ -304,8 +304,10 @@ fn stalled_download_cancels_without_publishing_cache_receipt() {
     assert!(crate::webdav::existing_cached_input(&root, &media, &cancel)
         .unwrap()
         .is_none());
-    let fresh = crate::webdav::cached_input(&c, &root, &dav, &media, &cancel, |_| {}).unwrap();
+    let (fresh, hash) =
+        crate::webdav::cached_input(&c, &root, &dav, &media, &cancel, |_| {}).unwrap();
     assert_eq!(fs::read(fresh).unwrap(), b"synthetic source bytes");
+    assert_eq!(hash, safety::hash_bytes(b"synthetic source bytes"));
 }
 
 #[test]
@@ -355,17 +357,22 @@ fn real_pilot_labels_use_fresh_stage_artifacts() -> anyhow::Result<()> {
         PathBuf::from(std::env::var_os("ORGANIZER_PILOT_INPUT").context(
             "Set ORGANIZER_PILOT_INPUT to a directory of explicitly approved test clips",
         )?);
-    let requested = std::env::var("ORGANIZER_PILOT_FILES")
-        .ok()
-        .map(|files| {
-            files.split(',').map(str::trim).map(str::to_owned)
-                .collect::<std::collections::BTreeSet<_>>()
-        });
+    let requested = std::env::var("ORGANIZER_PILOT_FILES").ok().map(|files| {
+        files
+            .split(',')
+            .map(str::trim)
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+    });
     if let Some(files) = &requested {
         for name in files {
             ensure!(
-                std::path::Path::new(name).file_name().and_then(|s| s.to_str()) == Some(name.as_str())
-                    && fs::symlink_metadata(source.join(name)).is_ok_and(|m| m.file_type().is_file()),
+                std::path::Path::new(name)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    == Some(name.as_str())
+                    && fs::symlink_metadata(source.join(name))
+                        .is_ok_and(|m| m.file_type().is_file()),
                 "Requested pilot file is missing or is not a regular file: {name}"
             );
         }
@@ -398,7 +405,10 @@ fn real_pilot_labels_use_fresh_stage_artifacts() -> anyhow::Result<()> {
     for clip in clips {
         let path = clip.path();
         if requested.as_ref().is_some_and(|files| {
-            !clip.file_name().to_str().is_some_and(|name| files.contains(name))
+            !clip
+                .file_name()
+                .to_str()
+                .is_some_and(|name| files.contains(name))
         }) {
             continue;
         }
@@ -476,7 +486,10 @@ fn real_pilot_labels_use_fresh_stage_artifacts() -> anyhow::Result<()> {
             let saved = pipeline::classify(&c, &out, &media, false, &cancel, |_, _| {})?;
             validate(&saved)?;
             let report: Value = safety::read_json(&saved.path.join("classification.json"))?;
-            println!("{name:?}: category={} tags={}", report["primary_category"], report["tags"]);
+            println!(
+                "{name:?}: category={} tags={}",
+                report["primary_category"], report["tags"]
+            );
             ensure!(
                 report["audio_engine"] == "complete",
                 "Apple SoundAnalysis produced no windows"
@@ -494,7 +507,10 @@ fn real_pilot_labels_use_fresh_stage_artifacts() -> anyhow::Result<()> {
     }
     ensure!(count > 0, "No supported clips were tested");
     if let Some(files) = requested {
-        ensure!(count == files.len(), "Some requested files have unsupported formats");
+        ensure!(
+            count == files.len(),
+            "Some requested files have unsupported formats"
+        );
     }
     ensure!(model_runs > 0, "Qwen did not run on any clip");
     ensure!(
@@ -2449,4 +2465,296 @@ fn revision_scoped_ocr_intervals_and_preflight_receipts() {
         .contains("ocr_interval_overrides"));
     drop(batch);
     assert!(crate::queue::Batch::resume(&root, &c, &[media]).is_ok());
+}
+
+#[test]
+fn test_screenshot_dimension_detection() {
+    use crate::{classification, vision, webdav::StillMetadata};
+    for (width, height, expected) in [
+        (1206, 2622, true),
+        (2622, 1206, true),
+        (1205, 2622, false),
+        (1206, 2621, false),
+        (1920, 1080, false),
+        (2622, 2622, false),
+    ] {
+        let mut metadata = StillMetadata {
+            width,
+            height,
+            camera_metadata: false,
+            screenshot_metadata: false,
+        };
+        assert_eq!(vision::is_screenshot_dimensions(width, height), expected);
+        assert_eq!(vision::detect_screenshot(&metadata).is_some(), expected);
+        assert_eq!(
+            classification::still_tags(&metadata)
+                .iter()
+                .any(|tag| tag.label == classification::SCREENSHOT),
+            expected
+        );
+        metadata.camera_metadata = true;
+        assert!(vision::detect_screenshot(&metadata).is_none());
+        metadata.screenshot_metadata = true;
+        assert!(vision::detect_screenshot(&metadata).is_none());
+        metadata.camera_metadata = false;
+        assert!(vision::detect_screenshot(&metadata).is_some());
+    }
+}
+
+#[test]
+#[ignore = "requires built native ImageIO helper and mock DAV loopback"]
+fn real_still_screenshot_metadata_reuse_and_search() {
+    use crate::{index, pipeline::Stage};
+    use image::ImageEncoder;
+    let root = output();
+    let cancel = AtomicBool::new(false);
+    let config = Config {
+        output: root.to_str().unwrap().into(),
+        native_helper: std::env::var("ORGANIZER_NATIVE_HELPER").expect("Set native helper"),
+        min_free_gib: 0,
+        discover_still_images: true,
+        ..Config::default()
+    };
+    let mut media = Vec::new();
+    for (width, height, expected) in [(1206, 2622, true), (2622, 1206, true), (1205, 2622, false)] {
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(
+                &vec![128; (width * height) as usize],
+                width,
+                height,
+                image::ExtendedColorType::L8,
+            )
+            .unwrap();
+        let server = Server::serve(png.clone(), "", format!("{width}x{height}.png"));
+        let dav = server.dav();
+        let m = dav.scan_media(true, &cancel, |_| {}).unwrap().remove(0);
+        assert!(m.is_still());
+
+        // Simulate a legacy validated OCR result. Classification must leave it intact.
+        let ocr = safety::new_media_run(&root, Stage::Ocr.folder(), &m).unwrap();
+        let hash = safety::hash_bytes(&png);
+        safety::json_new(
+            &ocr.join("image.json"),
+            &serde_json::json!({
+                "source_sha256": hash, "source_bytes": png.len(), "text": []
+            }),
+        )
+        .unwrap();
+        safety::write_new(&ocr.join("ocr.txt"), b"Still image OCR\n").unwrap();
+        safety::write_new(&ocr.join("image.csv"), b"text,confidence\n").unwrap();
+        let old = pipeline::commit(&root, ocr, &m, Stage::Ocr, "legacy-fixture".into(),
+            hash.clone(), 0., crate::still_ocr::FILES,
+            serde_json::json!({"algorithm": crate::still_ocr::VERSION, "source_bytes": png.len(), "line_count": 0}), &cancel).unwrap();
+
+        let saved =
+            pipeline::classify_still(&config, &root, &dav, &m, false, &cancel, |_, _| {}).unwrap();
+        let report: serde_json::Value =
+            safety::read_json(&saved.path.join("classification.json")).unwrap();
+        assert_eq!(report["image_metadata"]["width"], width);
+        assert_eq!(report["image_metadata"]["height"], height);
+        assert_eq!(report["primary_category"], "Unknown");
+        let row = crate::media_row(
+            &config,
+            &root,
+            &m,
+            &crate::reuse_preview::Profiles::default(),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(
+            row.tag_names.iter().any(|tag| tag == "screenshot"),
+            expected
+        );
+        assert!(row.compatible[4]);
+        let reused =
+            pipeline::classify_still(&config, &root, &dav, &m, false, &cancel, |_, _| {}).unwrap();
+        assert_eq!(saved.path, reused.path);
+        assert_eq!(
+            pipeline::latest(&root, &m, Stage::Ocr, None, None, &cancel)
+                .unwrap()
+                .unwrap()
+                .path,
+            old.path
+        );
+        assert_eq!(pipeline::artifacts(&root, &m, Stage::Ocr).unwrap().len(), 1);
+        pipeline::validate_saved(&root, &old, &cancel).unwrap();
+        assert_eq!(
+            safety::hash_artifact(
+                &crate::webdav::existing_cached_input(&root, &m, &cancel)
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                &cancel
+            )
+            .unwrap(),
+            hash
+        );
+        assert!(server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.starts_with("GET ") || request.starts_with("PROPFIND ")));
+        media.push(m);
+    }
+    let (hits, count) = index::search_evidence(
+        &root,
+        &media,
+        index::Scope::Tags,
+        "screenshot",
+        None,
+        None,
+        [true; 3],
+        0,
+        &cancel,
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(count, 2);
+    assert!(hits
+        .iter()
+        .all(|h| h.source == "tag" && h.time_basis == "image" && h.text == "screenshot"));
+}
+
+#[test]
+fn cached_digest_reuse_rejects_same_length_corruption() {
+    let source = b"synthetic original";
+    let server = Server::new(source.to_vec(), "");
+    let dav = server.dav();
+    let cancel = AtomicBool::new(false);
+    let m = dav.scan(&cancel, |_| {}).unwrap().remove(0);
+    let root = output();
+    let config = Config {
+        min_free_gib: 0,
+        ..Config::default()
+    };
+    let first = crate::webdav::cached_input(&config, &root, &dav, &m, &cancel, |_| {}).unwrap();
+    assert_eq!(first.1, safety::hash_bytes(source));
+    let reused = crate::webdav::cached_input(&config, &root, &dav, &m, &cancel, |_| {}).unwrap();
+    assert_eq!(first, reused);
+    assert_eq!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("GET "))
+            .count(),
+        1
+    );
+
+    // Only deliberately damage this disposable cached copy.
+    fs::write(&first.0, vec![b'x'; source.len()]).unwrap();
+    assert!(crate::webdav::existing_cached_input(&root, &m, &cancel)
+        .unwrap()
+        .is_none());
+    let repaired = crate::webdav::cached_input(&config, &root, &dav, &m, &cancel, |_| {}).unwrap();
+    assert_ne!(repaired.0, first.0);
+    assert_eq!(repaired.1, safety::hash_bytes(source));
+    assert_eq!(fs::read(&first.0).unwrap(), vec![b'x'; source.len()]);
+    assert_eq!(fs::read(&repaired.0).unwrap(), source);
+}
+
+#[test]
+fn scan_changes_preserve_counts_and_reject_duplicate_keys() {
+    let root = output();
+    let original = seed_audio(&root);
+    let mut changed = original.clone();
+    changed.revision = safety::hash_bytes(b"new revision");
+    let mut added = original.clone();
+    added.key = safety::hash_bytes(b"second key");
+    assert_eq!(
+        crate::index::changes(&[original.clone()], &[changed, added]).unwrap(),
+        (1, 1, 0, 0)
+    );
+    assert_eq!(
+        crate::index::changes(&[original.clone()], &[]).unwrap(),
+        (0, 0, 0, 1)
+    );
+    assert!(crate::index::changes(&[original.clone(), original.clone()], &[]).is_err());
+    assert!(crate::index::changes(&[], &[original.clone(), original]).is_err());
+}
+
+#[test]
+#[ignore = "paired local performance benchmark on synthetic library records"]
+fn benchmark_library_json_and_diff() {
+    use crate::webdav::{Media, MediaKind};
+    use rusqlite::{params, Connection};
+    fn old_changes(old: &[Media], new: &[Media]) -> (usize, usize, usize, usize) {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE old(key TEXT PRIMARY KEY, revision TEXT); CREATE TABLE new(key TEXT PRIMARY KEY, revision TEXT);").unwrap();
+        for m in old {
+            db.execute("INSERT INTO old VALUES (?1,?2)", params![m.key, m.revision])
+                .unwrap();
+        }
+        for m in new {
+            db.execute("INSERT INTO new VALUES (?1,?2)", params![m.key, m.revision])
+                .unwrap();
+        }
+        let q = |s| db.query_row(s, [], |r| r.get::<_, i64>(0)).unwrap() as usize;
+        (
+            q("SELECT count(*) FROM new LEFT JOIN old USING(key) WHERE old.key IS NULL"),
+            q("SELECT count(*) FROM new JOIN old USING(key) WHERE new.revision != old.revision"),
+            q("SELECT count(*) FROM new JOIN old USING(key) WHERE new.revision = old.revision"),
+            q("SELECT count(*) FROM old LEFT JOIN new USING(key) WHERE new.key IS NULL"),
+        )
+    }
+    let root = output();
+    let old: Vec<_> = (0..6269)
+        .map(|i| {
+            let relative = format!("synthetic/{i:05}.mp4");
+            let url = format!("http://127.0.0.1/dav/{relative}");
+            Media {
+                kind: MediaKind::Video,
+                key: safety::hash_bytes(url.as_bytes()),
+                revision: safety::hash_bytes(b"synthetic revision"),
+                url,
+                relative,
+                etag: "\"v1\"".into(),
+                modified: String::new(),
+                bytes: Some(1),
+                reliable: true,
+            }
+        })
+        .collect();
+    let mut new = old.clone();
+    new[0].revision = safety::hash_bytes(b"modified");
+    new.last_mut().unwrap().key = safety::hash_bytes(b"added");
+    let path = root.join("synthetic-library.json");
+    safety::json_new(&path, &old).unwrap();
+    let expected = serde_json::to_value(&old).unwrap();
+    let mut raw_times = Vec::new();
+    let mut buffered_times = Vec::new();
+    let mut sql_times = Vec::new();
+    let mut map_times = Vec::new();
+    for _ in 0..3 {
+        let start = Instant::now();
+        let raw: serde_json::Value =
+            serde_json::from_reader(safety::open_artifact(&path).unwrap()).unwrap();
+        raw_times.push(start.elapsed());
+        let start = Instant::now();
+        let buffered: serde_json::Value = safety::read_json(&path).unwrap();
+        buffered_times.push(start.elapsed());
+        assert_eq!(raw, expected);
+        assert_eq!(buffered, expected);
+        let start = Instant::now();
+        let sql = old_changes(&old, &new);
+        sql_times.push(start.elapsed());
+        let start = Instant::now();
+        let map = crate::index::changes(&old, &new).unwrap();
+        map_times.push(start.elapsed());
+        assert_eq!(sql, (1, 1, 6267, 1));
+        assert_eq!(map, sql);
+    }
+    for times in [
+        &mut raw_times,
+        &mut buffered_times,
+        &mut sql_times,
+        &mut map_times,
+    ] {
+        times.sort_unstable();
+    }
+    println!("6269 synthetic records, {} bytes, median of 3: JSON raw {:.3?}, buffered {:.3?}; scan diff SQLite {:.3?}, hash maps {:.3?}",
+        fs::metadata(&path).unwrap().len(), raw_times[1], buffered_times[1], sql_times[1], map_times[1]);
 }
