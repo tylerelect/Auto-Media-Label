@@ -44,6 +44,50 @@ def unique_records(rows, description):
     return out
 
 
+def evaluate_categories_and_tags(refs, preds, heldout):
+    matrix = {}
+    tags = Counter()
+    expected = Counter()
+    found = Counter()
+    confidence = []
+    correct = covered = 0
+    for id_ in sorted(heldout):
+        ref, pred = refs[id_], preds[id_]
+        category, prediction = ref.get('primary_category'), pred.get('primary_category')
+        require(all(isinstance(value, str) and value.strip() for value in (category, prediction)),
+                f'Missing primary category: {id_}')
+        matrix.setdefault(category, Counter())[prediction] += 1
+        covered += prediction != 'Unknown'
+        correct += prediction == category and prediction != 'Unknown'
+        sets = []
+        for row in (ref, pred):
+            values = row.get('tags')
+            require(isinstance(values, list) and all(isinstance(tag, str) and tag.strip() for tag in values),
+                    f'Missing or invalid tags: {id_}')
+            sets.append(set(values))
+        wanted, actual = sets
+        expected.update(wanted)
+        found.update(actual)
+        tags.update(wanted & actual)
+        scores = pred.get('tag_confidences', {})
+        require(isinstance(scores, dict) and set(scores) <= actual, f'Confidence must refer to predicted tags: {id_}')
+        for tag, value in scores.items():
+            require(type(value) in (int, float) and 0 <= value <= 1, f'Invalid tag confidence: {id_}')
+            confidence.append((value, tag in wanted))
+    return {
+        'primary_category_accuracy': metric(correct, len(heldout)),
+        'primary_category_coverage': metric(covered, len(heldout)),
+        'primary_category_confusion': matrix,
+        'tag_micro_precision': metric(sum(tags.values()), sum(found.values())),
+        'tag_micro_recall': metric(sum(tags.values()), sum(expected.values())),
+        'per_tag': {tag: {'precision': metric(tags[tag], found[tag]), 'recall': metric(tags[tag], expected[tag])}
+                    for tag in sorted(expected.keys() | found.keys())},
+        'tag_confidence_coverage': metric(len(confidence), sum(found.values())),
+        'tag_confidence_brier_score': (sum((score - match) ** 2 for score, match in confidence) / len(confidence)
+                                       if confidence else None),
+    }
+
+
 def evaluate(corpus, predictions):
     require(corpus.get('schema') == 1 and predictions.get('schema') == 1, 'Unsupported schema')
     model = predictions.get('model_fingerprint')
@@ -105,7 +149,7 @@ def evaluate(corpus, predictions):
         return m['wilson_95'] is not None and m['wilson_95'][0] >= .99
     all_known_supported = all(per_class[label]['support'] > 0 for label in CLASSES[:-1])
     numeric_tag_gate = meets(strict) and all_known_supported and all(meets(per_class[label]['precision']) for label in CLASSES[:-1])
-    return {'schema': 1, 'model_fingerprint': model,
+    report = {'schema': 1, 'model_fingerprint': model,
             'development_items': len(development), 'heldout_items': len(heldout),
             'heldout_groups': len({refs[i]['group'] for i in heldout}),
             'strict_accuracy_abstentions_count_as_errors': strict,
@@ -122,6 +166,9 @@ def evaluate(corpus, predictions):
             'limitations': ['Wilson intervals assume independent items; recording groups may be correlated.',
                             'Manual corpus quality, representativeness, thresholds and approval must be verified independently.',
                             'Numeric results never enable automatic selection or exclusion.']}
+    if any('primary_category' in row or 'tags' in row for row in (*refs.values(), *preds.values())):
+        report['categories_and_tags'] = evaluate_categories_and_tags(refs, preds, heldout)
+    return report
 
 
 def main():

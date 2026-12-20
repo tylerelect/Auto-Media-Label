@@ -13,6 +13,23 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires compiled native helper and macOS Vision runtime"]
+fn real_synthetic_ocr_warmup_and_strict_recognition() -> anyhow::Result<()> {
+    let helper = std::env::var("ORGANIZER_NATIVE_HELPER")?;
+    let resolved = safety::resolve_executable(&helper)?;
+    let cancel = AtomicBool::new(false);
+    let warm = crate::process::warm_synthetic_ocr(&resolved, &cancel)?;
+    let strict = crate::process::MediaSandbox::default().short(&helper, &["ocr-smoke"], &cancel)?;
+    let warm: serde_json::Value = serde_json::from_str(&warm.stdout)?;
+    let strict: serde_json::Value = serde_json::from_str(&strict.stdout)?;
+    assert_eq!(warm, strict);
+    assert_eq!(strict["recognized"], true);
+    assert!(strict["lines"].as_u64().unwrap_or(0) > 0);
+    Ok(())
+}
+
 struct Server {
     url: String,
     requests: Arc<Mutex<Vec<String>>>,
@@ -1903,10 +1920,17 @@ HTTPServer(('127.0.0.1', port), Handler).serve_forever()
         |_, _| {},
     )
     .unwrap();
+    // A blank blue fixture provides no native strength-training corroboration.
+    // The deliberately incorrect mock answer must not assign a strength category or tag.
     assert_eq!(
         classification.artifact.detail["primary_category"],
-        "SF – strength training"
+        "Unknown"
     );
+    assert!(!classification.artifact.detail["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tag| tag.as_str() == Some("strength_training_activity")));
     assert_eq!(classification.artifact.detail["sf_status"], true);
     assert!(
         crate::review::inspect(&stream_root, &media, &cancel)
@@ -1927,10 +1951,7 @@ HTTPServer(('127.0.0.1', port), Handler).serve_forever()
                     > sample["peak_bytes"].as_u64().unwrap()
             );
         }
-        assert_eq!(
-            format["predictions"][0]["primary_category"],
-            "SF – strength training"
-        );
+        assert_eq!(format["predictions"][0]["primary_category"], "Unknown");
     }
     let unavailable = Config {
         vision_model: crate::config::VisionModel {
@@ -2170,6 +2191,7 @@ fn real_video_ocr_variable_dimensions_and_mixed_search() {
                 bounded_probe: false,
                 interval_ms: Some(1000),
                 saved: [false; 5],
+                observed_stage_bytes: [None; 5],
             }],
         );
         assert_eq!(forecast.ocr_slots, rows.len() as u128);
@@ -2235,6 +2257,7 @@ fn real_video_ocr_variable_dimensions_and_mixed_search() {
         index::search_evidence(
             &root,
             &media,
+            None,
             index::Scope::Ocr,
             "ALPHA",
             None,
@@ -2319,6 +2342,7 @@ fn legacy_ocr_is_searchable_and_corrupt_saved_results_are_not_complete() {
         index::search_evidence(
             &root,
             std::slice::from_ref(&media),
+            None,
             Scope::Ocr,
             "legacy_user123",
             None,
@@ -2421,6 +2445,7 @@ fn revision_scoped_ocr_intervals_and_preflight_receipts() {
         known_silent: false,
         interval_ms: Some(700),
         saved: [false; 5],
+        observed_stage_bytes: [None; 5],
     };
     let forecast = crate::storage_plan::forecast(&c, &stages, false, [input]);
     let plan = [(media.key.clone(), media.revision.clone(), input)];
@@ -2601,6 +2626,7 @@ fn real_still_screenshot_metadata_reuse_and_search() {
     let (hits, count) = index::search_evidence(
         &root,
         &media,
+        None,
         index::Scope::Tags,
         "screenshot",
         None,
@@ -2615,6 +2641,64 @@ fn real_still_screenshot_metadata_reuse_and_search() {
     assert!(hits
         .iter()
         .all(|h| h.source == "tag" && h.time_basis == "image" && h.text == "screenshot"));
+    let first = &media[0];
+    let review = crate::review::inspect(&root, first, &cancel).unwrap();
+    assert_eq!(review.image_metadata.as_ref().unwrap().width, 1206);
+    assert!(review.image_text.is_some());
+    let lock = safety::lock_root(&root).unwrap();
+    crate::review::save_category_locked(
+        &root,
+        first,
+        (&review.id, review.image_ocr_id.as_deref()),
+        Some("Unknown"),
+        "screenshot\nreviewed capture",
+        "fixture",
+        &cancel,
+    )
+    .unwrap();
+    drop(lock);
+    let row = crate::media_row(
+        &config,
+        &root,
+        first,
+        &crate::reuse_preview::Profiles::default(),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(row.approval, Some(true));
+    assert!(row.tag_names.contains(&"reviewed capture".into()));
+    let (_, count) = index::search_evidence(
+        &root,
+        &media,
+        None,
+        index::Scope::Tags,
+        "reviewed capture",
+        None,
+        None,
+        [true; 3],
+        0,
+        &cancel,
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(count, 1);
+    crate::review::reject(&root, first, &review.id, "fixture rejection", &cancel).unwrap();
+    let (_, count) = index::search_evidence(
+        &root,
+        &media,
+        None,
+        index::Scope::Tags,
+        "reviewed capture",
+        None,
+        None,
+        [true; 3],
+        0,
+        &cancel,
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(count, 0);
+    assert!(crate::review::latest(&root, first, &cancel).is_err());
 }
 
 #[test]
@@ -2757,4 +2841,424 @@ fn benchmark_library_json_and_diff() {
     }
     println!("6269 synthetic records, {} bytes, median of 3: JSON raw {:.3?}, buffered {:.3?}; scan diff SQLite {:.3?}, hash maps {:.3?}",
         fs::metadata(&path).unwrap().len(), raw_times[1], buffered_times[1], sql_times[1], map_times[1]);
+}
+
+#[test]
+#[ignore = "requires explicitly approved local MP4 inputs and macOS Vision"]
+fn real_approved_mp4_ocr_only() -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    let source = PathBuf::from(
+        std::env::var_os("ORGANIZER_OCR_PILOT_INPUT")
+            .context("Set approved MP4 fixture directory")?,
+    );
+    let root = output();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let config = Config {
+        native_helper: std::env::var("ORGANIZER_NATIVE_HELPER")?,
+        min_free_gib: 0,
+        sample_interval_ms: 1000,
+        ocr_language_correction: false,
+        ..Config::default()
+    };
+    let mut count = 0;
+    for name in ["20261128_230828000_iOS.mp4", "harder_to_detect.MP4"] {
+        let path = source.join(name);
+        let hash = safety::hash_file(&path, &cancel)?;
+        let dav_server = Server::serve(fs::read(&path)?, "", "clip.mp4".into());
+        let dav = dav_server.dav();
+        let media = dav
+            .scan(&cancel, |_| {})?
+            .pop()
+            .context("Missing approved clip")?;
+        let out = safety::dir(&root, std::path::Path::new(name))?;
+        let result = crate::ocr::analyze(&config, &out, &dav, &media, &cancel, false, |_, _| {})?;
+        pipeline::validate_saved(&out, &result, &cancel)?;
+        let mut samples = 0;
+        let mut lines = 0;
+        crate::ocr::samples(&result, &cancel, |sample| {
+            ensure!(
+                sample.timestamp_ms.is_some(),
+                "Missing decoded sample timestamp"
+            );
+            samples += 1;
+            lines += sample.text.len();
+            Ok(())
+        })?;
+        ensure!(
+            samples > 0 && lines > 0,
+            "No recognized text on approved clip"
+        );
+        ensure!(
+            hash == safety::hash_file(&path, &cancel)?,
+            "Original changed"
+        );
+        println!(
+            "{name}: decoder={}, samples={samples}, recognized_lines={lines}, validated",
+            result.artifact.detail["profile"]["decoder"]
+        );
+        count += 1;
+    }
+    ensure!(count == 2, "Both approved clips required");
+    println!("Output: {}", root.display());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires FFplay and local synthetic video fixture"]
+fn real_read_only_player_remote_preview_and_seek() -> anyhow::Result<()> {
+    use anyhow::Context;
+    let source = PathBuf::from(
+        std::env::var_os("ORGANIZER_PLAYER_FIXTURE").context("Set synthetic video fixture")?,
+    );
+    let server = Server::serve(fs::read(&source)?, "", "clip.mp4".into());
+    let dav = server.dav();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let media = dav.scan(&cancel, |_| {})?.remove(0);
+    crate::player::play(
+        &Config::default(),
+        None,
+        &dav,
+        &media,
+        Some((500, false)),
+        true,
+        &cancel,
+    )?;
+    let root = output();
+    let config = Config {
+        min_free_gib: 0,
+        ..Config::default()
+    };
+    let (cached, hash) =
+        crate::webdav::cached_input(&config, &root, &dav, &media, &cancel, |_| {})?;
+    server.requests.lock().unwrap().clear();
+    crate::player::play(
+        &config,
+        Some(&root),
+        &dav,
+        &media,
+        Some((500, true)),
+        true,
+        &cancel,
+    )?;
+    assert!(server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| !r.starts_with("GET ")));
+    assert_eq!(safety::hash_artifact(&cached, &cancel)?, hash);
+    let mounted = output();
+    fs::copy(source, mounted.join("clip.mp4"))?;
+    let mount_config = Config {
+        mounted_source: mounted.to_string_lossy().into_owned(),
+        ..config.clone()
+    };
+    crate::player::play(&mount_config, None, &dav, &media, None, false, &cancel)?;
+    let stop = cancel.clone();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        stop.store(true, Ordering::Relaxed);
+    });
+    let interrupted = crate::player::play(&config, None, &dav, &media, None, false, &cancel);
+    worker.join().unwrap();
+    assert!(interrupted.is_err());
+    assert!(server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| r.starts_with("GET ") || r.starts_with("HEAD ") || r.starts_with("PROPFIND ")));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a small explicitly disposable mounted disk image"]
+fn real_disposable_volume_low_space_latches_output_fault() -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    use std::os::unix::fs::MetadataExt;
+    let root = PathBuf::from(
+        std::env::var_os("ORGANIZER_DISPOSABLE_STORAGE_ROOT")
+            .context("Set disposable test mount")?,
+    )
+    .canonicalize()?;
+    ensure!(
+        root.starts_with(std::env::temp_dir().canonicalize()?) || root.starts_with("/private/tmp"),
+        "Fixture must be under a temporary directory"
+    );
+    ensure!(
+        fs::read(root.join("media-label-disposable-volume"))? == b"disposable fixture\n",
+        "Disposable volume marker missing"
+    );
+    ensure!(
+        fs::metadata(&root)?.dev() != fs::metadata(root.parent().context("Missing parent")?)?.dev(),
+        "Fixture is not a separate mounted filesystem"
+    );
+    let free = fs2::available_space(&root)?;
+    ensure!(
+        (1 << 20..=128 << 20).contains(&free),
+        "Disposable fixture size outside 1–128 MiB"
+    );
+    let lease = safety::lock_root(&root)?;
+    let path = root.join("capacity-probe.bin");
+    let mut file = safety::create_new(&path)?;
+    let chunk = vec![0x5a; 4 << 20];
+    let mut failed = false;
+    for _ in 0..33 {
+        if file.write_all(&chunk).is_err() {
+            failed = true;
+            break;
+        }
+        file.sync_all()?;
+    }
+    ensure!(
+        failed && lease.faulted(),
+        "Low-space guard did not stop and latch"
+    );
+    ensure!(
+        safety::write_new(&root.join("unexpected-success.json"), b"{}\n").is_err(),
+        "Faulted lease allowed new publication"
+    );
+    ensure!(
+        !root.join("unexpected-success.json").exists(),
+        "Faulted lease published success"
+    );
+    println!("Disposable volume initial free {free} bytes; minimum observed {:?}; partial artifact {} bytes", lease.lowest_observed_free(), fs::metadata(&path)?.len());
+    Ok(())
+}
+
+fn forced_thermal_helper(root: &std::path::Path) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let signal = root.join("forced-state");
+    fs::write(&signal, "serious")?;
+    let source = root.join("thermal.swift");
+    fs::write(
+        &source,
+        format!(
+            r#"
+import Foundation
+let forced = (try? String(contentsOfFile: {}, encoding: .utf8)) == "serious"
+switch ProcessInfo.processInfo.thermalState {{
+case .critical: print("critical")
+case .serious: print("serious")
+case .fair: print(forced ? "serious" : "fair")
+case .nominal: print(forced ? "serious" : "nominal")
+@unknown default: print("unknown")
+}}
+"#,
+            serde_json::to_string(signal.to_str().unwrap())?
+        ),
+    )?;
+    let helper = root.join("thermal-helper");
+    let module_cache = root.join("swift-cache");
+    let cancel = AtomicBool::new(false);
+    crate::process::short(
+        "/usr/bin/swiftc",
+        &[
+            "-module-cache-path",
+            module_cache.to_str().unwrap(),
+            source.to_str().unwrap(),
+            "-o",
+            helper.to_str().unwrap(),
+        ],
+        &cancel,
+    )?;
+    Ok((helper, signal))
+}
+
+#[test]
+#[ignore = "requires local Qwen GGUFs, llama-server and macOS Swift; simulated Serious signal retains real Critical protection"]
+fn real_qwen_thermal_cpu_and_gpu_recovery() -> anyhow::Result<()> {
+    use anyhow::ensure;
+    let root = output();
+    let image = root.join("blank.png");
+    image::RgbImage::from_pixel(640, 640, image::Rgb([128, 128, 128])).save(&image)?;
+    let (helper, signal) = forced_thermal_helper(&root)?;
+    let cancel = AtomicBool::new(false);
+    let vision = crate::config::VisionModel {
+        backend: "llama.cpp".into(),
+        ..Default::default()
+    }
+    .with_local_defaults();
+    let model = crate::vlm::LocalModel::read(&vision, &cancel)?;
+    let input = crate::vlm::Input {
+        images: &[image],
+        timestamps: &[0],
+        contact_sheet: false,
+        transcript: None,
+        topic_transcript: None,
+        allow_journal_retry: false,
+        confirmed_short_form: false,
+    };
+    let policy = crate::thermal::Policy::default();
+    let cpu = crate::vlm::evaluate(&model, helper.to_str().unwrap(), &policy, input, &cancel)?;
+    println!(
+        "CPU fallback: requested {:?}, reported {:?}",
+        cpu.requested_gpu_layers, cpu.reported_gpu_layers
+    );
+    ensure!(
+        cpu.thermal_cpu_fallback == Some(true)
+            && cpu.requested_gpu_layers == Some(0)
+            && cpu.mmproj_gpu_offload_requested == Some(false)
+            && cpu.kv_gpu_offload_requested == Some(false),
+        "CPU fallback controls not applied"
+    );
+    ensure!(
+        cpu.reported_gpu_layers == Some(0) && cpu.reported_projector_gpu == Some(false),
+        "CPU model and projector placement not confirmed by runtime logs"
+    );
+    fs::write(&signal, "recovery")?;
+    let gpu = crate::vlm::evaluate(&model, helper.to_str().unwrap(), &policy, input, &cancel)?;
+    println!(
+        "GPU recovery: requested {:?}, reported {:?}",
+        gpu.requested_gpu_layers, gpu.reported_gpu_layers
+    );
+    ensure!(
+        gpu.requested_gpu_layers == Some(vision.gpu_layers)
+            && gpu.reported_gpu_layers.is_some_and(|n| n > 0)
+            && gpu.reported_projector_gpu == Some(true),
+        "GPU offload not restored in runtime logs"
+    );
+    ensure!(
+        !gpu.gpu_utilization_verified,
+        "Layer offload does not establish utilization"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local Whisper model, Metal and Swift; simulated Serious signal retains real Critical protection"]
+fn real_whisper_thermal_cpu_and_gpu_recovery() -> anyhow::Result<()> {
+    use anyhow::ensure;
+    let root = output();
+    let (helper, signal) = forced_thermal_helper(&root)?;
+    let media = seed_audio(&root);
+    let cancel = AtomicBool::new(false);
+    let config = Config {
+        min_free_gib: 0,
+        native_helper: helper.to_string_lossy().into_owned(),
+        ..Config::default()
+    };
+    let cpu = crate::pipeline::transcript(&config, &root, &media, true, &cancel, |_, _| {})?;
+    pipeline::validate_saved(&root, &cpu, &cancel)?;
+    let log = fs::read_to_string(cpu.path.join("whisper.log"))?;
+    ensure!(
+        cpu.artifact.detail["thermal_cpu_fallback"] == true && crate::pipeline::cpu_confirmed(&log),
+        "CPU fallback not confirmed by Whisper initialization log"
+    );
+    println!("Whisper CPU fallback verified in model initialization log");
+    fs::write(signal, "recovery")?;
+    let gpu = crate::pipeline::transcript(&config, &root, &media, true, &cancel, |_, _| {})?;
+    pipeline::validate_saved(&root, &gpu, &cancel)?;
+    let log = fs::read_to_string(gpu.path.join("whisper.log"))?;
+    ensure!(
+        gpu.artifact.detail["effective_gpu"] == true && crate::pipeline::gpu_confirmed(&log),
+        "Metal recovery not confirmed by Whisper log"
+    );
+    ensure!(
+        cpu.artifact.id != gpu.artifact.id,
+        "Recovery must retain a separate immutable artifact"
+    );
+    pipeline::validate_saved(&root, &cpu, &cancel)?;
+    crate::whisper_worker::release()?;
+    println!("Whisper Metal recovery verified; CPU artifact preserved");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a purpose-created disposable image and an external attach/detach test harness"]
+fn real_disposable_volume_interrupt_and_rebind() -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    use std::os::unix::fs::MetadataExt;
+    let root = PathBuf::from(
+        std::env::var_os("ORGANIZER_DISPOSABLE_STORAGE_ROOT").context("Set test mount")?,
+    )
+    .canonicalize()?;
+    let control = root.parent().context("Missing mount parent")?;
+    ensure!(
+        root.starts_with(std::env::temp_dir().canonicalize()?) || root.starts_with("/private/tmp"),
+        "Fixture must be temporary"
+    );
+    ensure!(
+        fs::read(root.join("media-label-disposable-volume"))? == b"disposable fixture\n",
+        "Disposable marker missing"
+    );
+    ensure!(
+        fs::metadata(&root)?.dev() != fs::metadata(control)?.dev(),
+        "Fixture is not a separate filesystem"
+    );
+    ensure!(
+        fs2::available_space(&root)? <= 128 << 20,
+        "Fixture exceeds disposable capacity"
+    );
+    let identity = safety::OutputIdentity::capture(&root, false)?;
+    let config = Config {
+        output: root.to_string_lossy().into_owned(),
+        output_identity: Some(identity),
+        min_free_gib: 0,
+        ..Config::default()
+    };
+    let lease = safety::lock_configured_root(&root, &config)?;
+    safety::write_new(
+        &root.join("completed-before-loss.json"),
+        b"{\"fixture\":true}\n",
+    )?;
+    let mut partial = safety::create_new(&root.join("partial-before-loss.bin"))?;
+    partial.write_all(b"retained partial")?;
+    partial.sync_all()?;
+    let wait = |name: &str| -> anyhow::Result<()> {
+        let until = Instant::now() + Duration::from_secs(60);
+        while !control.join(name).is_file() {
+            ensure!(Instant::now() < until, "Timed out waiting for {name}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    };
+    fs::write(control.join("ready-to-detach"), b"ready")?;
+    wait("detached")?;
+    ensure!(
+        partial.write_all(b"should fail").is_err(),
+        "Write accepted after volume loss"
+    );
+    ensure!(
+        lease.faulted(),
+        "Output loss did not latch the active lease"
+    );
+    ensure!(
+        safety::write_new(&root.join("unexpected-publication.json"), b"{}\n").is_err(),
+        "Faulted lease accepted publication"
+    );
+    ensure!(
+        !root.join("unexpected-publication.json").exists(),
+        "Publisher wrote to fallback filesystem"
+    );
+    drop(partial);
+    drop(lease);
+    fs::write(control.join("released"), b"released")?;
+    wait("reattached")?;
+    ensure!(
+        fs::read(root.join("completed-before-loss.json"))? == b"{\"fixture\":true}\n",
+        "Completed file changed during disconnect"
+    );
+    ensure!(
+        fs::read(root.join("partial-before-loss.bin"))? == b"retained partial",
+        "Partial file changed during disconnect"
+    );
+    let binding = safety::OutputIdentity::capture(&root, false)?;
+    let changed = config.output_identity.as_ref() != Some(&binding);
+    if changed {
+        ensure!(
+            safety::lock_configured_root(&root, &config).is_err(),
+            "Changed identity accepted without rebinding"
+        );
+    }
+    let config = Config {
+        output_identity: Some(binding),
+        ..config
+    };
+    let _lease = safety::lock_configured_root(&root, &config)?;
+    safety::write_new(
+        &root.join("completion-after-rebind.json"),
+        b"{\"fixture\":true}\n",
+    )?;
+    println!("Disposable mounted volume loss latched; existing completed/partial bytes preserved, explicit verified rebind permitted recovery (identity changed: {changed})");
+    Ok(())
 }

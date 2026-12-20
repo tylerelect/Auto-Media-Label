@@ -1,7 +1,7 @@
 # Local pilot validation — 2026-12-16
 
 <!-- current-pilot-status -->
-> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+> **Current status (2026-12-19):** Two previously failing MP4s now have validated one-second OCR artifacts after the native container-type fix and a warmed Vision runtime. Cold Vision compiler reliability, physical storage/thermal transitions, independent classifier accuracy, and installed redesign acceptance remain open. Earlier dated results describe their original test scope. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
 
 
 This page records the latest development evidence. See the [development checkpoint](DEVELOPMENT_CHECKPOINT.md) and [requirements matrix](REQUIREMENTS_TRACEABILITY.md) for remaining work.
@@ -138,3 +138,42 @@ Command: `ORGANIZER_PILOT_BACKEND=oMLX` with `ORGANIZER_PILOT_FILES=20261128_230
 First clip SoundAnalysis: speech 61.5 s (100%), music 25.5 s (41%), cow_moo/humming/singing_bowl 4.5 s each (7%). Reel evidence: format or repeated branding, handle and two captions matching speech. Second: music 9 s (55%), rapping/singing 12 s each (74%), speech 4.5 s (28%); insufficient or conflicting form evidence. Tags are model detections, not ground truth. Category artifact validation does not establish correct labels.
 
 Both native decode attempts returned `Video OCR: unsupportedVideo`; raw fallback returned `Raw video OCR: unknownError` (helper exit 1). No validated OCR result. Investigate native Vision recognition and raw transport on these inputs; do not infer no text. Test failed with `2 stage failures`. Results supplied by user; not independently rerun.
+
+
+## OCR-only recheck of two additional clips — 2026-12-19
+
+Reproduced `unsupportedVideo` on both approved cached `source.video` files. Correctly named MP4 aliases decoded in AVFoundation. Updated native OCR to pass the original format via the macOS 14+ MIME override; the cache and originals were preserved. `harder_to_detect.MP4` also reproduced a Vision `e5rtError("e5rt_e5_compiler_compile call failed", 11)` after five slots under the strict sandbox. A fresh CPU compute request did not resolve the cold compilation error. A direct read-only diagnostic completed, then the identical read-only sandboxed run completed. The warm runtime is a condition of the measured result; the compiler/cache behavior on a fresh host remains open.
+
+`ORGANIZER_OCR_PILOT_INPUT` pointed to two temporary copies of the previously approved pilot caches. `ORGANIZER_NATIVE_HELPER` pointed to the revised native helper. `cargo test --locked real_approved_mp4_ocr_only -- --ignored --test-threads=1 --nocapture` passed in 12.56 seconds. The mock DAV server supported only read operations; source hashes were verified and both full artifact sets passed `pipeline::validate_saved`.
+
+| Clip | Decoder | Validated slots (1 s interval) | Recognized lines |
+| --- | --- | ---: | ---: |
+| 20261128_230828000_iOS.mp4 | AVFoundation | 64 | 212 |
+| harder_to_detect.MP4 | AVFoundation | 19 | 84 |
+
+Both sets contained recognized text and valid decoded presentation timestamps. This recheck did not run Whisper, Qwen, or classification. It provides no independent accuracy or cold-runtime guarantee. Data and labels from prior pilot runs remain historical evidence.
+
+
+## Fresh five-stage rerun of the same approved clips — 2026-12-19
+
+`ORGANIZER_PILOT_BACKEND=llama.cpp` with the already installed Qwen3.5-4B weights/projector and a local llama-server, `ORGANIZER_PILOT_FILES=20261128_230828000_iOS.mp4,harder_to_detect.MP4`, and the revised native helper. `cargo test --locked real_pilot_labels_use_fresh_stage_artifacts -- --ignored --test-threads=1 --nocapture` passed in 168.13 s. All ten stage results validated, Qwen completed on both clips, and source checksums matched. Both OCR artifacts used AVFoundation with 64 and 19 one-second slots. The runtime was warmed by the preceding recheck.
+
+| Clip | Predicted category | Generated tags |
+| --- | --- | ---: |
+| 20261128_230828000_iOS.mp4 | SF – sin/religion | 7 |
+| harder_to_detect.MP4 | Unknown | 6 |
+
+These are model outputs. No independent reference category or tag labels were available for either additional clip. Record category and tag accuracy separately once the user provides the held-out corpus.
+
+Measured retained logical bytes from the new pilot output tree (filesystem allocation is reported separately below). Cache bytes include the cache receipt and OCR includes all retained named files; stage directories did not contain screenshot files in this in-memory run. No output-volume scratch peak was instrumented for this direct integration.
+
+| Component | 20261128_230828000_iOS.mp4 logical / allocated bytes | harder_to_detect.MP4 logical / allocated bytes |
+| --- | ---: | ---: |
+| Cache | 121,089,734 / 121,094,144 | 28,690,455 / 28,696,576 |
+| WAV | 1,977,483 / 1,986,560 | 524,320 / 532,480 |
+| Speech | 16,490 / 24,576 | 12,719 / 24,576 |
+| Selected frames | 4,407,402 / 4,431,872 | 5,283,839 / 5,312,512 |
+| OCR | 80,583 / 90,112 | 30,568 / 45,056 |
+| Classification | 65,786 / 86,016 | 29,724 / 57,344 |
+
+These two measurements support local storage scenarios for comparable settings. They cannot establish library-wide size/duration distributions, scratch peaks, held-out model accuracy, or actual thermal backend transitions.

@@ -10,6 +10,9 @@ import AVFoundation
 import CoreImage
 import CoreVideo
 import CryptoKit
+import UniformTypeIdentifiers
+import CoreML
+import CoreText
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data((message + "\n").utf8)); exit(1)
@@ -129,8 +132,26 @@ private func ocrRequest(corrected: Bool = false) -> VNRecognizeTextRequest {
     return request
 }
 private func recognize(_ handler: VNImageRequestHandler, _ request: VNRecognizeTextRequest) throws -> [OCRLine] {
-    try handler.perform([request])
-    return (request.results ?? []).compactMap { result in
+    let completed: VNRecognizeTextRequest
+    do {
+        try handler.perform([request])
+        completed = request
+    } catch {
+        // A fresh request avoids retaining a failed GPU/ANE compilation graph.
+        let fallback = ocrRequest(corrected: request.usesLanguageCorrection)
+        fallback.revision = request.revision
+        if #available(macOS 14.0, *) {
+            for (stage, devices) in try fallback.supportedComputeStageDevices {
+                guard let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false }) else { throw error }
+                fallback.setComputeDevice(cpu, for: stage)
+            }
+        } else {
+            fallback.usesCPUOnly = true
+        }
+        try handler.perform([fallback])
+        completed = fallback
+    }
+    return (completed.results ?? []).compactMap { result in
         let candidates = result.topCandidates(3)
         guard let best = candidates.first, !best.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let box = result.boundingBox
@@ -184,8 +205,38 @@ private func pixelDigest(_ pixel: CVPixelBuffer) -> SHA256.Digest? {
     return hash.finalize()
 }
 private enum VideoOCRError: Error { case unsupportedVideo, invalidTiming, decodeFailed }
-private func recognizeVideo(_ path: String, correction: Bool, interval: Int64) throws {
-    let asset = AVURLAsset(url: URL(fileURLWithPath: path), options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+// A deterministic in-memory recognition exercise for readiness diagnostics.
+private func ocrSmoke(_ variant: Int) throws {
+    let width = 960 + variant * 64, height = 300 + variant * 16
+    guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                  bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw VideoOCRError.decodeFailed }
+    context.setFillColor(CGColor(gray: 0, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    let phrase = "MEDIA LABEL 123"
+    let attributes: [NSAttributedString.Key: Any] = [
+        NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName("Helvetica" as CFString, CGFloat(80 + variant * 3), nil),
+        NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 1, alpha: 1)
+    ]
+    let line = CTLineCreateWithAttributedString(NSAttributedString(string: phrase, attributes: attributes))
+    context.textPosition = CGPoint(x: 60, y: 120)
+    CTLineDraw(line, context)
+    guard let image = context.makeImage() else { throw VideoOCRError.decodeFailed }
+    let raw = ocrRequest()
+    let lines = try recognizeBoth(VNImageRequestHandler(cgImage: image, options: [:]), raw, ocrRequest(corrected: true))
+    let recognized = lines.map(\.normalized).joined(separator: " ").uppercased()
+    guard recognized.contains(phrase) else { throw VideoOCRError.decodeFailed }
+    struct Smoke: Encodable { let recognized: Bool; let revision: Int; let lines: Int }
+    try emit(Smoke(recognized: true, revision: raw.revision, lines: lines.count))
+}
+private func recognizeVideo(_ path: String, correction: Bool, interval: Int64, sourceExtension: String? = nil) throws {
+    var options: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: true]
+    // The immutable cache uses source.video; AVFoundation needs the actual container type.
+    if #available(macOS 14.0, *), let ext = sourceExtension,
+       let mime = UTType(filenameExtension: ext)?.preferredMIMEType {
+        options[AVURLAssetOverrideMIMETypeKey] = mime
+    }
+    let asset = AVURLAsset(url: URL(fileURLWithPath: path), options: options)
     guard let track = asset.tracks(withMediaType: .video).first else { throw VideoOCRError.unsupportedVideo }
     // The video timeline ends with the video track, even when audio runs longer.
     let trackEnd = CMTimeRangeGetEnd(track.timeRange)
@@ -460,11 +511,14 @@ case "image-metadata":
 case "ocr-profile":
     let request = ocrRequest()
     do { try emit(["revision": request.revision, "raw_frame_protocol": 2, "image_file_protocol": 1, "still_image_validation": 1]) } catch { fail("OCR: \(error)") }
+case "ocr-smoke":
+    guard args.count <= 2, let variant = Int(args.count == 2 ? args[1] : "0"), (0...8).contains(variant) else { fail("ocr-smoke expects a synthetic variant 0–8") }
+    do { try ocrSmoke(variant) } catch { fail("OCR recognition smoke: \(error)") }
 case "video-ocr":
-    guard (3...4).contains(args.count), ["raw", "corrected"].contains(args[2]),
-          let interval = Int64(args.count == 4 ? args[3] : "1000"), (100...60000).contains(interval)
+    guard (3...5).contains(args.count), ["raw", "corrected"].contains(args[2]),
+          let interval = Int64(args.count >= 4 ? args[3] : "1000"), (100...60000).contains(interval)
     else { fail("video-ocr requires a local video, raw/corrected mode and optional interval (100–60000 ms)") }
-    do { try recognizeVideo(args[1], correction: args[2] == "corrected", interval: interval) } catch { fail("Video OCR: \(error)") }
+    do { try recognizeVideo(args[1], correction: args[2] == "corrected", interval: interval, sourceExtension: args.count == 5 ? args[4] : nil) } catch { fail("Video OCR: \(error)") }
 case "ocr-raw-stream":
     guard args.count == 2, ["raw", "corrected"].contains(args[1]) else { fail("ocr-raw-stream requires raw/corrected mode") }
     do { try recognizeRawOCRStream(correction: args[1] == "corrected") } catch { fail("Raw video OCR: \(error)") }
@@ -486,5 +540,5 @@ case "vision":
         FileHandle.standardOutput.write(encoded)
         FileHandle.standardOutput.write(Data([10]))
     } catch { fail("Vision: \(error)") }
-default: fail("Use metal, sound, analyze <wav>, vision <image> ..., video-ocr <video>, ocr-image <image>, ocr-raw <width> <height>, ocr-raw-stream <raw|corrected>, image-metadata <image>, or ocr-profile")
+default: fail("Use metal, sound, analyze <wav>, vision <image> ..., video-ocr <video>, ocr-image <image>, ocr-raw <width> <height>, ocr-raw-stream <raw|corrected>, image-metadata <image>, ocr-smoke [0–8], or ocr-profile")
 }

@@ -679,6 +679,7 @@ pub fn intervals(
 fn native(
     c: &Config,
     input: &Path,
+    media: &Media,
     run: &Path,
     cancel: &AtomicBool,
     progress: &mut impl FnMut(f32, &str),
@@ -691,6 +692,11 @@ fn native(
         input.to_str().context("Non-UTF8 video path")?.into(),
         mode(c).into(),
         c.sample_interval_ms.to_string(),
+        Path::new(&media.relative)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase(),
     ];
     MediaSandbox::default().stream_stdout(
         &c.native_helper,
@@ -909,7 +915,7 @@ pub fn analyze(
     let processing = Instant::now();
     let mut run = safety::new_media_run(root, Stage::Ocr.folder(), media)?;
     let native_error = if let Some(input) = input.as_ref().filter(|_| !c.ocr_file_extraction) {
-        match native(c, input, &run, cancel, &mut progress) {
+        match native(c, input, media, &run, cancel, &mut progress) {
             Ok(result) => Ok(Some(result)),
             Err(error) if error.is::<crate::thermal::Interrupted>() => return Err(error),
             Err(error) => Err(format!("{error:#}")),
@@ -2092,6 +2098,7 @@ mod artifact_tests {
             index::search_evidence(
                 &root,
                 std::slice::from_ref(&media),
+                None,
                 scope,
                 text,
                 key,

@@ -1,6 +1,10 @@
 //! Persistent local Whisper worker client. Validates job boundaries, cancellation and generated outputs before publication.
 
-use crate::{pipeline::gpu_confirmed, process::MediaSandbox, safety};
+use crate::{
+    pipeline::{cpu_confirmed, gpu_confirmed},
+    process::MediaSandbox,
+    safety,
+};
 use anyhow::{ensure, Context, Result};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -75,7 +79,7 @@ struct Worker {
     child: Child,
     input: ChildStdin,
     events: mpsc::Receiver<Event>,
-    metal: Option<String>,
+    backend: Option<String>,
     last_used: Instant,
 }
 
@@ -107,7 +111,7 @@ impl Worker {
             child,
             input,
             events,
-            metal: None,
+            backend: None,
             last_used: Instant::now(),
         })
     }
@@ -188,14 +192,19 @@ impl Session {
                 }
                 Ok(Event::Files(txt, srt)) => {
                     if gpu_confirmed(&log) {
-                        worker.metal = log
+                        worker.backend = log
                             .lines()
                             .find(|line| {
                                 line.starts_with("whisper_backend_init_gpu:")
                                     && line.to_lowercase().contains("using")
                             })
                             .map(str::to_owned);
-                    } else if let Some(backend) = &worker.metal {
+                    } else if cpu_confirmed(&log) {
+                        worker.backend = log
+                            .lines()
+                            .find(|line| cpu_confirmed(line))
+                            .map(str::to_owned);
+                    } else if let Some(backend) = &worker.backend {
                         log = format!("{backend} (retained context)\n{log}");
                     }
                     // Cancellation or directory replacement can occur while the

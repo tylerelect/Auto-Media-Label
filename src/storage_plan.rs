@@ -112,6 +112,50 @@ pub struct Input {
     pub interval_ms: Option<u64>,
     /// Compatibility snapshot indexed by the existing stage flags.
     pub saved: [bool; 5],
+    pub observed_stage_bytes: [Option<u64>; 5],
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct ObservedRange {
+    pub samples: usize,
+    pub min_bytes: u64,
+    pub max_bytes: u64,
+    pub attempts: usize,
+}
+impl ObservedRange {
+    fn record(&mut self, bytes: u64) {
+        self.min_bytes = if self.samples == 0 {
+            bytes
+        } else {
+            self.min_bytes.min(bytes)
+        };
+        self.max_bytes = self.max_bytes.max(bytes);
+        self.samples += 1;
+    }
+}
+
+/// Logical payload of the validated named files, manifest and retained OCR screenshots.
+/// No traversal of scratch or incomplete attempts is needed for this observation.
+pub fn observed_stage_bytes(saved: &crate::pipeline::Saved) -> Option<u64> {
+    let mut bytes = 0u64;
+    for name in saved
+        .artifact
+        .files
+        .keys()
+        .map(String::as_str)
+        .chain(std::iter::once("manifest.json"))
+    {
+        let meta = std::fs::symlink_metadata(saved.path.join(name)).ok()?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return None;
+        }
+        bytes = bytes.checked_add(meta.len())?;
+    }
+    bytes.checked_add(
+        saved.artifact.detail["screenshot_storage"]["live_bytes"]
+            .as_u64()
+            .unwrap_or(0),
+    )
 }
 
 #[derive(Default, Debug, serde::Serialize)]
@@ -120,6 +164,13 @@ pub struct Forecast {
     pub source_bytes: u128,
     pub source_unknown: usize,
     pub possible_cache_bytes: u128,
+    pub cache_retry_payload_scenario: u128,
+    pub named_file_retry_scenario: u128,
+    pub screenshot_scratch_cap: u128,
+    pub output_volume_device: Option<String>,
+    pub output_write_allowance: Option<u128>,
+    /// Video and still-image ranges are kept separate; these are observations, not bounds.
+    pub observed_stage_ranges: [[ObservedRange; 5]; 2],
     pub cache_unknown: usize,
     pub wav_payload_bytes: u128,
     pub wav_unknown: usize,
@@ -138,6 +189,34 @@ pub struct Forecast {
     pub wav_cap_conflicts: usize,
 }
 
+impl Forecast {
+    /// Calibrate scenarios from compatible library rows, including rows outside the active selection.
+    pub fn use_library_observations(
+        &mut self,
+        rows: impl IntoIterator<Item = (crate::webdav::MediaKind, [bool; 5], [Option<u64>; 5])>,
+    ) {
+        for ranges in &mut self.observed_stage_ranges {
+            for range in ranges {
+                *range = ObservedRange {
+                    attempts: range.attempts,
+                    ..ObservedRange::default()
+                };
+            }
+        }
+        for (kind, compatible, bytes) in rows {
+            let ranges = &mut self.observed_stage_ranges
+                [usize::from(kind == crate::webdav::MediaKind::StillImage)];
+            for (index, size) in bytes.into_iter().enumerate() {
+                if compatible[index] {
+                    if let Some(size) = size {
+                        ranges[index].record(size);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn slots(seconds: f64, interval_ms: u64) -> Option<u128> {
     if !seconds.is_finite()
         || !(0.0..=31_536_000.).contains(&seconds)
@@ -154,7 +233,17 @@ pub fn forecast(
     force: bool,
     inputs: impl IntoIterator<Item = Input>,
 ) -> Forecast {
-    let mut f = Forecast::default();
+    let mut f = Forecast {
+        output_volume_device: c
+            .output_identity
+            .as_ref()
+            .map(|identity| identity.device.clone()),
+        output_write_allowance: (c.max_job_mib > 0
+            && c.max_artifact_mib > 0
+            && c.max_artifact_mib <= c.max_job_mib)
+            .then(|| u128::from(c.max_job_mib) << 20),
+        ..Forecast::default()
+    };
     let counts = [
         Stage::Audio,
         Stage::Transcript,
@@ -187,7 +276,7 @@ pub fn forecast(
         {
             f.still_conflicts += 1;
         }
-        let mut cache_possible = false;
+        let mut cache_stages = 0u128;
         for &stage in stages {
             if !stage.applies_to(i.kind) {
                 continue;
@@ -208,6 +297,14 @@ pub fn forecast(
             }
             // A snapshot is a candidate, not a promise. Still budget a possible new run.
             f.stage_attempts[index] += 1;
+            let observed = &mut f.observed_stage_ranges
+                [usize::from(i.kind == crate::webdav::MediaKind::StillImage)][index];
+            observed.attempts += 1;
+            if i.saved[index] {
+                if let Some(bytes) = i.observed_stage_bytes[index] {
+                    observed.record(bytes);
+                }
+            }
             let files = if i.kind == crate::webdav::MediaKind::StillImage {
                 if stage == Stage::Classification {
                     2
@@ -219,6 +316,13 @@ pub fn forecast(
             };
             f.potential_stage_files += files;
             f.named_stage_files[index] += files;
+            // Three transient attempts, one cooling retry, and up to four OCR decoder attempts.
+            let retries = if stage == Stage::Ocr && i.kind == crate::webdav::MediaKind::Video {
+                24
+            } else {
+                6
+            };
+            f.named_file_retry_scenario += files * retries;
             if !force && i.saved[index] {
                 f.reuse_candidates += 1;
                 f.stage_reuse_candidates[index] += 1;
@@ -227,7 +331,7 @@ pub fn forecast(
                 || (stage == Stage::Classification
                     && i.kind == crate::webdav::MediaKind::StillImage)
             {
-                cache_possible = true;
+                cache_stages += 1;
             }
             match stage {
                 Stage::Audio => match i
@@ -267,9 +371,10 @@ pub fn forecast(
             // All stages may generate data-dependent metadata/logs, WAV headers, scratch, etc.
             f.unbounded_outputs += 1;
         }
-        if cache_possible && !c.direct_stream && c.mounted_source.is_empty() {
+        if cache_stages > 0 && !c.direct_stream && c.mounted_source.is_empty() {
             if let Some(n) = i.source_bytes {
                 f.possible_cache_bytes += u128::from(n);
+                f.cache_retry_payload_scenario += u128::from(n) * cache_stages * 6;
                 if c.max_artifact_mib > 0
                     && u128::from(n) > u128::from(c.max_artifact_mib) * (1u128 << 20)
                 {
@@ -279,6 +384,16 @@ pub fn forecast(
                 f.cache_unknown += 1;
             }
         }
+    }
+    if c.ocr_file_extraction
+        && !c.ocr_keep_screenshots
+        && f.stage_attempts[3] > f.still_observations
+    {
+        f.screenshot_scratch_cap = u128::from(if c.max_artifact_mib > 0 {
+            c.max_artifact_mib.min(128)
+        } else {
+            128
+        }) << 20;
     }
     f
 }
@@ -349,6 +464,18 @@ pub fn show(ui: &mut eframe::egui::Ui, f: &Forecast, c: &Config, capacity: Optio
             ));
         }
     }
+    ui.collapsing("Observed output size scenarios", |ui| {
+        for (kind, ranges) in ["Video", "Still image"].into_iter().zip(&f.observed_stage_ranges) {
+            for (index, range) in ranges.iter().enumerate() {
+                if range.attempts == 0 { continue; }
+                let label = ["WAV", "Speech", "Frames", "OCR", "Classification"][index];
+                if range.samples == 0 { ui.label(format!("{kind} · {label}: no compatible size samples")); continue; }
+                let count = range.attempts as u128;
+                ui.label(format!("{kind} · {label}: {} compatible observations · {}–{} per saved run · {}–{} if every target produced a run in this observed range", range.samples, source_size(u128::from(range.min_bytes)), source_size(u128::from(range.max_bytes)), source_size(count * u128::from(range.min_bytes)), source_size(count * u128::from(range.max_bytes))));
+            }
+        }
+        ui.label("Observed retained logical bytes. Duration, content, retry, temporary files and filesystem allocation may change actual writes.");
+    });
     if c.ocr_file_extraction && f.stage_attempts[3] > 0 {
         let frame_cap = if c.max_artifact_mib > 0 {
             u128::from(c.max_artifact_mib).min(128)
@@ -367,8 +494,21 @@ pub fn show(ui: &mut eframe::egui::Ui, f: &Forecast, c: &Config, capacity: Optio
         ui.label(format!("Per-artifact cap {}. {} potential cache and {} estimated WAV conflicts; validated reuse may avoid new writes.", source_size(u128::from(c.max_artifact_mib) * (1u128 << 20)), f.cache_cap_conflicts, f.wav_cap_conflicts));
     }
     ui.label(format!("{} potential named stage files per single attempt, excluding screenshots and retry artifacts.", f.potential_stage_files));
+    if f.cache_retry_payload_scenario > f.possible_cache_bytes {
+        ui.label(format!("Repeated-cache payload scenario: {} (no cache reuse; includes transient and cooling retries; {} unknown sizes)", source_size(f.cache_retry_payload_scenario), f.cache_unknown));
+    }
+    ui.label(format!(
+        "Retry scenario: {} potential named files; unknown model, index and allocation overhead",
+        f.named_file_retry_scenario
+    ));
+    if f.screenshot_scratch_cap > 0 {
+        ui.label(format!("Temporary OCR image peak per active worker: up to {}; failed attempts may retain files", source_size(f.screenshot_scratch_cap)));
+    }
     let reserve = u128::from(c.min_free_gib) * (1u128 << 30);
     ui.label(format!("{} reuse candidates; reserve {}. Actual output and scratch estimates remain incomplete ({} stage attempts).", f.reuse_candidates, source_size(reserve), f.unbounded_outputs));
+    if let Some(device) = &f.output_volume_device {
+        ui.label(format!("Bound output volume device: {device}"));
+    }
     if c.max_job_mib > 0 {
         ui.label(format!(
             "Guarded job write allowance {} (child ceilings charged in full; not a disk quota).",
@@ -405,6 +545,72 @@ pub fn show(ui: &mut eframe::egui::Ui, f: &Forecast, c: &Config, capacity: Optio
 mod tests {
     use super::*;
     #[test]
+    fn retry_scenario_and_temporary_screenshot_cap() {
+        let c = Config {
+            ocr_file_extraction: true,
+            ocr_keep_screenshots: false,
+            max_artifact_mib: 16,
+            max_job_mib: 64,
+            ..Config::default()
+        };
+        let input = Input {
+            kind: crate::webdav::MediaKind::Video,
+            source_bytes: Some(100),
+            duration_seconds: Some(1.),
+            audio_duration_seconds: None,
+            known_silent: false,
+            bounded_probe: false,
+            interval_ms: Some(1000),
+            saved: [false; 5],
+            observed_stage_bytes: [None; 5],
+        };
+        let f = forecast(&c, &[Stage::Ocr], false, [input]);
+        assert_eq!(f.possible_cache_bytes, 100);
+        assert_eq!(f.cache_retry_payload_scenario, 600);
+        assert_eq!(f.named_file_retry_scenario, 24 * f.potential_stage_files);
+        assert_eq!(f.screenshot_scratch_cap, 16 << 20);
+        assert_eq!(f.output_write_allowance, Some(64 << 20));
+        let mut f = f;
+        f.use_library_observations([
+            (
+                crate::webdav::MediaKind::Video,
+                [true; 5],
+                [None, None, None, Some(120), None],
+            ),
+            (
+                crate::webdav::MediaKind::Video,
+                [true; 5],
+                [None, None, None, Some(300), None],
+            ),
+            (
+                crate::webdav::MediaKind::Video,
+                [false; 5],
+                [None, None, None, Some(9999), None],
+            ),
+            (
+                crate::webdav::MediaKind::StillImage,
+                [true; 5],
+                [None, None, None, Some(42), None],
+            ),
+        ]);
+        assert_eq!(f.observed_stage_ranges[0][3].samples, 2);
+        assert_eq!(f.observed_stage_ranges[0][3].min_bytes, 120);
+        assert_eq!(f.observed_stage_ranges[0][3].max_bytes, 300);
+        assert_eq!(f.observed_stage_ranges[0][3].attempts, 1);
+        assert_eq!(f.observed_stage_ranges[1][3].attempts, 0);
+        assert_eq!(f.observed_stage_ranges[1][3].max_bytes, 42);
+        let f = forecast(
+            &Config {
+                direct_stream: true,
+                ..c
+            },
+            &[Stage::Ocr],
+            false,
+            [input],
+        );
+        assert_eq!(f.cache_retry_payload_scenario, 0);
+    }
+    #[test]
     fn image_forecast_does_not_charge_video_stages() {
         let c = Config::default();
         let f = forecast(
@@ -420,6 +626,7 @@ mod tests {
                 known_silent: false,
                 interval_ms: None,
                 saved: [false; 5],
+                observed_stage_bytes: [None; 5],
             }],
         );
         assert_eq!(f.stage_attempts, [0, 0, 0, 1, 0]);
@@ -445,6 +652,7 @@ mod tests {
             known_silent: false,
             interval_ms: Some(500),
             saved: [false; 5],
+            observed_stage_bytes: [None; 5],
         };
         let f = forecast(&c, &[Stage::Audio, Stage::Ocr], false, [input]);
         assert_eq!(f.wav_payload_bytes, 64_000);
@@ -492,6 +700,7 @@ mod tests {
                     known_silent: false,
                     interval_ms: None,
                     saved: [false; 5],
+                    observed_stage_bytes: [None; 5],
                 },
                 Input {
                     kind: crate::webdav::MediaKind::Video,
@@ -502,6 +711,7 @@ mod tests {
                     known_silent: false,
                     interval_ms: None,
                     saved: [false; 5],
+                    observed_stage_bytes: [None; 5],
                 },
             ],
         );

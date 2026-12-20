@@ -59,6 +59,15 @@ pub struct Observation {
 #[derive(Default, Debug, Serialize)]
 pub struct Totals {
     pub by_stage: BTreeMap<String, StageTotals>,
+    pub by_volume: BTreeMap<u64, VolumeTotals>,
+    pub lowest_observed_free: Option<u64>,
+}
+#[derive(Default, Debug, Serialize)]
+pub struct VolumeTotals {
+    pub stage_logical_bytes: u128,
+    pub stage_allocated_reported_bytes: u128,
+    pub cache_logical_bytes: u128,
+    pub cache_allocated_reported_bytes: u128,
 }
 #[derive(Default, Debug, Serialize)]
 pub struct StageTotals {
@@ -84,6 +93,16 @@ impl Totals {
                 u128::from(o.cache_retained.allocated_reported);
             totals.stage_files += u128::from(o.stage_retained.files);
             totals.cache_files += u128::from(o.cache_retained.files);
+            for (device, bytes) in &o.stage_by_volume {
+                let volume = self.by_volume.entry(*device).or_default();
+                volume.stage_logical_bytes += u128::from(bytes.logical);
+                volume.stage_allocated_reported_bytes += u128::from(bytes.allocated_reported);
+            }
+            for (device, bytes) in &o.cache_by_volume {
+                let volume = self.by_volume.entry(*device).or_default();
+                volume.cache_logical_bytes += u128::from(bytes.logical);
+                volume.cache_allocated_reported_bytes += u128::from(bytes.allocated_reported);
+            }
         } else {
             totals.unavailable_attempts += 1;
         }
@@ -109,8 +128,22 @@ mod totals_tests {
                 logical: 11,
                 allocated_reported: 8192,
             },
-            stage_by_volume: BTreeMap::new(),
-            cache_by_volume: BTreeMap::new(),
+            stage_by_volume: BTreeMap::from([(
+                1,
+                Bytes {
+                    files: 2,
+                    logical: 7,
+                    allocated_reported: 4096,
+                },
+            )]),
+            cache_by_volume: BTreeMap::from([(
+                1,
+                Bytes {
+                    files: 1,
+                    logical: 11,
+                    allocated_reported: 8192,
+                },
+            )]),
         };
         let mut t = Totals::default();
         t.record("ocr", Some(&o));

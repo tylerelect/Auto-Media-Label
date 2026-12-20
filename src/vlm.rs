@@ -7,17 +7,21 @@ use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    io::Read,
+    io::{BufRead, BufReader, Read},
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{atomic::AtomicBool, mpsc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const STOP_AT: u64 = 10_000_000_000;
+const CPU_OFFLOAD_FLAGS: [&str; 2] = ["--no-mmproj-offload", "--no-kv-offload"];
 pub const SUBJECTS: &[&str] = &[
     "strength training",
     "health advice",
@@ -199,8 +203,17 @@ pub fn diagnose(config: &VisionModel, cancel: &AtomicBool) -> Result<String> {
         "--reasoning",
         "--api-key",
         "--image-min-tokens",
+        "--log-verbosity",
     ] {
         ensure!(flags.contains(flag), "llama-server is missing {flag}");
+    }
+    if config.gpu_layers == 0 {
+        for flag in CPU_OFFLOAD_FLAGS {
+            ensure!(
+                flags.contains(flag),
+                "CPU-only llama-server is missing {flag}"
+            );
+        }
     }
     Ok("Local GGUF files and llama-server options verified".into())
 }
@@ -378,6 +391,8 @@ struct Server {
     thermal_policy: crate::thermal::Policy,
     configured_gpu_layers: u32,
     requested_gpu_layers: u32,
+    backend_evidence: Arc<Mutex<BackendEvidence>>,
+    collect_backend: Arc<AtomicBool>,
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -417,9 +432,11 @@ impl Server {
                 thermal_policy: policy.clone(),
                 configured_gpu_layers: 0,
                 requested_gpu_layers: 0,
+                backend_evidence: Arc::new(Mutex::new(BackendEvidence::default())),
+                collect_backend: Arc::new(AtomicBool::new(false)),
             });
         }
-        let gpu_layers = thermal_gpu_layers(helper, policy, model.gpu_layers, cancel)?;
+        let gpu_layers = thermal_gpu_layers(helper, policy, model, cancel)?;
         let binding = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = binding.local_addr()?.port();
         let host = format!("localhost:{port}");
@@ -431,7 +448,8 @@ impl Server {
             .build()?;
         drop(binding);
         let started = Instant::now();
-        let child = Command::new("/usr/bin/sandbox-exec")
+        let mut command = Command::new("/usr/bin/sandbox-exec");
+        command
             .env_clear()
             .args([
                 "-p",
@@ -459,6 +477,8 @@ impl Server {
                 "off",
                 "--image-min-tokens",
                 "1024",
+                "--log-verbosity",
+                "5",
                 "-ngl",
                 &gpu_layers.to_string(),
                 "-c",
@@ -469,11 +489,30 @@ impl Server {
                 "256",
                 "--parallel",
                 "1",
-            ])
+            ]);
+        if gpu_layers == 0 {
+            command.args(CPU_OFFLOAD_FLAGS);
+        }
+        let mut child = command
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()?;
+        let backend_evidence = Arc::new(Mutex::new(BackendEvidence::default()));
+        let collect_backend = Arc::new(AtomicBool::new(true));
+        watch_offload_log(
+            child.stdout.take().context("Missing llama-server output")?,
+            backend_evidence.clone(),
+            collect_backend.clone(),
+        );
+        watch_offload_log(
+            child
+                .stderr
+                .take()
+                .context("Missing llama-server diagnostics")?,
+            backend_evidence.clone(),
+            collect_backend.clone(),
+        );
         let mut server = Self {
             child: Some(child),
             model_id: None,
@@ -487,6 +526,8 @@ impl Server {
             thermal_policy: policy.clone(),
             configured_gpu_layers: model.gpu_layers,
             requested_gpu_layers: gpu_layers,
+            backend_evidence,
+            collect_backend,
         };
         let mut pressure_check = Instant::now();
         loop {
@@ -525,6 +566,7 @@ impl Server {
                     .error_for_status()?;
                 server.check(cancel)?;
                 server.startup_ms = started.elapsed().as_millis();
+                server.collect_backend.store(false, Ordering::Relaxed);
                 return Ok(server);
             }
             ensure!(
@@ -540,6 +582,17 @@ impl Server {
         let Some(child) = &mut self.child else {
             return Ok(());
         };
+        let evidence = self
+            .backend_evidence
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Qwen backend evidence lock failed"))?;
+        ensure!(
+            self.requested_gpu_layers > 0
+                || (evidence.gpu_layers().is_none_or(|n| n == 0)
+                    && evidence.projector_gpu != Some(true)),
+            "llama-server reported GPU placement under CPU-only controls"
+        );
+        drop(evidence);
         ensure!(
             child.try_wait()?.is_none(),
             "llama-server exited; verify the model, projector and runtime"
@@ -626,18 +679,122 @@ impl Server {
     }
 }
 
+#[derive(Default)]
+struct BackendEvidence {
+    layer_assignments: std::collections::BTreeMap<u32, Option<bool>>,
+    offloaded_layers: Option<u32>,
+    projector_gpu: Option<bool>,
+}
+impl BackendEvidence {
+    fn gpu_layers(&self) -> Option<u32> {
+        self.offloaded_layers.or_else(|| {
+            (!self.layer_assignments.is_empty()
+                && self.layer_assignments.values().all(Option::is_some))
+            .then(|| {
+                self.layer_assignments
+                    .values()
+                    .filter(|value| **value == Some(true))
+                    .count() as u32
+            })
+        })
+    }
+    fn record(&mut self, line: &str) {
+        let device = |name: &str| {
+            let name = name.trim().to_ascii_lowercase();
+            if name.starts_with("cpu") {
+                Some(false)
+            } else if name.starts_with("mtl")
+                || name.starts_with("metal")
+                || name.starts_with("gpu")
+            {
+                Some(true)
+            } else {
+                None
+            }
+        };
+        if let Some(layers) = reported_offloaded_layers(line) {
+            self.offloaded_layers = Some(layers);
+        }
+        if let Some((index, backend)) = line
+            .split_once("load_tensors: layer")
+            .and_then(|(_, rest)| rest.split_once(" assigned to device "))
+        {
+            if let Ok(index) = index.trim().parse() {
+                self.layer_assignments
+                    .insert(index, device(backend.split(',').next().unwrap_or(backend)));
+            }
+        }
+        if let Some((_, backend)) = line.split_once("mtmd_backends: using ") {
+            self.projector_gpu = device(backend.split_whitespace().next().unwrap_or(backend));
+        }
+    }
+}
+
+fn watch_offload_log(
+    stream: impl Read + Send + 'static,
+    evidence: Arc<Mutex<BackendEvidence>>,
+    collecting: Arc<AtomicBool>,
+) {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut line = Vec::new();
+            match reader.by_ref().take(1 << 20).read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if collecting.load(Ordering::Relaxed) {
+                        let line = String::from_utf8_lossy(&line);
+                        if line.contains("load_tensors:") || line.contains("mtmd_backends:") {
+                            if let Ok(mut record) = evidence.lock() {
+                                record.record(&line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn reported_offloaded_layers(line: &str) -> Option<u32> {
+    let text = line.to_ascii_lowercase();
+    let (prefix, _) = text.split_once(" layers to gpu")?;
+    let (_, count) = prefix.rsplit_once("offloaded ")?;
+    count.split('/').next()?.trim().parse().ok()
+}
+
 fn thermal_gpu_layers(
     helper: &str,
     policy: &crate::thermal::Policy,
-    configured: u32,
+    model: &LocalModel,
     cancel: &AtomicBool,
 ) -> Result<u32> {
-    let decision = crate::thermal::dispatch(helper, policy, cancel, configured > 0, || {})?;
-    Ok(if decision == crate::thermal::Decision::CpuFallback {
-        0
-    } else {
-        configured
-    })
+    let decision = crate::thermal::dispatch(helper, policy, cancel, model.gpu_layers > 0, || {})?;
+    if model.gpu_layers > 0 && decision != crate::thermal::Decision::CpuFallback {
+        return Ok(model.gpu_layers);
+    }
+    // Zero language-model layers alone can leave the vision projector and KV cache on GPU.
+    let server = model
+        .server
+        .as_ref()
+        .and_then(|p| p.to_str())
+        .context("Missing llama-server")?;
+    let supported = MediaSandbox::default()
+        .short(server, &["--help"], cancel)
+        .is_ok_and(|help| {
+            let options = help.stdout + &help.stderr;
+            CPU_OFFLOAD_FLAGS.iter().all(|flag| options.contains(flag))
+        });
+    safety::check_cancel(cancel)?;
+    if supported {
+        return Ok(0);
+    }
+    ensure!(
+        model.gpu_layers > 0,
+        "CPU-only vision requires llama-server projector and KV offload controls"
+    );
+    crate::thermal::dispatch(helper, policy, cancel, false, || {})?;
+    Ok(model.gpu_layers)
 }
 
 fn png_data(path: &Path) -> Result<String> {
@@ -663,6 +820,10 @@ pub struct Evaluation {
     pub requested_gpu_layers: Option<u32>,
     pub thermal_cpu_fallback: Option<bool>,
     pub gpu_utilization_verified: bool,
+    pub reported_gpu_layers: Option<u32>,
+    pub reported_projector_gpu: Option<bool>,
+    pub mmproj_gpu_offload_requested: Option<bool>,
+    pub kv_gpu_offload_requested: Option<bool>,
     pub journal_retry: bool,
     pub transcript_selection_passes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1256,6 +1417,24 @@ fn measure(server: &mut Server, input: &Input<'_>, cancel: &AtomicBool) -> Resul
             .is_some()
             .then_some(server.configured_gpu_layers > 0 && server.requested_gpu_layers == 0),
         gpu_utilization_verified: false,
+        reported_gpu_layers: server
+            .backend_evidence
+            .lock()
+            .ok()
+            .and_then(|value| value.gpu_layers()),
+        reported_projector_gpu: server
+            .backend_evidence
+            .lock()
+            .ok()
+            .and_then(|value| value.projector_gpu),
+        mmproj_gpu_offload_requested: server
+            .child
+            .is_some()
+            .then_some(server.requested_gpu_layers > 0),
+        kv_gpu_offload_requested: server
+            .child
+            .is_some()
+            .then_some(server.requested_gpu_layers > 0),
         journal_retry,
         transcript_selection_passes,
         transcript_topic_quote,
@@ -1426,6 +1605,8 @@ mod tests {
             thermal_policy: crate::thermal::Policy::default(),
             configured_gpu_layers: 0,
             requested_gpu_layers: 0,
+            backend_evidence: Arc::new(Mutex::new(BackendEvidence::default())),
+            collect_backend: Arc::new(AtomicBool::new(false)),
         };
         let (endpoint, body) = server.prepare_request(json!({
             "messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}],
@@ -1441,6 +1622,25 @@ mod tests {
         assert!(body.get("cache_prompt").is_none());
     }
 
+    #[test]
+    fn recognizes_reported_layer_offload() {
+        assert_eq!(
+            reported_offloaded_layers("load_tensors: offloaded 25/25 layers to GPU"),
+            Some(25)
+        );
+        assert_eq!(
+            reported_offloaded_layers("load_tensors: offloaded 0/25 layers to GPU"),
+            Some(0)
+        );
+        assert_eq!(reported_offloaded_layers("GPU 25 requested"), None);
+        let mut evidence = BackendEvidence::default();
+        evidence.record("load_tensors: layer   0 assigned to device CPU, is_swa = 0");
+        evidence.record("mtmd_backends: using CPU backend");
+        assert_eq!(evidence.gpu_layers(), Some(0));
+        assert_eq!(evidence.projector_gpu, Some(false));
+        evidence.record("load_tensors: layer   1 assigned to device MTL0, is_swa = 0");
+        assert_eq!(evidence.gpu_layers(), Some(1));
+    }
     #[test]
     fn request_instructs_model_to_abstain_on_ambiguous_frames() {
         let image = std::env::temp_dir().join(format!("{}.png", safety::id()));

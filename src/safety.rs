@@ -7,7 +7,7 @@ use std::{
     fs::{self, File},
     io::{BufReader, Read, Write},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use uuid::Uuid;
 pub fn check_cancel(cancel: &AtomicBool) -> Result<()> {
@@ -612,6 +612,7 @@ struct Lease {
     job_cap: Option<u64>,
     charged: u64,
     external_pending: u64,
+    lowest_free: AtomicU64,
     faulted: AtomicBool,
     smb: bool,
 }
@@ -703,7 +704,9 @@ fn check_leases(
                 .checked_add(extra)
                 .and_then(|n| n.checked_add(pending))
                 .context("Storage reserve overflow")?;
-            ensure!(fs2::available_space(&lease.root)? >= required,
+            let free = fs2::available_space(&lease.root)?;
+            lease.lowest_free.fetch_min(free, Ordering::Relaxed);
+            ensure!(free >= required,
                 "Insufficient output space for reserve and pending write; partial artifacts retained");
             verify_root(&lease.root, &lease.pinned, lease.smb)?;
             Ok(())
@@ -792,6 +795,14 @@ impl RootLock {
                 .find(|l| l.id == self.lease_id)
                 .is_none_or(|l| l.faulted.load(Ordering::Relaxed))
         })
+    }
+    pub(crate) fn lowest_observed_free(&self) -> Option<u64> {
+        LEASES
+            .lock()
+            .ok()?
+            .iter()
+            .find(|lease| lease.id == self.lease_id)
+            .map(|lease| lease.lowest_free.load(Ordering::Relaxed))
     }
     pub(crate) fn budget_usage(&self) -> Result<Option<(u64, u64)>> {
         let leases = LEASES
@@ -925,6 +936,7 @@ fn lock_root_impl(
         job_cap,
         charged: 0,
         external_pending: 0,
+        lowest_free: AtomicU64::new(fs2::available_space(root)?),
         faulted: AtomicBool::new(false),
         smb,
     });

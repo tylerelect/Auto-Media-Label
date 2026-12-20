@@ -37,6 +37,9 @@ pub(crate) fn current_classification(root: &Path, m: &Media, cancel: &AtomicBool
 }
 
 fn find_classification(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Option<Saved>> {
+    if m.is_still() {
+        return pipeline::latest(root, m, Stage::Classification, None, None, cancel);
+    }
     let audio = pipeline::latest(root, m, Stage::Audio, None, None, cancel)?;
     let vision = pipeline::latest(root, m, Stage::Vision, None, None, cancel)?;
     let transcript = if let Some(audio) = &audio {
@@ -105,6 +108,9 @@ pub struct ClassificationReview {
     pub transcript_folder: Option<PathBuf>,
     pub history: Vec<Review>,
     pub food_ocr: Option<FoodOcr>,
+    pub image_metadata: Option<crate::webdav::StillMetadata>,
+    pub image_text: Option<String>,
+    pub image_ocr_id: Option<String>,
 }
 
 pub struct FoodOcr {
@@ -279,8 +285,25 @@ pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Classifica
         id: saved.artifact.id.clone(),
         tags,
         music,
+        image_metadata: classification
+            .get("image_metadata")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?,
+        image_ocr_id: ocr
+            .as_ref()
+            .filter(|_| m.is_still())
+            .map(|run| run.artifact.id.clone()),
+        image_text: if m.is_still() {
+            ocr.as_ref()
+                .map(|run| preview(&run.path.join("ocr.txt")))
+                .transpose()?
+        } else {
+            None
+        },
         food_ocr: ocr
             .as_ref()
+            .filter(|_| !m.is_still())
             .map(|ocr| FoodOcr::read(ocr, cancel))
             .transpose()?,
     })
@@ -511,8 +534,10 @@ pub fn matches_source(
     classification: Option<&str>,
     ocr: Option<&str>,
 ) -> bool {
-    record.revision == m.revision
+    record.key == m.key
+        && record.revision == m.revision
         && [classification, ocr].contains(&Some(record.classification_id.as_str()))
+        && record.ocr_id.as_deref().is_none_or(|id| ocr == Some(id))
 }
 
 pub fn history(root: &Path, m: &Media) -> Result<Vec<Review>> {

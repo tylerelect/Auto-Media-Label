@@ -82,6 +82,8 @@ struct Controller {
     paused: bool,
     serious_since: Option<std::time::Duration>,
     safe_since: Option<std::time::Duration>,
+    last_sample: Option<std::time::Duration>,
+    last_signal: Option<State>,
 }
 
 impl Controller {
@@ -93,6 +95,16 @@ impl Controller {
         policy: &Policy,
     ) -> Decision {
         use std::time::Duration;
+        // The helper has a two-second deadline; a longer gap cannot prove continuous pressure or recovery.
+        if self
+            .last_sample
+            .is_some_and(|previous| now.saturating_sub(previous) > Duration::from_secs(5))
+        {
+            self.serious_since = None;
+            self.safe_since = None;
+        }
+        self.last_sample = Some(now);
+        self.last_signal = Some(state);
         let recovery = Duration::from_secs(policy.recovery_seconds);
         let serious = Duration::from_secs(policy.serious_seconds);
         match state {
@@ -140,6 +152,16 @@ fn controller() -> &'static (std::time::Instant, std::sync::Mutex<Controller>) {
     SHARED.get_or_init(|| (Instant::now(), Mutex::new(Controller::default())))
 }
 
+/// Most recent sample from the shared processing controller; the UI never polls hardware itself.
+pub fn latest_sample() -> Option<(State, std::time::Duration)> {
+    let (start, controller) = controller();
+    let state = controller.try_lock().ok()?;
+    Some((
+        state.last_signal?,
+        start.elapsed().saturating_sub(state.last_sample?),
+    ))
+}
+
 #[derive(Debug)]
 pub struct Interrupted(State);
 
@@ -172,15 +194,12 @@ pub fn check_active(
 ) -> Result<()> {
     let signal = state(helper, cancel).unwrap_or(State::Unknown);
     crate::safety::check_cancel(cancel)?;
-    if let Err(interrupted) = active_decision(signal, cpu_fallback) {
-        let (start, state) = controller();
-        state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Thermal controller lock failed"))?
-            .update(signal, start.elapsed(), false, policy);
-        return Err(interrupted);
-    }
-    Ok(())
+    let (start, state) = controller();
+    state
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Thermal controller lock failed"))?
+        .update(signal, start.elapsed(), false, policy);
+    active_decision(signal, cpu_fallback)
 }
 
 /// Hold new work on unavailable telemetry and never fall back at Critical.
@@ -237,6 +256,12 @@ mod tests {
             c.update(State::Serious, t(1), true, &policy),
             Decision::Hold
         );
+        for now in [4, 7] {
+            assert_eq!(
+                c.update(State::Serious, t(now), true, &policy),
+                Decision::Hold
+            );
+        }
         assert_eq!(
             c.update(State::Serious, t(10), true, &policy),
             Decision::Hold
@@ -263,6 +288,9 @@ mod tests {
             Decision::Hold
         );
         assert_eq!(c.update(State::Fair, t(51), true, &policy), Decision::Hold);
+        for now in [54, 57, 60] {
+            assert_eq!(c.update(State::Fair, t(now), true, &policy), Decision::Hold);
+        }
         assert_eq!(
             c.update(State::Nominal, t(61), true, &policy),
             Decision::Preferred
@@ -279,20 +307,41 @@ mod tests {
             recovery_seconds: 20,
         };
         assert_eq!(c.update(State::Serious, t(0), true, &p), Decision::Hold);
-        assert_eq!(c.update(State::Serious, t(60), true, &p), Decision::Hold);
+        for now in (5..=60).step_by(5) {
+            assert_eq!(c.update(State::Serious, t(now), true, &p), Decision::Hold);
+        }
         p.allow_cpu_fallback = true;
         assert_eq!(
             c.update(State::Serious, t(61), true, &p),
             Decision::CpuFallback
         );
         assert_eq!(c.update(State::Fair, t(62), true, &p), Decision::Hold);
-        assert_eq!(c.update(State::Nominal, t(81), true, &p), Decision::Hold);
+        for now in [67, 72, 77, 81] {
+            assert_eq!(c.update(State::Nominal, t(now), true, &p), Decision::Hold);
+        }
         assert_eq!(
             c.update(State::Nominal, t(82), true, &p),
             Decision::Preferred
         );
         p.serious_seconds = 0;
         assert!(p.validate().is_err());
+    }
+    #[test]
+    fn missing_samples_cannot_establish_sustained_pressure_or_recovery() {
+        let mut c = Controller::default();
+        let p = Policy::default();
+        let t = Duration::from_secs;
+        assert_eq!(c.update(State::Serious, t(0), true, &p), Decision::Hold);
+        assert_eq!(c.update(State::Serious, t(30), true, &p), Decision::Hold);
+        assert_eq!(c.update(State::Nominal, t(31), true, &p), Decision::Hold);
+        assert_eq!(c.update(State::Nominal, t(61), true, &p), Decision::Hold);
+        for now in [64, 67, 70] {
+            assert_eq!(c.update(State::Nominal, t(now), true, &p), Decision::Hold);
+        }
+        assert_eq!(
+            c.update(State::Nominal, t(71), true, &p),
+            Decision::Preferred
+        );
     }
     #[test]
     fn active_units_stop_on_unsafe_pressure() {

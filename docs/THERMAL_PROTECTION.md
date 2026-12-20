@@ -1,5 +1,5 @@
 <!-- current-pilot-status -->
-> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+> **Current status (2026-12-19):** Two previously failing MP4s now have validated one-second OCR artifacts after the native container-type fix and a warmed Vision runtime. Cold Vision compiler reliability, physical storage/thermal transitions, independent classifier accuracy, and installed redesign acceptance remain open. Earlier dated results describe their original test scope. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
 
 > See [current pilot validation](PILOT_VALIDATION.md) for December 15–16 OCR and classification evidence. The acceptance requirements below still apply.
 
@@ -63,3 +63,15 @@ Do not promise instantaneous preemption. A long Whisper request cannot be interr
 The updated [Video/Image OCR and tagging design](VIDEO_IMAGE_OCR_AND_TAGGING.md) uses bounded FFmpeg extraction batches and a persistent Vision image worker. Include extraction and recognition in thermal pause checkpoints; stop scheduling new work on serious/critical pressure, avoid leaving a producer running unbounded while OCR is paused, preserve verified checkpoints and output-mount safety. GPU preference is not permission to force unsupported Apple Vision backend selection. CPU fallback only for supported runtimes under the policy above. Validate resume at 0.5, 0.7 and 1.0 s intervals with no duplicate or missing slots.
 
 Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)
+
+
+### 2026-12-19 implementation evidence
+
+The shared controller now resets sustained pressure and recovery timers on a gap exceeding five seconds. Active checks update the shared signal and the UI displays the latest sample or a stale indicator during jobs. Fake-clock stale-gap and recovery regression, supervised child interruption, synthetic real Whisper comparison, and local Qwen abstention passed. The fresh five-stage two-clip pilot did not establish actual GPU-to-CPU-to-GPU transitions or measured hardware cooling response. Those remain physical acceptance gates.
+
+
+### Controlled runtime recovery — 2026-12-19
+
+The installed llama-server supports `--no-mmproj-offload` and `--no-kv-offload`. These are now required for an explicit CPU-only or supported thermal fallback run. The process captures bounded startup placement evidence for model layers and projector, and discards subsequent logs. The runtime reports Qwen model offload and projector placement separately from the requested controls; GPU utilization remains unverified. Whisper validates CPU initialization in thermal fallback and retains the observed backend line with persistent model context.
+
+The opt-in tests use a small Swift helper that simulates sustained Serious pressure and recovery while continuing to honor the Mac's actual Critical/Unknown/Serious signals. Real local Qwen completed CPU inference with zero reported GPU layers and CPU projector, then completed recovered GPU inference with 33 reported GPU layers and GPU projector (65.17 s). Real Whisper validated its CPU initialization log and a separate recovered Metal artifact (73.82 s); the prior CPU artifact remained valid. This establishes actual model/backend placement under simulated signals. Physical thermal threshold, utilization, frequency, temperature and measured cooling remain open.

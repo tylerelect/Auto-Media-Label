@@ -757,11 +757,30 @@ pub fn gpu_confirmed(log: &str) -> bool {
     selected && !main.contains("no gpu found") && !main.contains("failed to initialize metal")
 }
 
+pub fn cpu_confirmed(log: &str) -> bool {
+    let main = log
+        .split("whisper_vad_init_from_file_with_params:")
+        .next()
+        .unwrap_or("");
+    !gpu_confirmed(main)
+        && main.lines().any(|line| {
+            line.starts_with("whisper_init_with_params_no_state:")
+                && line.split_once('=').is_some_and(|(name, value)| {
+                    name.trim_end().ends_with("use gpu")
+                        && value.split_whitespace().next() == Some("0")
+                })
+        })
+}
+
 #[cfg(test)]
 mod gpu_tests {
-    use super::gpu_confirmed;
+    use super::{cpu_confirmed, gpu_confirmed};
     #[test]
     fn distinguishes_whisper_metal_from_cpu_vad() {
+        assert!(cpu_confirmed(
+            "whisper_init_with_params_no_state: use gpu    = 0\n"
+        ));
+        assert!(!cpu_confirmed("whisper_vad_init_from_file_with_params: loading model\nwhisper_init_with_params_no_state: use gpu = 0"));
         let metal = "whisper_backend_init_gpu: using MTL0 backend\nggml_metal_init: found device: Apple M3 Max\n";
         assert!(gpu_confirmed(metal));
         assert!(gpu_confirmed(&format!("{metal}whisper_vad_init_from_file_with_params: loading VAD model\nwhisper_backend_init_gpu: no GPU found")));
@@ -965,7 +984,11 @@ pub fn transcripts(
                     log.contains("whisper_print_timings")
                         && !log.to_lowercase().contains("error:")
                         && !log.to_lowercase().contains("failed to")
-                        && (cpu_fallback || !c.whisper_settings.gpu || gpu_confirmed(&log)),
+                        && (if cpu_fallback {
+                            cpu_confirmed(&log)
+                        } else {
+                            !c.whisper_settings.gpu || gpu_confirmed(&log)
+                        }),
                     "Whisper backend or timing verification failed"
                 );
                 safety::write_new(&item.output.join("transcript.txt"), &txt)?;
@@ -1063,6 +1086,12 @@ pub fn transcripts(
             ensure!(
                 observed.into_iter().eq(0..pending.len()),
                 "Whisper did not confirm each batch input in order"
+            );
+        }
+        if !using_worker && thermal_cpu[pending[0].index] {
+            ensure!(
+                cpu_confirmed(&log),
+                "Thermal CPU execution not confirmed by Whisper logs"
             );
         }
         if c.whisper_settings.gpu && !using_worker && !thermal_cpu[pending[0].index] {

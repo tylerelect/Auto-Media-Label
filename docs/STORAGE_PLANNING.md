@@ -1,5 +1,5 @@
 <!-- current-pilot-status -->
-> **Current status (2026-12-16):** Two additional MP4s failed native OCR (`unsupportedVideo`) and raw OCR (`unknownError`). Other artifacts validated; both categories were Unknown. Earlier results below may describe historical runs. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
+> **Current status (2026-12-19):** Two previously failing MP4s now have validated one-second OCR artifacts after the native container-type fix and a warmed Vision runtime. Cold Vision compiler reliability, physical storage/thermal transitions, independent classifier accuracy, and installed redesign acceptance remain open. Earlier dated results describe their original test scope. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
 
 > See [current pilot validation](PILOT_VALIDATION.md) for December 15–16 OCR and classification evidence. The acceptance requirements below still apply.
 
@@ -66,3 +66,8 @@ Illustrative 6,282-video WAV scenario at one minute each: 12.06144 GB payload; f
 See [VIDEO_IMAGE_OCR_AND_TAGGING.md](VIDEO_IMAGE_OCR_AND_TAGGING.md). At 0.5 s expect about twice the slots of 1 s, at 0.7 s about 1.43 times (use per-video ceiling, not aggregate rounding). The explicit image extraction workflow needs a bounded scratch budget even when no final screenshots are retained. Show per-tag planned counts and recalculate after classification/review or manual overrides. No auto OCR for unapproved uncertain tags. Include `ocr.txt`, sample CSV, frame mapping and retained screenshots in shared inventory. Distinguish exact listed source bytes from generated estimates and enforced limits.
 
 Developer navigation: [Session instructions](../AGENTS.md) · [Current work queue](DEVELOPMENT_CHECKPOINT.md)
+
+
+### 2026-12-19 implementation evidence
+
+Current forecasts include a repeated-cache scenario and possible retry file count, a temporary OCR screenshot cap for the active worker, output-volume identity and guarded write allowance, and compatible prior saved-artifact size ranges across the library (separate for video and still images). The values are retained logical-byte scenarios, with missing or incompatible measurements excluded. Observed receipts aggregate reported allocation and logical bytes by filesystem device and record the lowest free-space sample from the existing safety guard. See [five-stage pilot measurements](PILOT_VALIDATION.md#fresh-five-stage-rerun-of-the-same-approved-clips--2026-12-19). A separate 96 MiB mounted disk image verified the guard stopped writes and blocked subsequent publication under a faulted lease. Exact peak scratch, real SSD/SMB failure and representative forecast fit remain open.

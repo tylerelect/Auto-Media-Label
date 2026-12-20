@@ -105,6 +105,7 @@ pub enum Processing {
     Complete,
 }
 
+#[cfg(test)]
 pub fn known_source_bytes<'a>(media: impl IntoIterator<Item = &'a Media>) -> (u128, usize) {
     media
         .into_iter()
@@ -140,7 +141,7 @@ impl Processing {
     }
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Search {
     pub text: String,
     pub folder: String,
@@ -183,7 +184,17 @@ impl Search {
             }
         }
         fn size(text: &str) -> Option<u64> {
-            let bytes = text.parse::<f64>().ok()? * 1_048_576.;
+            let lower = text.to_ascii_lowercase();
+            let (number, unit) = [
+                ("gib", 1_073_741_824.),
+                ("mib", 1_048_576.),
+                ("gb", 1_000_000_000.),
+                ("mb", 1_000_000.),
+            ]
+            .into_iter()
+            .find_map(|(suffix, factor)| lower.strip_suffix(suffix).map(|n| (n.trim(), factor)))
+            .unwrap_or((lower.as_str(), 1_048_576.));
+            let bytes = number.parse::<f64>().ok()? * unit;
             (bytes.is_finite() && bytes >= 0. && bytes < u64::MAX as f64)
                 .then_some(bytes.round() as u64)
         }
@@ -200,12 +211,12 @@ impl Search {
         let min = parse(
             &self.min_mib,
             size,
-            "Enter a nonnegative minimum size in MiB.",
+            "Enter a nonnegative minimum size (MiB by default, or MB, GB, GiB).",
         )?;
         let max = parse(
             &self.max_mib,
             size,
-            "Enter a nonnegative maximum size in MiB.",
+            "Enter a nonnegative maximum size (MiB by default, or MB, GB, GiB).",
         )?;
         if from.zip(through).is_some_and(|(a, b)| a > b) {
             return Err("From date is after Through date.");
@@ -328,6 +339,24 @@ mod tests {
         assert!(!filter.matches(&media, date, false, false));
     }
 
+    #[test]
+    fn decimal_and_binary_size_suffixes() {
+        let search = Search {
+            min_mib: "1 GB".into(),
+            max_mib: "1GiB".into(),
+            ..Search::default()
+        };
+        let filter = search.filter().unwrap();
+        assert_eq!(filter.min, Some(1_000_000_000));
+        assert_eq!(filter.max, Some(1_073_741_824));
+        assert!(Search {
+            min_mib: "2 GB".into(),
+            max_mib: "1GiB".into(),
+            ..Search::default()
+        }
+        .filter()
+        .is_err());
+    }
     #[test]
     fn totals_known_source_bytes_without_treating_missing_sizes_as_zero_files() {
         let mut first = Media {

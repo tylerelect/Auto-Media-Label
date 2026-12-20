@@ -176,6 +176,7 @@ struct Inputs<'a> {
     sound: Option<Saved>,
     audio: Option<Saved>,
     still_classification: Option<Saved>,
+    still_review: Option<crate::review::Review>,
 }
 
 /// WAV has no original container clock. Estimate its origin from the first
@@ -200,6 +201,18 @@ fn audio_origin_ms(meta: &serde_json::Value) -> Option<u64> {
 fn inputs<'a>(root: &Path, m: &'a Media, cancel: &AtomicBool) -> Result<Inputs<'a>> {
     let ocr = pipeline::latest(root, m, Stage::Ocr, None, None, cancel)?;
     if m.is_still() {
+        let still_classification =
+            pipeline::latest(root, m, Stage::Classification, None, None, cancel)?;
+        let still_review = crate::review::history(root, m)?.into_iter().find(|record| {
+            crate::review::matches_source(
+                record,
+                m,
+                still_classification
+                    .as_ref()
+                    .map(|run| run.artifact.id.as_str()),
+                ocr.as_ref().map(|run| run.artifact.id.as_str()),
+            )
+        });
         return Ok(Inputs {
             media: m,
             ocr,
@@ -207,14 +220,8 @@ fn inputs<'a>(root: &Path, m: &'a Media, cancel: &AtomicBool) -> Result<Inputs<'
             speech: None,
             sound: None,
             audio: None,
-            still_classification: pipeline::latest(
-                root,
-                m,
-                Stage::Classification,
-                None,
-                None,
-                cancel,
-            )?,
+            still_classification,
+            still_review,
         });
     }
     let legacy_ocr = if ocr.is_none() {
@@ -247,6 +254,7 @@ fn inputs<'a>(root: &Path, m: &'a Media, cancel: &AtomicBool) -> Result<Inputs<'
         sound,
         audio,
         still_classification: None,
+        still_review: None,
     })
 }
 /// Rebuild or reopen a derived index keyed by the current validated evidence lineage.
@@ -264,9 +272,9 @@ fn content_db(
     }
     let fingerprint = safety::hash_bytes(&serde_json::to_vec(&(
         if media.iter().any(Media::is_still) {
-            "content-index-v6-image-tags"
+            "content-index-v7-image-reviews"
         } else {
-            "content-index-v4"
+            "content-index-v7"
         },
         sources
             .iter()
@@ -279,6 +287,7 @@ fn content_db(
                     &i.media.key,
                     &i.media.revision,
                     &i.media.relative,
+                    &i.still_review,
                     artifacts
                         .into_iter()
                         .map(|v| v.as_ref().map(|s| (&s.artifact.id, &s.artifact.files)))
@@ -382,7 +391,13 @@ fn content_db(
                 Ok(())
             };
             add("filename", 0, 0, None, &i.media.relative)?;
-            if let Some(s) = &i.still_classification {
+            if let Some(review) = &i.still_review {
+                if review.approved {
+                    for tag in &review.labels {
+                        add("tag", 0, 0, None, tag)?;
+                    }
+                }
+            } else if let Some(s) = &i.still_classification {
                 if let Some(tags) = s.artifact.detail["tags"].as_array() {
                     for tag in tags.iter().filter_map(|tag| tag.as_str()) {
                         add("tag", 0, 0, None, tag)?;
@@ -512,6 +527,7 @@ pub const EVIDENCE_PAGE: usize = 200;
 pub fn search_evidence(
     root: &Path,
     media: &[Media],
+    allowed: Option<&std::collections::HashSet<String>>,
     scope: Scope,
     query: &str,
     key: Option<&str>,
@@ -522,11 +538,28 @@ pub fn search_evidence(
     progress: impl FnMut(usize, usize),
 ) -> Result<(Vec<Evidence>, usize)> {
     let db = content_db(root, media, cancel, progress)?;
+    if let Some(keys) = allowed {
+        // Filter the immutable index in memory; creating a snapshot for every UI filter would consume output space.
+        db.execute_batch("PRAGMA temp_store=MEMORY; CREATE TEMP TABLE allowed_media (key TEXT PRIMARY KEY) WITHOUT ROWID;")?;
+        let mut insert = db.prepare("INSERT INTO allowed_media (key) VALUES (?1)")?;
+        for key in keys {
+            safety::check_cancel(cancel)?;
+            insert.execute([key])?;
+        }
+    }
     let query = query.trim().to_lowercase();
     let key = key.unwrap_or("");
     let scope = scope.key();
     let anchor = anchor.unwrap_or(0);
     let filter="WHERE (?1='' OR source=?1 OR (?1='ocr' AND source IN ('ocr_alt','ocr_legacy','ocr_image','ocr_image_alt'))) AND instr(folded,?2)>0 AND (?3='' OR (key=?3 AND source!='filename')) AND (end>=?4 OR requested_end>=?4 OR time_basis='audio_relative') AND (source NOT IN ('ocr_alt','ocr_image_alt') OR ?2!='') AND ((source IN ('ocr','ocr_alt','ocr_legacy','ocr_image','ocr_image_alt') AND ?5) OR (source='speech' AND ?6) OR (source='sound' AND ?7) OR source IN ('filename','tag'))";
+    let filter = format!(
+        "{filter}{}",
+        if allowed.is_some() {
+            " AND key IN (SELECT key FROM allowed_media)"
+        } else {
+            ""
+        }
+    );
     // SQLite instr treats an empty needle as a match; underscores and percent are literal.
     let count: u64 = db.query_row(
         &format!("SELECT count(*) FROM evidence {filter}"),

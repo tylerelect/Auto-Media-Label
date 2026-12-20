@@ -259,6 +259,7 @@ mod tests {
         let (hits, total) = crate::index::search_evidence(
             &root,
             std::slice::from_ref(&m),
+            None,
             crate::index::Scope::Ocr,
             "alpha",
             None,
@@ -270,6 +271,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(total, 2);
+        let before = std::fs::read_dir(root.join("content-index/snapshots"))
+            .unwrap()
+            .count();
+        let allowed = std::collections::HashSet::new();
+        let (_, filtered_total) = crate::index::search_evidence(
+            &root,
+            std::slice::from_ref(&m),
+            Some(&allowed),
+            crate::index::Scope::Ocr,
+            "alpha",
+            None,
+            None,
+            [true; 3],
+            0,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(filtered_total, 0);
+        assert_eq!(
+            std::fs::read_dir(root.join("content-index/snapshots"))
+                .unwrap()
+                .count(),
+            before
+        );
+
         assert!(hits.iter().all(|h| h.time_basis == "image"
             && h.requested_start.is_none()
             && h.requested_end.is_none()));

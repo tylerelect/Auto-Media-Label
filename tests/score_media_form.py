@@ -53,6 +53,24 @@ class MediaFormScoreTests(unittest.TestCase):
         self.assertLess(score.metric(10, 10)['wilson_95'][0], .99)
         self.assertGreaterEqual(score.metric(500, 500)['wilson_95'][0], .99)
 
+    def test_category_tag_and_confidence_metrics(self):
+        ref, pred = self.fixture()
+        for row in ref['items']:
+            row.update(primary_category='Other', tags=['speech', 'music'])
+        for row in pred['items']:
+            row.update(primary_category='Other', tags=['speech', 'incorrect'],
+                       tag_confidences={'speech': .9, 'incorrect': .8})
+        pred['items'][0]['primary_category'] = 'Unknown'
+        report = score.evaluate(ref, pred)['categories_and_tags']
+        self.assertEqual(report['primary_category_accuracy']['numerator'], 6)
+        self.assertEqual(report['tag_micro_precision']['rate'], .5)
+        self.assertEqual(report['tag_micro_recall']['rate'], .5)
+        self.assertAlmostEqual(report['tag_confidence_brier_score'], .325)
+        self.assertEqual(report['per_tag']['incorrect']['precision']['rate'], 0.)
+        del pred['items'][0]['tags']
+        with self.assertRaisesRegex(ValueError, 'invalid tags'):
+            score.evaluate(ref, pred)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -14,6 +14,7 @@ mod ocr;
 mod ocr_policy;
 mod photoprism;
 mod pipeline;
+mod player;
 mod process;
 mod queue;
 mod reuse_preview;
@@ -61,6 +62,7 @@ struct Row {
     media: Media,
     compatible: [bool; 5],
     stage_paths: [Option<PathBuf>; 5],
+    observed_stage_bytes: [Option<u64>; 5],
     date: Option<library::Date>,
     audio: bool,
     transcript: bool,
@@ -166,6 +168,7 @@ enum Msg {
     MediaRow(Box<Row>),
     ReviewLoaded(Box<(Media, review::ClassificationReview)>),
     ReviewStatus(String),
+    PlaybackStatus(String),
     Evidence(Vec<index::Evidence>, usize),
     EvidenceError(String),
     SyncPreview(Box<serde_json::Value>),
@@ -366,9 +369,27 @@ fn media_row(
             }
         }
         safety::check_cancel(cancel)?;
+        let decision = review::history(root, m)?.into_iter().find(|record| {
+            review::matches_source(
+                record,
+                m,
+                classification.as_ref().map(|r| r.artifact.id.as_str()),
+                saved.as_ref().map(|r| r.artifact.id.as_str()),
+            )
+        });
+        let approved = decision.as_ref().filter(|r| r.approved);
         return Ok(Row {
             media: m.clone(),
             compatible,
+            observed_stage_bytes: [
+                None,
+                None,
+                None,
+                saved.as_ref().and_then(storage_plan::observed_stage_bytes),
+                classification
+                    .as_ref()
+                    .and_then(storage_plan::observed_stage_bytes),
+            ],
             stage_paths: [
                 None,
                 None,
@@ -380,19 +401,23 @@ fn media_row(
             audio: false,
             transcript: false,
             tags: classification.is_some(),
-            category: classification.as_ref().map(|_| "Unknown".into()),
+            category: approved
+                .and_then(|r| r.category.clone())
+                .or_else(|| classification.as_ref().map(|_| "Unknown".into())),
             vision_frames: None,
             ocr_samples: saved.as_ref().map(|_| (1, 1)),
             legacy_ocr_samples: None,
-            tag_names: classification
-                .as_ref()
-                .and_then(|run| run.artifact.detail["tags"].as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|tag| tag.as_str().map(str::to_owned))
-                .collect(),
+            tag_names: approved.map(|r| r.labels.clone()).unwrap_or_else(|| {
+                classification
+                    .as_ref()
+                    .and_then(|run| run.artifact.detail["tags"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|tag| tag.as_str().map(str::to_owned))
+                    .collect()
+            }),
             review: false,
-            approval: None,
+            approval: decision.map(|r| r.approved),
             duration: None,
             audio_duration: None,
             video_duration: None,
@@ -484,6 +509,14 @@ fn media_row(
     Ok(Row {
         media: m.clone(),
         compatible,
+        observed_stage_bytes: [
+            audio.as_ref(),
+            tr,
+            latest_vision,
+            ocr.as_ref(),
+            classification,
+        ]
+        .map(|run| run.and_then(storage_plan::observed_stage_bytes)),
         stage_paths: [
             audio.as_ref().map(|r| r.path.clone()),
             tr.map(|r| r.path.clone()),
@@ -541,6 +574,42 @@ fn media_row(
             && journal::known_no_audio(root, m).unwrap_or(false),
     })
 }
+fn vision_ocr_readiness(c: &Config, cancel: &AtomicBool) -> Result<String> {
+    let sandbox = process::MediaSandbox::default();
+    let profile = sandbox.short(&c.native_helper, &["ocr-profile"], cancel)?;
+    let profile: serde_json::Value = serde_json::from_str(&profile.stdout)?;
+    let revision = profile["revision"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .context("Invalid Vision OCR revision")?;
+    ensure!(
+        profile["raw_frame_protocol"].as_u64() == Some(2),
+        "Rebuild the native helper for streaming OCR protocol 2"
+    );
+    let smoke = sandbox.short(&c.native_helper, &["ocr-smoke"], cancel);
+    #[cfg(target_os = "macos")]
+    let smoke = smoke.or_else(|error| {
+        safety::check_cancel(cancel)?;
+        let bundled = bundle_resources(std::env::current_exe().ok().as_deref())
+            .map(|resources| resources.join(&Config::default().native_helper));
+        let helper = safety::resolve_executable(&c.native_helper)?;
+        if bundled.and_then(|path| path.canonicalize().ok()).as_ref() != Some(&helper) {
+            return Err(error.context("Synthetic cache warmup requires the bundled helper"));
+        }
+        process::warm_synthetic_ocr(&helper, cancel)
+            .with_context(|| format!("Strict Vision OCR smoke failed: {error:#}"))?;
+        sandbox.short(&c.native_helper, &["ocr-smoke"], cancel)
+    });
+    let smoke: serde_json::Value = serde_json::from_str(&smoke?.stdout)?;
+    ensure!(
+        smoke["recognized"] == true
+            && smoke["revision"].as_u64() == Some(revision)
+            && smoke["lines"].as_u64().is_some_and(|count| count > 0),
+        "Vision OCR failed the in-memory text recognition check"
+    );
+    Ok(format!("Text recognition verified · revision {revision}"))
+}
+
 fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
     let mut ok = check(
         tx,
@@ -581,6 +650,11 @@ fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
             }),
     );
     ok &= b;
+    check(
+        tx,
+        "FFplay (optional playback)",
+        player::resolve_ffplay(c).map(|path| path.display().to_string()),
+    );
     ok &= check(
         tx,
         "Output and free space",
@@ -619,29 +693,14 @@ fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
         pipeline::validate_wav(c, Path::new(&c.fixture), Some(2.), cancel, || Ok(()))
             .map(|d| format!("{d:.2}s PCM WAV fully decoded")),
     );
-    check(
-        tx,
-        "Apple Vision OCR",
-        process::MediaSandbox::default()
-            .short(&c.native_helper, &["ocr-profile"], cancel)
-            .and_then(|o| {
-                let v: serde_json::Value = serde_json::from_str(&o.stdout)?;
-                let revision = v["revision"]
-                    .as_u64()
-                    .filter(|n| *n > 0)
-                    .context("Invalid Vision OCR revision")?;
-                ensure!(
-                    v["raw_frame_protocol"].as_u64() == Some(2),
-                    "Rebuild the native helper for streaming OCR protocol 2"
-                );
-                Ok(format!("Accurate recognition · revision {revision}"))
-            }),
-    );
+    let ocr_ready = check(tx, "Apple Vision OCR", vision_ocr_readiness(c, cancel));
     check(
         tx,
         "Apple Vision still OCR",
-        still_ocr::Profile::read(c, cancel)
-            .map(|_| "Bounded image-worker protocol available; recognition not yet tested".into()),
+        still_ocr::Profile::read(c, cancel).and_then(|_| {
+            ensure!(ocr_ready, "Vision OCR recognition check failed");
+            Ok("Image-worker protocol and text recognition verified".into())
+        }),
     );
     if c.whisper_settings.gpu {
         ok &= check(
@@ -1111,16 +1170,22 @@ fn worker(
                     bounded_probe: row.is_some_and(|r| r.storage_probe.is_some()),
                     known_silent: row.is_some_and(|r| r.no_audio),
                     saved: row.map(|r| r.saved_stages()).unwrap_or([false; 5]),
+                    observed_stage_bytes: row.map(|r| r.observed_stage_bytes).unwrap_or([None; 5]),
                     interval_ms: (!m.is_still()).then(|| c.ocr_interval(m)),
                 };
                 (m.key.clone(), m.revision.clone(), input)
             })
             .collect();
-        let forecast = storage_plan::forecast(
+        let mut forecast = storage_plan::forecast(
             &c,
             &stages,
             force,
             planned.iter().map(|(_, _, input)| *input),
+        );
+        forecast.use_library_observations(
+            forecast_rows
+                .iter()
+                .map(|r| (r.media.kind, r.saved_stages(), r.observed_stage_bytes)),
         );
         let forecast_receipt =
             queue.record_preflight(&c, free, &stages, force, &planned, &forecast)?;
@@ -1551,9 +1616,10 @@ fn worker(
         let budget = _lock.budget_usage()?;
         // On a failed lease, never attempt a terminal write to a replacement root.
         if !_lock.faulted() {
-            let retained = storage_totals
+            let mut retained = storage_totals
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Storage observation lock poisoned"))?;
+            retained.lowest_observed_free = _lock.lowest_observed_free();
             queue.record_preflight_end(
                 &forecast_receipt,
                 final_free,
@@ -1608,6 +1674,85 @@ enum FolderTarget {
     Output,
 }
 
+#[derive(Clone, Copy, Default)]
+struct RowSummary {
+    total: usize,
+    still: usize,
+    source_bytes: u128,
+    unknown_sizes: usize,
+    processing: [usize; 3],
+    compatible: [usize; 5],
+    saved: [usize; 5],
+    stage_status: [[usize; 3]; 5],
+}
+impl RowSummary {
+    fn from_rows<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Self {
+        let mut summary = Self::default();
+        for row in rows {
+            summary.total += 1;
+            summary.still += usize::from(row.media.is_still());
+            if let Some(bytes) = row.media.bytes {
+                summary.source_bytes += u128::from(bytes);
+            } else {
+                summary.unknown_sizes += 1;
+            }
+            summary.processing[match row.processing() {
+                library::Processing::Unprocessed => 0,
+                library::Processing::Partial => 1,
+                _ => 2,
+            }] += 1;
+            for (index, done) in row.saved_stages().into_iter().enumerate() {
+                summary.compatible[index] += usize::from(done);
+                summary.saved[index] += usize::from(row.stage_paths[index].is_some());
+                summary.stage_status[index][match row.stage_status(index) {
+                    "Done" | "N/A" => 0,
+                    "Pending" => 2,
+                    _ => 1,
+                }] += 1;
+            }
+        }
+        summary
+    }
+}
+#[derive(PartialEq)]
+struct LibraryViewKey {
+    generation: u64,
+    len: usize,
+    search: library::Search,
+    folder: Option<String>,
+    processing: library::Processing,
+    category: String,
+    tag: String,
+}
+
+#[derive(PartialEq)]
+struct OcrViewKey {
+    tags: String,
+    kind: u8,
+    saved: Option<bool>,
+    match_all: bool,
+    provisional: bool,
+    rules: Vec<u8>,
+}
+struct OcrView {
+    shared: Arc<Vec<usize>>,
+    key: OcrViewKey,
+    matches: Vec<usize>,
+    match_keys: HashSet<String>,
+    recommended: Vec<String>,
+}
+
+#[derive(PartialEq)]
+struct ForecastKey {
+    generation: u64,
+    len: usize,
+    selected: HashSet<String>,
+    config: Vec<u8>,
+    plan: Vec<Stage>,
+    force: bool,
+    all_if_empty: bool,
+}
+
 struct App {
     config: Config,
     config_path: String,
@@ -1622,9 +1767,7 @@ struct App {
     confirm_library: bool,
     ocr_tag: String,
     ocr_kind: u8,
-    ocr_search: library::Search,
     ocr_saved_filter: Option<bool>,
-    ocr_category: String,
     ocr_and_tags: bool,
     ocr_provisional: bool,
     example_stages: [bool; 5],
@@ -1638,6 +1781,12 @@ struct App {
     whisper_preset_status: String,
     checks: Vec<Check>,
     rows: Vec<Row>,
+    rows_generation: u64,
+    library_view: Option<(LibraryViewKey, Arc<Vec<usize>>, RowSummary)>,
+    ocr_view: Option<Arc<OcrView>>,
+    all_summary: std::cell::RefCell<Option<(u64, usize, RowSummary)>>,
+    selected_summary: std::cell::RefCell<Option<(u64, usize, HashSet<String>, RowSummary)>>,
+    forecast_view: std::cell::RefCell<Option<(ForecastKey, storage_plan::Forecast)>>,
     selected: HashSet<String>,
     logs: Vec<String>,
     rx: Option<mpsc::Receiver<Msg>>,
@@ -1666,6 +1815,7 @@ struct App {
     review_labels: String,
     review_note: String,
     review_status: String,
+    playback_status: String,
     approved_category: String,
     review_food_ocr: Option<String>,
     category_filter: String,
@@ -1745,9 +1895,7 @@ impl App {
             confirm_library: false,
             ocr_tag: String::new(),
             ocr_kind: 0,
-            ocr_search: library::Search::default(),
             ocr_saved_filter: None,
-            ocr_category: String::new(),
             ocr_and_tags: false,
             ocr_provisional: false,
             example_stages: [true, true, false, false, true],
@@ -1761,6 +1909,12 @@ impl App {
             whisper_preset_status: String::new(),
             checks: vec![],
             rows: vec![],
+            rows_generation: 0,
+            library_view: None,
+            ocr_view: None,
+            all_summary: std::cell::RefCell::new(None),
+            selected_summary: std::cell::RefCell::new(None),
+            forecast_view: std::cell::RefCell::new(None),
             selected: HashSet::new(),
             logs: vec![log],
             rx: None,
@@ -1789,6 +1943,7 @@ impl App {
             review_labels: String::new(),
             review_note: String::new(),
             review_status: String::new(),
+            playback_status: String::new(),
             approved_category: String::new(),
             review_food_ocr: None,
             category_filter: String::new(),
@@ -1957,6 +2112,7 @@ impl App {
                             .find(|row| row.media.key == key && row.media.revision == revision)
                         {
                             row.storage_probe = Some(probe);
+                            self.rows_generation += 1;
                         }
                     }
                     Ok(Msg::StorageBound(identity)) => {
@@ -1980,6 +2136,7 @@ impl App {
                         self.selected
                             .retain(|key| r.iter().any(|row| &row.media.key == key));
                         self.rows = r;
+                        self.rows_generation += 1;
                         if self.folder_scope.as_ref().is_some_and(|folder| {
                             !self
                                 .rows
@@ -2000,6 +2157,7 @@ impl App {
                                 updated.storage_probe = row.storage_probe;
                             }
                             *row = *updated;
+                            self.rows_generation += 1;
                         }
                     }
                     Ok(Msg::ReviewLoaded(loaded)) => {
@@ -2009,7 +2167,9 @@ impl App {
                                 record,
                                 &media,
                                 Some(&review.id),
-                                review.food_ocr.as_ref().map(|ocr| ocr.id.as_str()),
+                                review.image_ocr_id.as_deref().or_else(|| {
+                                    review.food_ocr.as_ref().map(|ocr| ocr.id.as_str())
+                                }),
                             )
                         });
                         self.review_food_ocr = None;
@@ -2032,6 +2192,7 @@ impl App {
                         self.review_data = Some(review);
                     }
                     Ok(Msg::ReviewStatus(message)) => self.review_status = message,
+                    Ok(Msg::PlaybackStatus(message)) => self.playback_status = message,
                     Ok(Msg::Evidence(evidence, total)) => {
                         self.evidence = evidence;
                         self.evidence_total = total;
@@ -2512,8 +2673,8 @@ impl App {
                 ("Extension", &mut search.extension, "mp4"),
                 ("Filename date from", &mut search.from, "YYYY-MM-DD"),
                 ("Through", &mut search.through, "YYYY-MM-DD"),
-                ("Minimum size (MiB)", &mut search.min_mib, "Any"),
-                ("Maximum size (MiB)", &mut search.max_mib, "Any"),
+                ("Minimum size", &mut search.min_mib, "e.g. 1 GB"),
+                ("Maximum size", &mut search.max_mib, "MiB by default"),
             ] {
                 ui.horizontal(|ui| {
                     ui.label(label);
@@ -2535,8 +2696,39 @@ impl App {
         changed
     }
 
-    fn show_library_page(&mut self, ui: &mut egui::Ui, busy: bool) {
-        const PAGE_SIZE: usize = 50;
+    fn summary(&self, selected: bool) -> RowSummary {
+        if !selected || self.selected.is_empty() {
+            let mut cache = self.all_summary.borrow_mut();
+            if cache.as_ref().is_none_or(|(version, len, _)| {
+                *version != self.rows_generation || *len != self.rows.len()
+            }) {
+                *cache = Some((
+                    self.rows_generation,
+                    self.rows.len(),
+                    RowSummary::from_rows(&self.rows),
+                ));
+            }
+            return cache.as_ref().unwrap().2;
+        }
+        let mut cache = self.selected_summary.borrow_mut();
+        if cache.as_ref().is_none_or(|(version, len, keys, _)| {
+            *version != self.rows_generation || *len != self.rows.len() || keys != &self.selected
+        }) {
+            *cache = Some((
+                self.rows_generation,
+                self.rows.len(),
+                self.selected.clone(),
+                RowSummary::from_rows(
+                    self.rows
+                        .iter()
+                        .filter(|r| self.selected.contains(&r.media.key)),
+                ),
+            ));
+        }
+        cache.as_ref().unwrap().3
+    }
+
+    fn shared_media_filters(&mut self, ui: &mut egui::Ui, show_sort: bool) -> bool {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
             ui.label("Library folder");
@@ -2566,14 +2758,15 @@ impl App {
                 });
         });
         changed |= Self::media_search_filters(ui, &mut self.search);
+        let summary = self.summary(false);
         ui.horizontal_wrapped(|ui| {
             ui.label("Processing");
-            for state in library::Processing::ALL {
-                let count = self
-                    .rows
-                    .iter()
-                    .filter(|r| state == library::Processing::All || r.processing() == state)
-                    .count();
+            for (state, count) in library::Processing::ALL.into_iter().zip([
+                summary.total,
+                summary.processing[0],
+                summary.processing[1],
+                summary.processing[2],
+            ]) {
                 changed |= ui
                     .selectable_value(
                         &mut self.processing_filter,
@@ -2584,15 +2777,17 @@ impl App {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("library-sort")
-                .selected_text(self.search.sort.label())
-                .show_ui(ui, |ui| {
-                    for sort in library::Sort::ALL {
-                        changed |= ui
-                            .selectable_value(&mut self.search.sort, sort, sort.label())
-                            .changed();
-                    }
-                });
+            if show_sort {
+                egui::ComboBox::from_id_salt("library-sort")
+                    .selected_text(self.search.sort.label())
+                    .show_ui(ui, |ui| {
+                        for sort in library::Sort::ALL {
+                            changed |= ui
+                                .selectable_value(&mut self.search.sort, sort, sort.label())
+                                .changed();
+                        }
+                    });
+            }
             if ui.button("Reset search").clicked() {
                 self.search = library::Search::default();
                 self.folder_scope = None;
@@ -2630,52 +2825,87 @@ impl App {
             ui.label("Tag contains");
             changed |= ui.text_edit_singleline(&mut self.tag_filter).changed();
         });
-        if changed {
+        changed
+    }
+
+    fn filtered_media(&mut self) -> Result<(Arc<Vec<usize>>, RowSummary), &'static str> {
+        let filter = self.search.filter()?;
+        let key = LibraryViewKey {
+            generation: self.rows_generation,
+            len: self.rows.len(),
+            search: self.search.clone(),
+            folder: self.folder_scope.clone(),
+            processing: self.processing_filter,
+            category: self.category_filter.clone(),
+            tag: self.tag_filter.clone(),
+        };
+        if self
+            .library_view
+            .as_ref()
+            .is_none_or(|(old, _, _)| old != &key)
+        {
+            let tag_query = self.tag_filter.trim().to_lowercase();
+            let mut filtered: Vec<_> = self
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| filter.matches(&r.media, r.date, r.transcript, r.tags))
+                .filter(|(_, r)| {
+                    self.folder_scope
+                        .as_ref()
+                        .is_none_or(|folder| Path::new(&r.media.relative).starts_with(folder))
+                })
+                .filter(|(_, r)| {
+                    self.processing_filter == library::Processing::All
+                        || r.processing() == self.processing_filter
+                })
+                .filter(|(_, r)| {
+                    self.category_filter.is_empty()
+                        || r.category.as_deref() == Some(self.category_filter.as_str())
+                })
+                .filter(|(_, r)| {
+                    tag_query.is_empty()
+                        || r.tag_names
+                            .iter()
+                            .any(|t| t.to_lowercase().contains(&tag_query))
+                })
+                .collect();
+            use library::Sort;
+            use std::cmp::Reverse;
+            match self.search.sort {
+                Sort::Path => filtered.sort_by_key(|(_, r)| r.media.relative.as_str()),
+                Sort::Newest => filtered.sort_by_key(|(_, r)| (r.date.is_none(), Reverse(r.date))),
+                Sort::Oldest => filtered.sort_by_key(|(_, r)| (r.date.is_none(), r.date)),
+                Sort::Largest => {
+                    filtered.sort_by_key(|(_, r)| (r.media.bytes.is_none(), Reverse(r.media.bytes)))
+                }
+                Sort::Smallest => {
+                    filtered.sort_by_key(|(_, r)| (r.media.bytes.is_none(), r.media.bytes))
+                }
+            }
+            let summary = RowSummary::from_rows(filtered.iter().map(|(_, row)| *row));
+            self.library_view = Some((
+                key,
+                Arc::new(filtered.into_iter().map(|(i, _)| i).collect()),
+                summary,
+            ));
+        }
+        let (_, filtered, summary) = self.library_view.as_ref().unwrap();
+        Ok((filtered.clone(), *summary))
+    }
+
+    fn show_library_page(&mut self, ui: &mut egui::Ui, busy: bool) {
+        const PAGE_SIZE: usize = 50;
+        if self.shared_media_filters(ui, true) {
             self.library_page = 0;
         }
-        let filter = match self.search.filter() {
-            Ok(filter) => filter,
+        let (filtered, summary) = match self.filtered_media() {
+            Ok(filtered) => filtered,
             Err(error) => {
                 ui.colored_label(egui::Color32::YELLOW, error);
                 return;
             }
         };
-        let tag_query = self.tag_filter.trim().to_lowercase();
-        let mut filtered: Vec<_> = self
-            .rows
-            .iter()
-            .filter(|r| filter.matches(&r.media, r.date, r.transcript, r.tags))
-            .filter(|r| {
-                self.folder_scope
-                    .as_ref()
-                    .is_none_or(|folder| Path::new(&r.media.relative).starts_with(folder))
-            })
-            .filter(|r| {
-                self.processing_filter == library::Processing::All
-                    || r.processing() == self.processing_filter
-            })
-            .filter(|r| {
-                self.category_filter.is_empty()
-                    || r.category.as_deref() == Some(self.category_filter.as_str())
-            })
-            .filter(|r| {
-                tag_query.is_empty()
-                    || r.tag_names
-                        .iter()
-                        .any(|t| t.to_lowercase().contains(&tag_query))
-            })
-            .collect();
-        use library::Sort;
-        use std::cmp::Reverse;
-        match self.search.sort {
-            Sort::Path => filtered.sort_by_key(|r| r.media.relative.as_str()),
-            Sort::Newest => filtered.sort_by_key(|r| (r.date.is_none(), Reverse(r.date))),
-            Sort::Oldest => filtered.sort_by_key(|r| (r.date.is_none(), r.date)),
-            Sort::Largest => {
-                filtered.sort_by_key(|r| (r.media.bytes.is_none(), Reverse(r.media.bytes)))
-            }
-            Sort::Smallest => filtered.sort_by_key(|r| (r.media.bytes.is_none(), r.media.bytes)),
-        }
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -2684,12 +2914,12 @@ impl App {
                 )
                 .clicked()
             {
-                self.selected = filtered.iter().map(|r| r.media.key.clone()).collect();
+                self.selected = filtered
+                    .iter()
+                    .map(|&i| self.rows[i].media.key.clone())
+                    .collect();
             }
-            let unfinished = filtered
-                .iter()
-                .filter(|r| r.processing() != library::Processing::Complete)
-                .count();
+            let unfinished = summary.total - summary.processing[2];
             if ui
                 .add_enabled(
                     !busy && unfinished > 0,
@@ -2699,6 +2929,7 @@ impl App {
             {
                 self.selected = filtered
                     .iter()
+                    .map(|&i| &self.rows[i])
                     .filter(|r| r.processing() != library::Processing::Complete)
                     .map(|r| r.media.key.clone())
                     .collect();
@@ -2706,6 +2937,7 @@ impl App {
             let hidden = self.selected.len().saturating_sub(
                 filtered
                     .iter()
+                    .map(|&i| &self.rows[i])
                     .filter(|r| self.selected.contains(&r.media.key))
                     .count(),
             );
@@ -2713,16 +2945,18 @@ impl App {
                 ui.label(format!("{hidden} selected outside these filters"));
             }
         });
-        let batch = self
-            .rows
-            .iter()
-            .filter(|row| self.selected.is_empty() || self.selected.contains(&row.media.key));
-        let (known_bytes, unknown_sizes) =
-            library::known_source_bytes(batch.clone().map(|r| &r.media));
+        let batch = self.summary(true);
         ui.label(format!(
-            "Listed source size · {} files · {} · {unknown_sizes} unknown",
-            batch.count(),
-            library::source_size(known_bytes),
+            "Matching sources · {} files · {} · {} unknown",
+            summary.total,
+            library::source_size(summary.source_bytes),
+            summary.unknown_sizes
+        ));
+        ui.label(format!(
+            "Listed source size · {} files · {} · {} unknown",
+            batch.total,
+            library::source_size(batch.source_bytes),
+            batch.unknown_sizes
         ));
         ui.label("Sizes use WebDAV listing metadata. Generated output size is unknown until processing completes.");
         if filtered.is_empty() {
@@ -2754,15 +2988,11 @@ impl App {
                 self.library_page += 1;
             }
         });
-        let mut saved_counts = [0; 5];
-        for row in &filtered {
-            for (count, path) in saved_counts.iter_mut().zip(&row.stage_paths) {
-                *count += usize::from(path.is_some());
-            }
-        }
+        let saved_counts = summary.saved;
         ui.label(format!("Saved results in matches · WAV {} · Speech {} · Frames {} · OCR {} · Classification {}",
             saved_counts[0], saved_counts[1], saved_counts[2], saved_counts[3], saved_counts[4]));
         ui.small("Done = compatible · Saved = validated, reuse rechecked on Run · Legacy = earlier OCR · N/A = not applicable");
+        let mut playback = None;
         egui::ScrollArea::horizontal()
             .id_salt("library-columns")
             .show(ui, |ui| {
@@ -2788,9 +3018,10 @@ impl App {
                     }
                     ui.end_row();
                     for r in filtered
-                        .into_iter()
+                        .iter()
                         .skip(self.library_page * PAGE_SIZE)
                         .take(PAGE_SIZE)
+                        .map(|&i| &self.rows[i])
                     {
                         let mut selected = self.selected.contains(&r.media.key);
                         let path = Path::new(&r.media.relative);
@@ -2810,17 +3041,19 @@ impl App {
                                     .changed()
                             })
                             .inner;
-                        let clicked = ui
+                        let response = ui
                             .push_id((&r.media.key, "file"), |ui| {
                                 ui.add_sized(
                                     [190., 22.],
                                     egui::Button::new(filename).selected(selected).truncate(),
                                 )
                                 .on_hover_text(&r.media.relative)
-                                .clicked()
                             })
                             .inner;
-                        if clicked {
+                        if response.double_clicked() && !busy && !r.media.is_still() {
+                            playback = Some(r.media.clone());
+                        }
+                        if response.clicked() {
                             if ui.input(|input| input.modifiers.command) {
                                 selected = !selected;
                             } else {
@@ -2890,16 +3123,58 @@ impl App {
                     }
                 });
             });
+        if let Some(media) = playback {
+            self.start_playback(media, None, false);
+        }
     }
 }
 impl App {
-    fn start_review(&mut self, media: Media, action: ReviewAction) {
+    fn start_playback(&mut self, media: Media, at: Option<(u64, bool)>, preview: bool) {
         if self.rx.is_some() || self.folder_picker.is_some() {
             return;
         }
-        if media.is_still() {
-            self.review_status =
-                "Still-image tag review is not yet implemented; use manual OCR selection.".into();
+        let (tx, rx) = mpsc::channel();
+        let config = self.config.clone();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        self.active_job = Job::Load;
+        self.playback_status.clear();
+        self.rx = Some(rx);
+        self.progress = (
+            if preview {
+                "Opening preview"
+            } else {
+                "Opening playback"
+            }
+            .into(),
+            0.,
+        );
+        self.stage_progress = None;
+        self.scan_count = None;
+        thread::spawn(move || {
+            let result = Dav::connect(&config, &cancel).and_then(|dav| {
+                player::play(
+                    &config,
+                    root(&config).ok().as_deref(),
+                    &dav,
+                    &media,
+                    at,
+                    preview,
+                    &cancel,
+                )
+            });
+            let message = match &result {
+                Ok(()) => "Playback closed".into(),
+                Err(error) => format!("Playback: {error:#}"),
+            };
+            let _ = tx.send(Msg::Status(message.clone()));
+            let _ = tx.send(Msg::PlaybackStatus(message));
+            let _ = tx.send(Msg::Done(result.is_ok()));
+        });
+    }
+
+    fn start_review(&mut self, media: Media, action: ReviewAction) {
+        if self.rx.is_some() || self.folder_picker.is_some() {
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -2914,7 +3189,7 @@ impl App {
             self.sync_preview = None;
         }
         self.active_job = Job::Load;
-        self.progress = ("Reviewing selected video".into(), 0.);
+        self.progress = ("Reviewing selected media".into(), 0.);
         self.scan_count = None;
         self.stage_progress = None;
         self.rx = Some(rx);
@@ -3006,8 +3281,23 @@ impl App {
             }
         }
         if let (Some(media), Some(data)) = (&self.review_media, &self.review_data) {
-            let ocr_only = data.food_ocr.as_ref().is_some_and(|ocr| ocr.id == data.id);
+            let ocr_only = data.food_ocr.as_ref().is_some_and(|ocr| ocr.id == data.id)
+                || (media.is_still() && data.image_metadata.is_none());
             ui.label(&media.relative);
+            if let Some(metadata) = &data.image_metadata {
+                ui.label(format!(
+                    "{} × {} px · camera metadata: {} · screenshot metadata: {}",
+                    metadata.width,
+                    metadata.height,
+                    metadata.camera_metadata,
+                    metadata.screenshot_metadata
+                ));
+            }
+            if let Some(text) = &data.image_text {
+                ui.collapsing("Image text", |ui| {
+                    ui.label(text);
+                });
+            }
             if !ocr_only {
                 ui.label(format!("Suggested category: {}", data.category));
                 ui.label(format!("Semantic analysis: {}", data.semantic_status));
@@ -3020,14 +3310,16 @@ impl App {
             if let Some(tone) = &data.apparent_tone {
                 ui.label(format!("Apparent transcript tone · {tone}"));
             }
-            let format = match data.sf_status {
-                Some(true) => "Short form",
-                Some(false) => "Non-short form",
-                None => "Format unknown",
-            };
-            let badge = ui.label(format);
-            if let Some(basis) = &data.sf_basis {
-                badge.on_hover_text(basis);
+            if !media.is_still() {
+                let format = match data.sf_status {
+                    Some(true) => "Short form",
+                    Some(false) => "Non-short form",
+                    None => "Format unknown",
+                };
+                let badge = ui.label(format);
+                if let Some(basis) = &data.sf_basis {
+                    badge.on_hover_text(basis);
+                }
             }
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -3159,7 +3451,9 @@ impl App {
                                     record,
                                     media,
                                     Some(&data.id),
-                                    data.food_ocr.as_ref().map(|ocr| ocr.id.as_str()),
+                                    data.image_ocr_id.as_deref().or_else(|| {
+                                        data.food_ocr.as_ref().map(|ocr| ocr.id.as_str())
+                                    }),
                                 ) {
                                     "Current evidence"
                                 } else {
@@ -3223,10 +3517,11 @@ impl App {
                     if ui.button("Approve").clicked() {
                         requested = Some(ReviewAction::Approve {
                             id: data.id.clone(),
-                            ocr_id: self
-                                .review_food_ocr
-                                .clone()
-                                .filter(|_| self.approved_category == food_category),
+                            ocr_id: data.image_ocr_id.clone().or_else(|| {
+                                self.review_food_ocr
+                                    .clone()
+                                    .filter(|_| self.approved_category == food_category)
+                            }),
                             category: self.approved_category.clone(),
                             labels: self.review_labels.clone(),
                             note: self.review_note.clone(),
@@ -3399,10 +3694,17 @@ impl App {
                         self.pause.store(true, Ordering::Relaxed);
                     }
                 }
-                if busy {
-                    ui.spinner();
+                if job_busy {
+                    if let Some((state, age)) = thermal::latest_sample() {
+                        if age <= Duration::from_secs(5) { ui.label(format!("Thermal: {state:?}")); }
+                        else { ui.label("Thermal sample stale"); }
+                    }
                 }
+                if busy { ui.spinner(); }
             });
+            if !self.playback_status.is_empty() {
+                ui.horizontal_wrapped(|ui| { ui.label(&self.playback_status); if ui.button("Dismiss").clicked() { self.playback_status.clear(); } });
+            }
             if self.folder_picker.is_some() {
                 ui.label("Choose a folder in the system dialog.");
             } else if job_busy {
@@ -3427,6 +3729,18 @@ impl App {
                 ui.label(summary);
             }
         });
+        if !self.examples_open && !self.ocr_open && !self.options_open {
+            egui::SidePanel::left("workspace-navigation")
+                .resizable(false)
+                .default_width(158.)
+                .show(ctx, |ui| {
+                    ui.selectable_value(&mut self.stage_page, 4, "Overview");
+                    ui.selectable_value(&mut self.stage_page, 0, "Media Library");
+                    ui.selectable_value(&mut self.stage_page, 1, "Processing & logs");
+                    ui.selectable_value(&mut self.stage_page, 2, "Classification review");
+                    ui.selectable_value(&mut self.stage_page, 3, "Text & timeline");
+                });
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 if self.examples_open {
@@ -3456,16 +3770,11 @@ impl App {
                     return;
                 }
                 if !self.options_open {
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.stage_page, 0, "Media Library");
-                        ui.selectable_value(&mut self.stage_page, 1, "Activity & Logs");
-                        ui.selectable_value(&mut self.stage_page, 2, "Classification Review");
-                        ui.selectable_value(&mut self.stage_page, 3, "Text & timeline");
-                    });
                     match self.stage_page {
                         0 => self.show_library(ui, busy),
                         1 => self.show_activity(ui),
                         2 => self.show_classification_review(ui, busy),
+                        4 => self.show_overview(ui),
                         _ => self.show_evidence(ui, busy),
                     }
                     return;
@@ -3496,6 +3805,7 @@ impl App {
             self.stage_ready = [false; 5];
             self.checks.clear();
             self.rows.clear();
+            self.rows_generation += 1;
             self.selected.clear();
             self.folder_scope = None;
             self.example_verification.reset();
@@ -3517,33 +3827,54 @@ impl App {
         force: bool,
         all_if_empty: bool,
     ) {
-        let inputs = self
-            .rows
-            .iter()
-            .filter(|r| {
-                self.selected.contains(&r.media.key) || (all_if_empty && self.selected.is_empty())
-            })
-            .map(|r| storage_plan::Input {
-                kind: r.media.kind,
-                source_bytes: r.media.bytes,
-                duration_seconds: r
-                    .video_duration
-                    .or(r.storage_probe.and_then(|p| p.video_seconds)),
-                audio_duration_seconds: r
-                    .audio_duration
-                    .or(r.storage_probe.and_then(|p| p.audio_seconds)),
-                bounded_probe: r.storage_probe.is_some(),
-                known_silent: r.no_audio,
-                saved: r.saved_stages(),
-                interval_ms: (!r.media.is_still()).then(|| self.config.ocr_interval(&r.media)),
-            });
-        let forecast = storage_plan::forecast(&self.config, plan, force, inputs);
+        let key = ForecastKey {
+            generation: self.rows_generation,
+            len: self.rows.len(),
+            selected: self.selected.clone(),
+            config: serde_json::to_vec(&self.config).unwrap_or_default(),
+            plan: plan.to_vec(),
+            force,
+            all_if_empty,
+        };
+        let mut cached = self.forecast_view.borrow_mut();
+        if cached.as_ref().is_none_or(|(old, _)| old != &key) {
+            let inputs = self
+                .rows
+                .iter()
+                .filter(|r| {
+                    self.selected.contains(&r.media.key)
+                        || (all_if_empty && self.selected.is_empty())
+                })
+                .map(|r| storage_plan::Input {
+                    kind: r.media.kind,
+                    source_bytes: r.media.bytes,
+                    duration_seconds: r
+                        .video_duration
+                        .or(r.storage_probe.and_then(|p| p.video_seconds)),
+                    audio_duration_seconds: r
+                        .audio_duration
+                        .or(r.storage_probe.and_then(|p| p.audio_seconds)),
+                    bounded_probe: r.storage_probe.is_some(),
+                    known_silent: r.no_audio,
+                    saved: r.saved_stages(),
+                    observed_stage_bytes: r.observed_stage_bytes,
+                    interval_ms: (!r.media.is_still()).then(|| self.config.ocr_interval(&r.media)),
+                });
+            let mut forecast = storage_plan::forecast(&self.config, plan, force, inputs);
+            forecast.use_library_observations(
+                self.rows
+                    .iter()
+                    .map(|r| (r.media.kind, r.saved_stages(), r.observed_stage_bytes)),
+            );
+            *cached = Some((key, forecast));
+        }
+        let forecast = &cached.as_ref().unwrap().1;
         let capacity = self
             .storage_capacity
             .as_ref()
             .filter(|(output, _, _)| output == &self.config.output)
             .map(|(_, free, at)| (*free, at.elapsed().as_secs()));
-        storage_plan::show(ui, &forecast, &self.config, capacity);
+        storage_plan::show(ui, forecast, &self.config, capacity);
     }
 
     fn estimate_storage_button(&mut self, ui: &mut egui::Ui, busy: bool) {
@@ -3574,10 +3905,8 @@ impl App {
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Filename");
-            ui.text_edit_singleline(&mut self.ocr_search.text);
-            if ui.button("Reset search").clicked() {
-                self.ocr_search = library::Search::default();
-                self.ocr_category.clear();
+            ui.text_edit_singleline(&mut self.search.text);
+            if ui.button("Reset OCR options").clicked() {
                 self.ocr_tag.clear();
                 self.ocr_and_tags = false;
                 self.ocr_provisional = false;
@@ -3585,7 +3914,7 @@ impl App {
                 self.ocr_saved_filter = None;
             }
         });
-        Self::media_search_filters(ui, &mut self.ocr_search);
+        self.shared_media_filters(ui, true);
         ui.horizontal_wrapped(|ui| {
             ui.label("Tags contain (comma-separated)");
             ui.text_edit_singleline(&mut self.ocr_tag);
@@ -3601,89 +3930,107 @@ impl App {
             ui.selectable_value(&mut self.ocr_kind, 2, "Still images");
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Category");
-            egui::ComboBox::from_id_salt("ocr-category")
-                .selected_text(if self.ocr_category.is_empty() {
-                    "All"
-                } else {
-                    &self.ocr_category
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.ocr_category, String::new(), "All");
-                    for category in classification::CATEGORIES
-                        .iter()
-                        .chain(classification::LEGACY_CATEGORIES)
-                    {
-                        ui.selectable_value(&mut self.ocr_category, (*category).into(), *category);
-                    }
-                });
             ui.selectable_value(&mut self.ocr_saved_filter, None, "All OCR results");
             ui.selectable_value(&mut self.ocr_saved_filter, Some(true), "OCR complete");
             ui.selectable_value(&mut self.ocr_saved_filter, Some(false), "OCR unfinished");
         });
-        let filter = match self.ocr_search.filter() {
-            Ok(filter) => filter,
-            Err(err) => {
-                ui.colored_label(egui::Color32::YELLOW, err);
+        let (shared, _) = match self.filtered_media() {
+            Ok(view) => view,
+            Err(error) => {
+                ui.colored_label(egui::Color32::YELLOW, error);
                 return;
             }
         };
-        let tags: Vec<_> = self
-            .ocr_tag
-            .split(',')
-            .map(|t| t.trim().to_lowercase())
-            .filter(|t| !t.is_empty())
-            .collect();
-        let matches: Vec<_> = self
-            .rows
-            .iter()
-            .filter(|row| filter.matches(&row.media, row.date, row.transcript, row.tags))
-            .filter(|row| {
-                self.ocr_category.is_empty() || row.category.as_ref() == Some(&self.ocr_category)
-            })
-            .filter(|row| {
-                self.ocr_saved_filter
-                    .is_none_or(|want| row.saved_stages()[3] == want)
-            })
-            .filter(|row| self.ocr_kind == 0 || (self.ocr_kind == 2) == row.media.is_still())
-            .filter(|row| {
-                if tags.is_empty() {
-                    return true;
-                }
-                if !ocr_policy::visible_tags(row.approval, self.ocr_provisional) {
-                    return false;
-                }
-                let contains = |t: &String| {
-                    row.tag_names
-                        .iter()
-                        .any(|r| r.to_lowercase().contains(t.as_str()))
-                };
-                if self.ocr_and_tags {
-                    tags.iter().all(contains)
-                } else {
-                    tags.iter().any(contains)
-                }
-            })
-            .map(|r| r.media.key.clone())
-            .collect();
-        let match_keys: HashSet<_> = matches.iter().collect();
-        let recommended: Vec<_> = self
-            .rows
-            .iter()
-            .filter(|r| match_keys.contains(&r.media.key))
-            .filter(|r| {
-                ocr_policy::recommend_for_category(
-                    &self.config.ocr_rules,
-                    r.media.is_still(),
-                    &r.tag_names,
-                    r.approval == Some(true),
-                    self.ocr_provisional && r.approval.is_none(),
-                    r.category.as_deref(),
-                )
-                .0 == ocr_policy::Action::Recommend
-            })
-            .map(|r| r.media.key.clone())
-            .collect();
+        let key = OcrViewKey {
+            tags: self.ocr_tag.clone(),
+            kind: self.ocr_kind,
+            saved: self.ocr_saved_filter,
+            match_all: self.ocr_and_tags,
+            provisional: self.ocr_provisional,
+            rules: serde_json::to_vec(&self.config.ocr_rules).unwrap_or_default(),
+        };
+        if self
+            .ocr_view
+            .as_ref()
+            .is_none_or(|view| !Arc::ptr_eq(&view.shared, &shared) || view.key != key)
+        {
+            let tags: Vec<_> = self
+                .ocr_tag
+                .split(',')
+                .map(|t| t.trim().to_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect();
+            let matches: Vec<_> = shared
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let row = &self.rows[i];
+                    self.tag_filter.is_empty()
+                        || ocr_policy::visible_tags(row.approval, self.ocr_provisional)
+                })
+                .filter(|&i| {
+                    let row = &self.rows[i];
+                    self.ocr_saved_filter
+                        .is_none_or(|want| row.saved_stages()[3] == want)
+                })
+                .filter(|&i| {
+                    self.ocr_kind == 0 || (self.ocr_kind == 2) == self.rows[i].media.is_still()
+                })
+                .filter(|&i| {
+                    let row = &self.rows[i];
+                    if tags.is_empty() {
+                        return true;
+                    }
+                    if !ocr_policy::visible_tags(row.approval, self.ocr_provisional) {
+                        return false;
+                    }
+                    let contains = |t: &String| {
+                        row.tag_names
+                            .iter()
+                            .any(|r| r.to_lowercase().contains(t.as_str()))
+                    };
+                    if self.ocr_and_tags {
+                        tags.iter().all(contains)
+                    } else {
+                        tags.iter().any(contains)
+                    }
+                })
+                .collect();
+            let match_keys: HashSet<_> = matches
+                .iter()
+                .map(|&i| self.rows[i].media.key.clone())
+                .collect();
+            let recommended: Vec<_> = matches
+                .iter()
+                .map(|&i| &self.rows[i])
+                .filter(|r| {
+                    ocr_policy::recommend_for_category(
+                        &self.config.ocr_rules,
+                        r.media.is_still(),
+                        &r.tag_names,
+                        r.approval == Some(true),
+                        self.ocr_provisional && r.approval.is_none(),
+                        r.category.as_deref(),
+                    )
+                    .0 == ocr_policy::Action::Recommend
+                })
+                .map(|r| r.media.key.clone())
+                .collect();
+            self.ocr_view = Some(Arc::new(OcrView {
+                shared,
+                key,
+                matches,
+                match_keys,
+                recommended,
+            }));
+        }
+        let view = self.ocr_view.as_ref().unwrap().clone();
+        let OcrView {
+            matches,
+            match_keys,
+            recommended,
+            ..
+        } = view.as_ref();
         ui.label(format!("{} recommended", recommended.len()));
         if ui
             .add_enabled(
@@ -3692,7 +4039,7 @@ impl App {
             )
             .clicked()
         {
-            self.selected = recommended.into_iter().collect();
+            self.selected = recommended.iter().cloned().collect();
         }
         ui.label(format!(
             "{} matching media · {} selected (selection may include other filters)",
@@ -3706,7 +4053,7 @@ impl App {
             )
             .clicked()
         {
-            self.selected = matches.iter().cloned().collect();
+            self.selected = match_keys.clone();
         }
         if ui
             .add_enabled(!busy, egui::Button::new("Clear selection"))
@@ -3742,6 +4089,7 @@ impl App {
                 if let Some(ms) = interval {
                     if self.config.set_ocr_interval(&r.media, Some(ms)).is_ok() {
                         r.compatible[3] = false;
+                        self.rows_generation += 1;
                     }
                 }
             }
@@ -3752,8 +4100,8 @@ impl App {
             .max_height(220.)
             .show_rows(ui, 24., matches.len(), |ui, range| {
                 for n in range {
-                    let key = &matches[n];
-                    if let Some(r) = self.rows.iter_mut().find(|r| &r.media.key == key) {
+                    if let Some(r) = self.rows.get_mut(matches[n]) {
+                        let key = &r.media.key;
                         let mut checked = self.selected.contains(key);
                         ui.horizontal(|ui| {
                             if ui
@@ -3809,6 +4157,7 @@ impl App {
                                 {
                                     if self.config.set_ocr_interval(&r.media, Some(ms)).is_ok() {
                                         r.compatible[3] = false;
+                                        self.rows_generation += 1;
                                         self.example_verification.reset();
                                     }
                                 }
@@ -3818,6 +4167,7 @@ impl App {
                                 {
                                     if self.config.set_ocr_interval(&r.media, None).is_ok() {
                                         r.compatible[3] = false;
+                                        self.rows_generation += 1;
                                         self.example_verification.reset();
                                     }
                                 }
@@ -3898,13 +4248,9 @@ impl App {
             self.stage_ready[3],
             self.stage_ready[2],
         ];
-        let targets = || {
-            self.rows
-                .iter()
-                .filter(|r| self.selected.is_empty() || self.selected.contains(&r.media.key))
-        };
-        let has_video = targets().any(|r| !r.media.is_still());
-        let has_image = targets().any(|r| r.media.is_still());
+        let summary = self.summary(true);
+        let has_video = summary.total > summary.still;
+        let has_image = summary.still > 0;
         ready[3] = (!has_video || self.stage_ready[3])
             && (!has_image
                 || (self.stage_ready[4]
@@ -3937,18 +4283,8 @@ impl App {
         } else {
             self.confirm_library = false;
         }
-        let mut total = 0usize;
-        let mut saved = [0usize; 5];
-        for r in self
-            .rows
-            .iter()
-            .filter(|r| self.selected.is_empty() || self.selected.contains(&r.media.key))
-        {
-            total += 1;
-            for (n, done) in r.saved_stages().into_iter().enumerate() {
-                saved[n] += usize::from(done);
-            }
-        }
+        let total = summary.total;
+        let saved = summary.compatible;
         ui.label(format!("Processing targets: {total}"));
         let library_confirmed = !all_targets || self.confirm_library;
         ui.horizontal_wrapped(|ui| {
@@ -4026,7 +4362,9 @@ impl App {
             self.config.sound,
         );
         self.estimate_storage_button(ui, busy);
-        self.show_storage_forecast(ui, &plan, self.force, true);
+        ui.collapsing("Storage forecast", |ui| {
+            self.show_storage_forecast(ui, &plan, self.force, true)
+        });
         if plan.len() != 5 {
             egui::CollapsingHeader::new("Run-all storage forecast").show(ui, |ui| {
                 self.show_storage_forecast(ui, &selected_stages([true; 5]), self.force, true);
@@ -4289,8 +4627,73 @@ impl App {
         if ui.button("Search video text / speech").clicked() {
             self.stage_page = 3;
         }
+        let selected_video = (self.selected.len() == 1)
+            .then(|| {
+                self.rows
+                    .iter()
+                    .find(|r| self.selected.contains(&r.media.key) && !r.media.is_still())
+                    .map(|r| r.media.clone())
+            })
+            .flatten();
+        if let Some(media) = selected_video {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Play selected"))
+                    .clicked()
+                {
+                    self.start_playback(media.clone(), None, false);
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Preview 10 s"))
+                    .clicked()
+                {
+                    self.start_playback(media, None, true);
+                }
+            });
+        }
         self.show_selected_locations(ui);
         self.show_library_page(ui, busy);
+    }
+
+    fn show_overview(&self, ui: &mut egui::Ui) {
+        ui.heading("Library overview");
+        let summary = self.summary(false);
+        let total = summary.total;
+        let states = summary.processing;
+        let stages = summary.stage_status;
+        ui.label(format!("{total} discovered media"));
+        for (label, count) in ["Unprocessed", "Partial", "All stages saved"]
+            .into_iter()
+            .zip(states)
+        {
+            ui.add(
+                egui::ProgressBar::new(count as f32 / total.max(1) as f32)
+                    .text(format!("{label} · {count}")),
+            );
+        }
+        ui.separator();
+        ui.heading("Stage completion");
+        for (index, (_, label)) in RUNNABLE_STAGES.iter().enumerate() {
+            let [done, saved, pending] = stages[index];
+            ui.add(
+                egui::ProgressBar::new(done as f32 / total.max(1) as f32).text(format!(
+                    "{label} · {done} compatible or N/A · {saved} saved/review · {pending} pending"
+                )),
+            );
+        }
+        ui.separator();
+        ui.heading("Storage");
+        ui.label(format!(
+            "Listed source media: {} ({} unknown)",
+            library::source_size(summary.source_bytes),
+            summary.unknown_sizes
+        ));
+        let plan = stage_plan::resolve(
+            selected_stages(self.stages_selected),
+            self.config.include_required_wav,
+            self.config.sound,
+        );
+        self.show_storage_forecast(ui, &plan, self.force, true);
     }
 
     fn show_activity(&mut self, ui: &mut egui::Ui) {
@@ -4972,6 +5375,7 @@ mod ui_tests {
                 reliable: false,
             },
             compatible: [true, false, false, false, false],
+            observed_stage_bytes: [None; 5],
             stage_paths: [
                 Some(PathBuf::from("/Volumes/Results/audio/run")),
                 None,
@@ -5074,44 +5478,50 @@ mod ui_tests {
         }
     }
 
+    fn synthetic_library_row(i: usize) -> Row {
+        let key = format!("synthetic-{i}");
+        Row {
+            media: Media {
+                kind: webdav::MediaKind::Video,
+                url: format!("http://127.0.0.1/{key}.mp4"),
+                relative: format!("{key}.mp4"),
+                etag: String::new(),
+                modified: String::new(),
+                bytes: Some(1),
+                key,
+                revision: String::new(),
+                reliable: false,
+            },
+            compatible: [false; 5],
+            observed_stage_bytes: [None; 5],
+            stage_paths: std::array::from_fn(|_| None),
+            date: None,
+            audio: false,
+            transcript: false,
+            tags: false,
+            category: None,
+            vision_frames: None,
+            ocr_samples: None,
+            legacy_ocr_samples: None,
+            tag_names: vec![],
+            review: false,
+            approval: None,
+            duration: None,
+            audio_duration: None,
+            video_duration: None,
+            storage_probe: None,
+            no_audio: false,
+        }
+    }
+
     #[test]
     fn storage_estimate_accepts_one_thousand_selected_videos() {
         let mut app = App::empty(Config::default(), "config.toml".into(), "Fixture".into());
         app.ready = true;
         for i in 0..1000 {
-            let key = format!("synthetic-{i}");
-            app.selected.insert(key.clone());
-            app.rows.push(Row {
-                media: Media {
-                    kind: webdav::MediaKind::Video,
-                    url: format!("http://127.0.0.1/{key}.mp4"),
-                    relative: format!("{key}.mp4"),
-                    etag: String::new(),
-                    modified: String::new(),
-                    bytes: Some(1),
-                    key,
-                    revision: String::new(),
-                    reliable: false,
-                },
-                compatible: [false; 5],
-                stage_paths: std::array::from_fn(|_| None),
-                date: None,
-                audio: false,
-                transcript: false,
-                tags: false,
-                category: None,
-                vision_frames: None,
-                ocr_samples: None,
-                legacy_ocr_samples: None,
-                tag_names: vec![],
-                review: false,
-                approval: None,
-                duration: None,
-                audio_duration: None,
-                video_duration: None,
-                storage_probe: None,
-                no_audio: false,
-            });
+            let row = synthetic_library_row(i);
+            app.selected.insert(row.media.key.clone());
+            app.rows.push(row);
         }
         let context = egui::Context::default();
         context.enable_accesskit();
@@ -5122,6 +5532,111 @@ mod ui_tests {
             .iter()
             .any(|(_, node)| node.label() == Some("Estimate storage")
                 && node.supports_action(egui::accesskit::Action::Click)));
+    }
+
+    #[test]
+    fn large_library_caches_and_invalidates_views() {
+        let mut app = App::empty(Config::default(), "config.toml".into(), "Fixture".into());
+        app.rows = (0..6300)
+            .map(|i| {
+                let mut row = synthetic_library_row(i);
+                row.media.bytes = Some(if i % 2 == 0 { 1_000_000_001 } else { 1 });
+                row
+            })
+            .collect();
+        let started = Instant::now();
+        for _ in 0..50 {
+            std::hint::black_box(RowSummary::from_rows(&app.rows));
+        }
+        let uncached = started.elapsed();
+        let warm = app.summary(false);
+        let started = Instant::now();
+        for _ in 0..50 {
+            std::hint::black_box(app.summary(false));
+        }
+        let cached = started.elapsed();
+        assert_eq!(warm.total, 6300);
+        println!("6300-row summaries, 50 iterations: uncached {uncached:?}; cached {cached:?}");
+        let ctx = egui::Context::default();
+        let render = |app: &mut App| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.show_library_page(ui, false));
+            });
+        };
+        app.search.min_mib = "1 GB".into();
+        render(&mut app);
+        let old = app.library_view.as_ref().unwrap().1.clone();
+        assert_eq!(old.len(), 3150);
+        render(&mut app);
+        assert!(Arc::ptr_eq(&old, &app.library_view.as_ref().unwrap().1));
+        app.rows[0].media.bytes = Some(0);
+        app.rows_generation += 1;
+        render(&mut app);
+        assert_eq!(app.library_view.as_ref().unwrap().1.len(), 3149);
+        app.search.min_mib.clear();
+        render(&mut app);
+        assert_eq!(app.library_view.as_ref().unwrap().1.len(), 6300);
+        app.selected.insert(app.rows[0].media.key.clone());
+        assert_eq!(app.summary(true).total, 1);
+    }
+
+    #[test]
+    #[ignore = "requires explicitly supplied live WebDAV config; metadata only"]
+    fn live_library_size_filter_and_render() -> Result<()> {
+        let path =
+            std::env::var_os("ORGANIZER_LIVE_CONFIG").context("Set ORGANIZER_LIVE_CONFIG")?;
+        let config: Config = toml::from_str(&fs::read_to_string(path)?)?;
+        let cancel = AtomicBool::new(false);
+        let media = Dav::connect(&config, &cancel)?.scan(&cancel, |_| {})?;
+        let mut app = App::empty(Config::default(), "config.toml".into(), "Fixture".into());
+        app.rows = media
+            .into_iter()
+            .enumerate()
+            .map(|(index, media)| {
+                let mut row = synthetic_library_row(index);
+                row.date = library::filename_date(&media.relative);
+                row.media = media;
+                row
+            })
+            .collect();
+        ensure!(!app.rows.is_empty(), "Live source contains no media");
+        app.search.min_mib = "1 GB".into();
+        let expected = app
+            .rows
+            .iter()
+            .filter(|row| row.media.bytes.is_some_and(|bytes| bytes >= 1_000_000_000))
+            .count();
+        let bytes: u128 = app
+            .rows
+            .iter()
+            .filter_map(|row| row.media.bytes.filter(|&size| size >= 1_000_000_000))
+            .map(u128::from)
+            .sum();
+        let ctx = egui::Context::default();
+        let started = Instant::now();
+        for _ in 0..30 {
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1250., 850.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.show_library_page(ui, false));
+                },
+            );
+            assert!(!frame.shapes.is_empty());
+            assert_eq!(app.library_view.as_ref().unwrap().1.len(), expected);
+        }
+        println!(
+            "{} live rows; {expected} at least 1 GB ({}); 30 filtered frames in {:?}",
+            app.rows.len(),
+            library::source_size(bytes),
+            started.elapsed()
+        );
+        Ok(())
     }
 
     #[test]
@@ -5161,6 +5676,7 @@ mod ui_tests {
             app.rows.push(Row {
                 media,
                 compatible: [false; 5],
+                observed_stage_bytes: [None; 5],
                 stage_paths: std::array::from_fn(|_| None),
                 date: None,
                 audio: false,
@@ -5378,11 +5894,12 @@ mod ui_tests {
         for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
             context.set_visuals(visuals);
             for size in [egui::vec2(820., 600.), egui::vec2(1440., 900.)] {
-                for screen in 0_usize..9 {
-                    app.examples_open = screen == 4;
-                    app.options_open = screen >= 5;
-                    app.stage_page = screen.min(3);
-                    app.tab = screen.saturating_sub(5);
+                for screen in 0_usize..15 {
+                    app.examples_open = screen == 5;
+                    app.ocr_open = screen == 6;
+                    app.options_open = screen >= 7;
+                    app.stage_page = screen.min(4);
+                    app.tab = screen.saturating_sub(7);
                     let frame = context.run(
                         egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -5402,6 +5919,30 @@ impl App {
         if self.rx.is_some() || self.folder_picker.is_some() {
             return;
         }
+        let shared_active = self.search != library::Search::default()
+            || self.folder_scope.is_some()
+            || self.processing_filter != library::Processing::All
+            || !self.category_filter.is_empty()
+            || !self.tag_filter.is_empty();
+        let filtered_keys: Option<HashSet<_>> =
+            if self.ocr_open && self.evidence_key.is_none() && self.ocr_view.is_some() {
+                self.ocr_view.as_ref().map(|view| view.match_keys.clone())
+            } else if self.evidence_key.is_none() && shared_active {
+                match self.filtered_media() {
+                    Ok((indices, _)) => Some(
+                        indices
+                            .iter()
+                            .map(|&i| self.rows[i].media.key.clone())
+                            .collect(),
+                    ),
+                    Err(error) => {
+                        self.evidence_status = error.into();
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
         let config = self.config.clone();
         let scope = self.evidence_scope;
         let query = self.evidence_query.clone();
@@ -5437,6 +5978,7 @@ impl App {
                 let (evidence, total) = index::search_evidence(
                     &root,
                     &media,
+                    filtered_keys.as_ref(),
                     scope,
                     &query,
                     key.as_deref(),
@@ -5467,6 +6009,13 @@ impl App {
     fn show_evidence(&mut self, ui: &mut egui::Ui, busy: bool) {
         let mut run = false;
         let mut changed = false;
+        if self.evidence_key.is_none() && !self.ocr_open {
+            ui.horizontal(|ui| {
+                ui.label("Filename");
+                changed |= ui.text_edit_singleline(&mut self.search.text).changed();
+            });
+            changed |= self.shared_media_filters(ui, false);
+        }
         ui.horizontal_wrapped(|ui| {
             if self.evidence_key.is_some() {
                 if ui
@@ -5597,6 +6146,7 @@ impl App {
             ui.label("OCR times are sampled observations. Audio alignment is estimated from container metadata; WAV-relative times are not video positions.");
         }
         let mut target = None;
+        let mut playback = None;
         egui::Grid::new("evidence-table")
             .num_columns(4)
             .striped(true)
@@ -5644,7 +6194,25 @@ impl App {
                             } else {
                                 format!("~{start} – {end}")
                             };
-                            let response = ui.label(label);
+                            let response = ui
+                                .horizontal(|ui| {
+                                    let label = ui.label(label);
+                                    if matches!(
+                                        e.time_basis.as_str(),
+                                        "video_sample" | "audio_estimated"
+                                    ) && ui
+                                        .add_enabled(!busy, egui::Button::new("Play here"))
+                                        .clicked()
+                                    {
+                                        playback = Some((
+                                            e.key.clone(),
+                                            e.start,
+                                            e.time_basis == "video_sample",
+                                        ));
+                                    }
+                                    label
+                                })
+                                .inner;
                             if let (Some(a), Some(b)) = (e.requested_start, e.requested_end) {
                                 response.on_hover_text(format!(
                                     "Sample slots: {} – {} (decoded PTS shown above)",
@@ -5658,6 +6226,17 @@ impl App {
                     });
                 }
             });
+        if let Some((key, at, relative)) = playback {
+            if let Some(media) = self
+                .rows
+                .iter()
+                .find(|r| r.media.key == key)
+                .map(|r| r.media.clone())
+            {
+                self.start_playback(media, Some((at, relative)), false);
+                return;
+            }
+        }
         if let Some((key, start)) = target {
             self.evidence_key = Some(key);
             self.evidence_anchor = start;

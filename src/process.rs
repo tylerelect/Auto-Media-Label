@@ -453,6 +453,41 @@ impl MediaSandbox<'_> {
         Ok(cmd)
     }
 }
+
+/// Warm Apple's compiler caches using only the bundled helper's generated image.
+/// Media decoding and recognition always continue under the strict MediaSandbox.
+#[cfg(target_os = "macos")]
+pub fn warm_synthetic_ocr(exe: &Path, cancel: &AtomicBool) -> Result<Output> {
+    let mut cmd = Command::new("/usr/bin/sandbox-exec");
+    cmd.args([
+        "-p",
+        "(version 1)(allow default)(deny file-write*)(deny network*)(deny process-fork)\
+         (allow file-write* (subpath (param \"CACHE\")) (subpath (param \"TEMP\")))",
+    ]);
+    for (key, variable, leaf) in [
+        ("CACHE", "DARWIN_USER_CACHE_DIR", "C"),
+        ("TEMP", "DARWIN_USER_TEMP_DIR", "T"),
+    ] {
+        let directory = short("/usr/bin/getconf", &[variable], cancel)?;
+        let directory = Path::new(directory.stdout.trim()).canonicalize()?;
+        ensure!(
+            directory.starts_with("/private/var/folders") && directory.ends_with(leaf),
+            "Unexpected macOS compiler cache directory"
+        );
+        cmd.args(["-D", &format!("{key}={}", directory.display())]);
+    }
+    cmd.arg(exe).arg("ocr-smoke");
+    run_command(
+        cmd,
+        "Synthetic Vision OCR cache warmup",
+        cancel,
+        Duration::from_secs(45),
+        |_| {},
+        || Ok(()),
+        None,
+    )
+}
+
 /// Encode only selected raw frames using one sandboxed FFmpeg process per
 /// frame layout. One request in flight, bounded PNG output, cancellable wait.
 enum PngEvent {

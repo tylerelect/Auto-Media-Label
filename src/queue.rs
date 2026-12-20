@@ -229,7 +229,7 @@ impl Batch {
             &path.join("observed.json"),
             &serde_json::json!({
                 "schema": 1, "free_bytes_after": free, "budget_charged_and_limit_bytes": budget,
-                "scope": "volume free space is not exclusive job consumption; budget includes reservations; retained totals cover only terminal receipts successfully written in this invocation, not scratch or index/log/receipt overhead",
+                "scope": "volume free space and lowest sampled free space are not exclusive job consumption or an exact scratch peak; budget includes reservations; retained totals cover only terminal receipts successfully written in this invocation, not scratch or index/log/receipt overhead",
                 "retained": retained,
                 "finished": finished, "errors": errors, "cancelled": cancelled, "paused": paused,
             }),

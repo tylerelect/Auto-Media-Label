@@ -235,3 +235,48 @@ bash scripts/build-prod.sh: PASS. Main app and diagnostics helper ARM64. Source,
 - cargo test --locked --all-targets --quiet: 123 passed, 0 failed, 16 ignored; 1.09 s.
 - macOS osacompile exact folder chooser script: PASS outside sandbox; in-sandbox Standard Additions compilation unavailable. No live folder choice automated.
 - bash scripts/build-prod.sh: PASS; ARM64, strict signature and matching installed app/helper verified. Installed app running at PID 45627 at check. Previous bundle: target/installed-backups/library-20261219.XDRaIe/Media Label.app.
+
+2026-12-19 — full redesign source and verification
+- cargo fmt --all -- --check, cargo check --locked --all-targets, cargo clippy --locked --all-targets: PASS (warnings).
+- cargo test --locked --all-targets: 128 passed, 0 failed, 19 ignored; 1.09 s. Includes shared size units, retry/observed calibration, stale thermal sample and cache invalidation regressions, and all desktop screens in light/dark at 820×600 and 1440×900.
+- cargo test --locked large_library_caches_and_invalidates_views -- --nocapture: PASS. 6,300 rows; 50 uncached summaries 68.124 ms vs cached 11.333 µs (debug, summary only). 1 GB filter returned 3,150; after row changed 3,149; reset 6,300. No library network activity.
+- real_approved_mp4_ocr_only: PASS, 12.56 s, both source hashes and validated OCR artifacts; 64/19 one-second slots and 212/84 recognized lines. Cold sandbox compilation error reproduced on second clip, including CPU retry. Direct read-only diagnostic followed by warmed sandbox recheck succeeded; cold behavior still open.
+- real_pilot_labels_use_fresh_stage_artifacts (two approved clips, existing llama.cpp/Qwen models, fresh outputs): PASS, 168.13 s. All ten stages validated, Qwen complete on two, source hashes unchanged. Category predictions and actual per-stage logical/allocated measurements in docs/PILOT_VALIDATION.md. No independent reference labels for these two clips.
+- real_still_screenshot_metadata_reuse_and_search: PASS, 0.86 s; metadata, OCR evidence, approval, indexed reviewed tag, rejection, preserved artifacts.
+- real_read_only_player_remote_preview_and_seek (SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy, synthetic MP4): PASS, 7.55 s. Conditional remote seek/preview, verified cache replay without GET, verified mounted playback and cancellation. Actual player window interaction remains open.
+- real_media (storage probe, audio cache/direct stream, output directory rotation): 3 passed, 0 failed, 3.62 s.
+- real_disposable_volume_low_space_latches_output_fault: PASS, 0.22 s. New 96 MiB HFS+ disk image mounted in a temporary directory; initial available 98,263,040 B; guard stopped after 96,468,992 B retained with 1,794,048 B sampled minimum, latched fault and denied publication. Image ejected. Real external SSD/SMB interruption still open.
+- real_whisper_batch_matches_isolated_speech_followed_by_silence: PASS, 80.00 s; two isolated jobs 38.28 s, paired group 19.75 s. real_native_transcription_classification_and_review: PASS, 39.60 s. real_qwen_blank_frame_abstains: PASS, 14.62 s; local llama.cpp with 99 configured/requested GPU layers, actual GPU utilization unverified.
+- bash scripts/build-prod.sh: PASS; arm64 app and native helper, strict deep codesign verified. Existing newer macOS ggml linkage warnings remain. Production bundle in target/prod/Media Label.app. No installation replacement or full-library job.
+
+2026-12-19 — extended redesign gates and final backend verification
+- Native OCR production helper fixture script: 14 runs passed. real_native_video_ocr_webdav_reuse passed (8.02 s), including raw/cache/direct, 700 ms file extraction, matching pixels/slots and validated reuse. real_video_ocr_variable_dimensions_and_mixed_search passed (11.52 s): four slots, 73,976 B retained output and 48,550 B screenshot peak; selected temporary extraction 6,446 B output and 12,170 B screenshot peak. real_native_ocr_ffmpeg_fallback passed (5.47 s): format and audio-tail regressions.
+- real_vision_analyzes_silent_video_from_cache_and_direct_stream: PASS, 9.44 s. The earlier mock strength-training assertion predated the native corroboration requirement and expected a category on a blank blue video. Updated the regression to assert Unknown and reject the unsupported strength tag. No classifier safeguard was weakened.
+- real_omlx_blank_frame_abstains: initial unauthenticated invocation correctly rejected. Rerun with the existing local service credential, supplied in the process environment without logging it, PASSED (1.59 s).
+- benchmark_library_json_and_diff: PASS, 4.00 s. 6,269 synthetic records, median of 3: JSON raw 1.057 s vs buffered 95.991 ms, scan diff SQLite 101.449 ms vs hash maps 10.950 ms. real_selected_png_encoder_roundtrip_and_cancel: PASS (0.06 s).
+- Qwen thermal recovery: PASS (65.17 s). Controlled simulated Serious/recovery with actual native thermal-state protection. CPU run requested zero GPU layers, runtime reported zero and CPU projector; GPU run configured 99, runtime reported 33 GPU layers and GPU projector. Explicitly disable projector and KV GPU offload in CPU mode. Runtime placement evidence is not GPU utilization telemetry.
+- Whisper thermal CPU and Metal recovery: PASS (73.82 s). CPU initialization confirmed; recovered Metal initialization confirmed; both immutable artifacts validated. Controlled synthetic pressure signal; actual Critical/Unknown remains fail-closed.
+- Filtered evidence index regression: PASS. Allowed-media keys stored in an in-memory temporary SQL table; filtered search reused the same immutable index snapshot, including an empty allowed set.
+- Isolated Finder launch of the signed redesign workspace bundle with disposable dummy config passed; only the test process was closed. Interactive visual acceptance and settings persistence on actual installed app remain open.
+- Final standard total after backend log parser regression: 129 passed, 0 failed, 21 ignored. Twenty opt-in integrations passed separately, including the benchmark; only the explicitly live PhotoPrism library scan remains unrun. Physical hardware thermal trace, cold Vision compiler reliability, user-held-out accuracy and physical SSD/SMB disconnect/reconnect remain open.
+
+2026-12-19 — authorized redesign installation
+Production and staged bundle strict deep codesign verification: PASS. Previous signed bundle retained at target/installed-backups/redesign-20261219.qc6bs24b/Media Label.app. Installed /Applications/Media Label.app strict codesign and matched executable/native-helper SHA-256: PASS. Finder launch verified, PID 56875 at launch. No full-library job started.
+
+2026-12-19 — feature follow-through
+- cargo fmt --check, cargo check --locked --all-targets, cargo clippy --locked --all-targets (existing warnings): PASS. cargo test --locked --all-targets: 129 passed, 0 failed, 24 ignored.
+- real_disposable_volume_interrupt_and_rebind: PASS (0.77 s). Actual new disk image detached with active lease, fault latched, completed/partial bytes preserved, explicit rebind permitted recovery. Physical SSD/SMB not exercised.
+- real_synthetic_ocr_warmup_and_strict_recognition: PASS (0.81 s). Dedicated generated-image cache warmup and strict native recognition matched. Existing cold sandbox failure reproduced before host cache warmup; constrained warmup has only been exercised on warmed runtime.
+- live_read_only_webdav_library_scan: PASS (7.76 s), 6,388 videos, 598.239 GB, zero unknown sizes. live_library_size_filter_and_render: PASS (8.64 s), 88 videos at least 1 GB, 217.737 GB, 30 filtered desktop UI frames in 195.596 ms. Metadata only.
+- python3 tests/score_media_form.py: 5 passed; python3 tests/score_vision.py: 1 passed. Independent labeled media unavailable.
+- bash scripts/build-prod.sh: PASS; ARM64 production and installed strict signature checks passed. Rebuilt installed native helper strictly sandboxed ocr-smoke returned {"lines":1,"recognized":true,"revision":3}. App restarted after explicitly approved external output setting, PID 73176 verified. Output identity and saved config verified, no automatic jobs enabled.
+
+2026-12-19 — production rebuild and feature recheck
+- cargo fmt --all -- --check, cargo check --locked --all-targets, cargo clippy --locked --all-targets and cargo test --locked --all-targets: PASS. Rust 129 passed, 0 failed, 24 ignored. Clippy warnings remain.
+- python3 tests/score_media_form.py and python3 tests/score_vision.py: PASS (5 and 1 tests).
+- Eight native synthetic checks: PASS (OCR warmup, video OCR/reuse, variable dimensions, still review, playback/seek/cancel, bounded storage probe, audio cache/direct stream, PNG encoding).
+- Disposable 96 MiB disk image: detach/rebind and low-space fault tests PASS. Live read-only metadata scan and size filter/render PASS: 6,388 videos, 88 at least 1 GB, 217.737 GB matched.
+- Local Qwen blank-frame abstention, Whisper batch equivalence and native transcription/classification/review: PASS. Thermal backend recovery checks recorded separately below.
+- bash scripts/build-prod.sh: PASS. ARM64 app and helper, codesign --verify --deep --strict: PASS. Bundle at target/prod/Media Label.app. Local ggml linkage warns about macOS 27.2 deployment compatibility.
+- Local Qwen and Whisper thermal recovery checks: PASS using simulated Serious pressure. Qwen runtime reported 0 GPU layers on CPU fallback and 33 on recovery; Whisper CPU and Metal initialization confirmed. Physical cooling and utilization remain unverified.
+- Total this recheck: 17 individually run opt-in tests passed. Live filtered UI: 30 frames in 181.740 ms on the debug test renderer.
