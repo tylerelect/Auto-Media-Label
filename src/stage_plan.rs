@@ -38,9 +38,72 @@ pub fn resolve(mut stages: Vec<Stage>, include_wav: bool, sound: bool) -> Vec<St
     stages
 }
 
+/// Shared UI and dispatch diagnostics. `available` follows the diagnostics
+/// order (audio, speech, classification, video OCR, still OCR, frame analysis).
+pub fn blocked_stages(
+    stages: &[Stage],
+    available: [bool; 6],
+    has_video: bool,
+    has_image: bool,
+    still_input_ready: bool,
+) -> Vec<(Stage, &'static str)> {
+    stages
+        .iter()
+        .filter_map(|&stage| {
+            let reason = match stage {
+                Stage::Audio if has_video && !available[0] => "Audio diagnostics failed or stale",
+                Stage::Transcript if has_video && !available[1] => {
+                    "Whisper diagnostics failed or stale"
+                }
+                Stage::Transcript
+                    if has_video && stages.contains(&Stage::Audio) && !available[0] =>
+                {
+                    "Requested WAV prerequisite unavailable"
+                }
+                Stage::Vision if has_video && !available[5] => {
+                    "Frame analysis diagnostics failed or stale"
+                }
+                Stage::Classification if has_video && !available[2] => {
+                    "Classification diagnostics failed or stale"
+                }
+                Stage::Classification | Stage::Ocr if has_image && !still_input_ready => {
+                    "Still images require discovery and mounted or cached input"
+                }
+                Stage::Ocr if has_video && !available[3] => "Video OCR diagnostics failed or stale",
+                Stage::Ocr if has_image && !available[4] => {
+                    "Still-image OCR diagnostics failed or stale"
+                }
+                _ => return None,
+            };
+            Some((stage, reason))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn requested_stages_have_independent_diagnostics() {
+        let available = [true, true, true, false, false, false];
+        assert!(blocked_stages(&[Stage::Transcript], available, true, false, false).is_empty());
+        assert_eq!(
+            blocked_stages(
+                &[Stage::Transcript, Stage::Ocr, Stage::Vision],
+                available,
+                true,
+                false,
+                false
+            )
+            .len(),
+            2
+        );
+        assert!(blocked_stages(&[Stage::Classification], available, false, true, true).is_empty());
+        assert_eq!(
+            blocked_stages(&[Stage::Classification], available, false, true, false).len(),
+            1
+        );
+    }
     #[test]
     fn automatic_vision_and_ocr_are_independent() {
         let mut c = crate::config::Config::default();

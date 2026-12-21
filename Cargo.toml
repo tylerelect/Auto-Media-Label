@@ -23,6 +23,11 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 percent-encoding = "2"
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSMenu", "NSMenuItem", "NSResponder"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString"] }
+
 # Large model checksums run on every Whisper diagnostic, even in debug builds.
 [profile.dev.package.sha2]
 opt-level = 3

@@ -6,7 +6,67 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
+
+/// Per-recording dispatcher control. The UI identifies a recording explicitly
+/// so a late click cannot cancel its successor.
+#[derive(Default)]
+pub struct CurrentRecording(Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>);
+
+impl CurrentRecording {
+    pub fn begin(&self, key: &str, batch_cancel: &AtomicBool) -> Arc<AtomicBool> {
+        let mut current = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let token = Arc::new(AtomicBool::new(batch_cancel.load(Ordering::Relaxed)));
+        current.insert(key.to_owned(), token.clone());
+        token
+    }
+
+    pub fn cancel_current(&self, expected_key: &str) -> bool {
+        let current = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(token) = current.get(expected_key) {
+            token.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_batch(&self, batch_cancel: &AtomicBool) {
+        let current = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        batch_cancel.store(true, Ordering::Relaxed);
+        for token in current.values() {
+            token.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn end(&self, expected_key: &str) {
+        let mut current = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        current.remove(expected_key);
+    }
+
+    pub fn is_active(&self, key: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(key)
+    }
+
+    pub fn active_keys(&self) -> Vec<String> {
+        let mut keys: Vec<_> = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Plan {
@@ -16,6 +76,12 @@ struct Plan {
     #[serde(default)]
     explicit_vision: bool,
     items: Vec<Media>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StageCompletion {
+    revision: String,
+    artifact_id: String,
 }
 
 pub struct Batch {
@@ -58,6 +124,10 @@ pub fn resume_pool(
 }
 
 fn config_hash(config: &Config) -> Result<String> {
+    config_hash_with_schema(config, false)
+}
+
+fn config_hash_with_schema(config: &Config, legacy_whisper: bool) -> Result<String> {
     // Preserve pre-v0.4 queue fingerprints when the new option is disabled.
     // Root binding and the new job write allowance are safety controls, not
     // processing settings. A legitimate rebind or changed allowance should not
@@ -99,6 +169,16 @@ fn config_hash(config: &Config) -> Result<String> {
     } else {
         encoded
     };
+    let encoded = if legacy_whisper {
+        let new_fields = format!(
+            ",\"whisper_verification\":{},\"punctuation_style\":{}",
+            serde_json::to_string(&config.whisper_verification)?,
+            serde_json::to_string(&config.punctuation_style)?
+        );
+        encoded.replacen(&new_fields, "", 1)
+    } else {
+        encoded
+    };
     Ok(safety::hash_bytes(encoded.as_bytes()))
 }
 
@@ -132,6 +212,12 @@ impl Batch {
         let base =
             safety::existing_dir(root, Path::new("queue/batches"))?.context("No saved batches")?;
         let requested_hash = config_hash(config)?;
+        // Old queues had neither automatic transcript retries nor formatting.
+        // Reuse their plan only when the user requests those original behaviors.
+        let legacy_hash = (!config.whisper_verification.enabled
+            && config.punctuation_style == crate::transcript_format::PunctuationStyle::Original)
+            .then(|| config_hash_with_schema(config, true))
+            .transpose()?;
         let mut candidates = fs::read_dir(base)?.collect::<std::io::Result<Vec<_>>>()?;
         candidates.sort_by_key(|entry| {
             (
@@ -152,7 +238,9 @@ impl Batch {
             let Ok(plan) = safety::read_json::<Plan>(&directory.join("batch.json")) else {
                 continue;
             };
-            if plan.config_hash != requested_hash {
+            if plan.config_hash != requested_hash
+                && legacy_hash.as_deref() != Some(plan.config_hash.as_str())
+            {
                 continue;
             }
             let mut batch = Self { directory, plan };
@@ -280,6 +368,67 @@ impl Batch {
         self.plan.force
     }
 
+    /// A successful stage stays reusable when another stage of a forced
+    /// recording fails. A receipt identifies an artifact, never replaces its
+    /// validation or authorizes reuse of a corrupt/missing run.
+    pub fn completed_stage(&self, media: &Media, stage: Stage) -> Result<Option<String>> {
+        safety::validate_media(media)?;
+        let rel = Path::new("stage-completions")
+            .join(&media.key)
+            .join(stage.folder())
+            .join("attempts");
+        let Some(parent) = safety::existing_dir(&self.directory, &rel)? else {
+            return Ok(None);
+        };
+        let mut entries = fs::read_dir(parent)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry| {
+            (
+                entry.metadata().and_then(|m| m.modified()).ok(),
+                entry.file_name(),
+            )
+        });
+        for entry in entries.into_iter().rev() {
+            if entry.file_type()?.is_dir() {
+                let receipt: StageCompletion =
+                    safety::read_json(&entry.path().join("receipt.json"))?;
+                if receipt.revision == media.revision {
+                    return Ok(Some(receipt.artifact_id));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn finish_stage(
+        &self,
+        media: &Media,
+        stage: Stage,
+        saved: &crate::pipeline::Saved,
+    ) -> Result<()> {
+        safety::validate_media(media)?;
+        ensure!(
+            saved.artifact.stage == stage.folder()
+                && saved.artifact.key == media.key
+                && saved.artifact.revision == media.revision,
+            "Stage receipt does not match artifact"
+        );
+        let parent = Path::new("stage-completions")
+            .join(&media.key)
+            .join(stage.folder());
+        let path = safety::new_run(
+            &self.directory,
+            parent.to_str().context("Stage receipt path is not UTF-8")?,
+            "attempts",
+        )?;
+        safety::json_new(
+            &path.join("receipt.json"),
+            &StageCompletion {
+                revision: media.revision.clone(),
+                artifact_id: saved.artifact.id.clone(),
+            },
+        )
+    }
+
     fn completed(&self, media: &Media) -> bool {
         let rel = Path::new("finished").join(&media.key);
         let Ok(Some(parent)) = safety::existing_dir(&self.directory, &rel) else {
@@ -309,6 +458,26 @@ impl Batch {
 #[cfg(test)]
 mod new_safety_compatibility_tests {
     use super::*;
+    #[test]
+    fn current_cancel_does_not_cancel_next_recording_or_batch() {
+        let batch = AtomicBool::new(false);
+        let current = CurrentRecording::default();
+        let first = current.begin("one", &batch);
+        assert!(current.cancel_current("one"));
+        assert!(first.load(Ordering::Relaxed));
+        assert!(!batch.load(Ordering::Relaxed));
+        current.end("one");
+        let next = current.begin("two", &batch);
+        let concurrent = current.begin("three", &batch);
+        assert!(!current.cancel_current("one"));
+        assert!(!next.load(Ordering::Relaxed));
+        assert!(current.cancel_current("three"));
+        assert!(concurrent.load(Ordering::Relaxed));
+        assert!(!next.load(Ordering::Relaxed));
+        current.cancel_batch(&batch);
+        assert!(next.load(Ordering::Relaxed));
+        assert!(batch.load(Ordering::Relaxed));
+    }
     #[test]
     fn advisory_and_budget_settings_do_not_change_queue_identity() {
         let original = Config::default();

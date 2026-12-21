@@ -45,50 +45,23 @@ const MENUS: [(&str, &str, &[u8]); 8] = [
     ),
 ];
 
-fn texture(ui: &egui::Ui, name: &str, bytes: &[u8]) -> egui::TextureHandle {
-    let key = egui::Id::new(("lucide", name));
-    if let Some(icon) = ui.ctx().data(|data| data.get_temp(key)) {
-        return icon;
-    }
-    let pixels = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-        .expect("embedded Lucide icon must decode")
-        .into_rgba8();
-    let mask: Vec<_> = pixels
-        .pixels()
-        .flat_map(|pixel| [255, 255, 255, pixel.0[3]])
-        .collect();
-    let image = egui::ColorImage::from_rgba_unmultiplied(
-        [pixels.width() as usize, pixels.height() as usize],
-        &mask,
-    );
-    let icon = ui
-        .ctx()
-        .load_texture(name, image, egui::TextureOptions::LINEAR);
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(key, icon.clone()));
-    icon
-}
+use crate::ui::icons::texture;
 
 pub fn appearance_toggle(ui: &mut egui::Ui) {
-    let icon = texture(
-        ui,
-        "Appearance",
-        include_bytes!("../assets/lucide/moon.png"),
-    );
-    let image =
-        egui::Image::new((icon.id(), egui::Vec2::splat(16.))).tint(ui.visuals().text_color());
-    let dark = ui.visuals().dark_mode;
-    let label = if dark { "Dark mode" } else { "Light mode" };
-    if ui
-        .add(egui::Button::image_and_text(image, label).selected(dark))
-        .clicked()
-    {
-        ui.ctx().set_visuals(if dark {
-            egui::Visuals::light()
-        } else {
-            egui::Visuals::dark()
+    let mut preference = ui.ctx().options(|options| options.theme_preference);
+    let label = match preference {
+        egui::ThemePreference::System => "System",
+        egui::ThemePreference::Light => "Light",
+        egui::ThemePreference::Dark => "Dark",
+    };
+    egui::ComboBox::from_id_salt("appearance")
+        .selected_text(format!("Appearance: {label}"))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut preference, egui::ThemePreference::System, "System");
+            ui.selectable_value(&mut preference, egui::ThemePreference::Light, "Light");
+            ui.selectable_value(&mut preference, egui::ThemePreference::Dark, "Dark");
         });
-    }
+    ui.ctx().set_theme(preference);
 }
 
 pub fn stages_tab(ui: &mut egui::Ui, selected: bool) -> egui::Response {
@@ -128,14 +101,13 @@ pub fn stage_checkbox_saved(
     };
     let icon = texture(ui, label, bytes);
     let font = egui::TextStyle::Button.resolve(ui.style());
-    let width = ui
+    let caption_width = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, ui.visuals().text_color())
         .size()
-        .x
-        + 30.;
+        .x;
     let (rect, mut response) =
-        ui.allocate_exact_size(egui::vec2(width.max(106.), 56.), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(caption_width + 56., 30.), egui::Sense::click());
     if ui.is_enabled()
         && (response.clicked()
             || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Space))))
@@ -154,22 +126,18 @@ pub fn stage_checkbox_saved(
         style.bg_stroke,
         egui::StrokeKind::Inside,
     );
-    let tint = if saved {
-        ui.visuals().weak_text_color()
-    } else {
-        style.text_color()
-    };
-    let center = rect.center_top() + egui::vec2(0., 17.);
+    let tint = style.text_color();
+    let center = egui::pos2(rect.left() + 14., rect.center().y);
     ui.painter().image(
         icon.id(),
-        egui::Rect::from_center_size(center, egui::Vec2::splat(22.)),
+        egui::Rect::from_center_size(center, egui::Vec2::splat(18.)),
         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
         tint,
     );
     let font = egui::TextStyle::Button.resolve(ui.style());
     let caption = ui.painter().layout_no_wrap(label.to_owned(), font, tint);
-    let start = rect.center().x - (caption.size().x + 18.) / 2.;
-    let line_y = rect.bottom() - 13.;
+    let start = rect.left() + 29.;
+    let line_y = rect.center().y;
     let check =
         egui::Rect::from_center_size(egui::pos2(start + 7., line_y), egui::Vec2::splat(13.));
     ui.painter().rect_stroke(
@@ -193,11 +161,36 @@ pub fn stage_checkbox_saved(
         caption,
         tint,
     );
-    if stage == Stage::Ocr {
-        response.on_hover_text("Apple Vision OCR at the configured sampling interval. Direct WebDAV streaming requires a strong ETag and byte ranges.");
-    } else if stage == Stage::Vision {
-        response.on_hover_text("Analyze a small selection of frames for objects and text; optional local vision model.");
+    if saved {
+        let badge = center + egui::vec2(8., 8.);
+        let radius = 6.;
+        let fill = if ui.visuals().dark_mode {
+            egui::Color32::from_rgb(30, 110, 65)
+        } else {
+            egui::Color32::from_rgb(15, 100, 53)
+        };
+        ui.painter().circle_filled(badge, radius, fill);
+        ui.painter().add(egui::Shape::line(
+            vec![
+                badge + egui::vec2(-3., 0.),
+                badge + egui::vec2(-1., 2.),
+                badge + egui::vec2(3., -2.),
+            ],
+            egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
+        ));
     }
+    let detail = match stage {
+        Stage::Ocr => "Apple Vision OCR at the configured sampling interval. Direct WebDAV streaming requires a strong ETag and byte ranges.",
+        Stage::Vision => "Analyze a small selection of frames for objects and text; optional local vision model.",
+        Stage::Audio => "Extract or reuse WAV audio.",
+        Stage::Transcript => "Transcribe speech with Whisper.",
+        Stage::Classification => "Classify available media evidence.",
+    };
+    response.on_hover_text(if saved {
+        format!("Saved or not applicable for all targets. {detail}")
+    } else {
+        detail.to_owned()
+    });
 }
 
 pub fn navigation(ui: &mut egui::Ui, current: &mut usize) {

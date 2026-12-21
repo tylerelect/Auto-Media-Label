@@ -21,6 +21,53 @@ pub fn resolve_ffplay(c: &Config) -> Result<std::path::PathBuf> {
         .context("FFplay is required for video playback")
 }
 
+/// Launch the user's default app. An uncached remote source is downloaded only
+/// after this explicit action, using the same protected cache as processing.
+pub fn open_default(
+    c: &Config,
+    root: Option<&Path>,
+    dav: &Dav,
+    m: &Media,
+    cancel: &AtomicBool,
+    progress: impl FnMut(f32),
+) -> Result<()> {
+    dav.verify(m, cancel)?;
+    let cached = root
+        .map(|root| webdav::existing_cached_input(root, m, cancel))
+        .transpose()?
+        .flatten();
+    let path = if let Some((path, _)) = cached {
+        path
+    } else if !c.mounted_source.is_empty() {
+        let original = webdav::mounted(c, m)?;
+        let hash = safety::hash_file(&original, cancel)?;
+        let (_, remote_hash) = dav.original_hashes(m, cancel, progress)?;
+        ensure!(
+            hash == remote_hash,
+            "Mounted original differs from WebDAV original"
+        );
+        original
+    } else {
+        let root =
+            root.context("Choose a verified output folder to cache remote media for playback")?;
+        let _lock = safety::lock_configured_root(root, c)?;
+        webdav::cached_input(c, root, dav, m, cancel, progress)?.0
+    };
+    dav.verify(m, cancel)?;
+    safety::check_cancel(cancel)?;
+    ensure!(path.is_absolute(), "Playback path must be absolute");
+    // This function runs in the playback worker, never the egui thread.
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg(&path)
+        .status()
+        .context("Open in default media player")?;
+    ensure!(
+        status.success(),
+        "Default media player launch failed: {status}"
+    );
+    Ok(())
+}
+
 pub fn play(
     c: &Config,
     root: Option<&Path>,

@@ -17,6 +17,14 @@ import CoreText
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data((message + "\n").utf8)); exit(1)
 }
+private func describeError(_ error: Error, depth: Int = 0) -> String {
+    let native = error as NSError
+    var detail = "\(native.domain) code \(native.code): \(native.localizedDescription)"
+    if depth < 4, let underlying = native.userInfo[NSUnderlyingErrorKey] as? Error {
+        detail += "; underlying: " + describeError(underlying, depth: depth + 1)
+    }
+    return detail
+}
 final class Observer: NSObject, SNResultsObserving {
     var error: Error?
     var complete = false
@@ -137,6 +145,7 @@ private func recognize(_ handler: VNImageRequestHandler, _ request: VNRecognizeT
         try handler.perform([request])
         completed = request
     } catch {
+        let primary = error
         // A fresh request avoids retaining a failed GPU/ANE compilation graph.
         let fallback = ocrRequest(corrected: request.usesLanguageCorrection)
         fallback.revision = request.revision
@@ -148,7 +157,10 @@ private func recognize(_ handler: VNImageRequestHandler, _ request: VNRecognizeT
         } else {
             fallback.usesCPUOnly = true
         }
-        try handler.perform([fallback])
+        do { try handler.perform([fallback]) }
+        catch {
+            throw NSError(domain: "MediaLabel.OCR", code: 1, userInfo: [NSLocalizedDescriptionKey: "Vision revision \(request.revision) automatic compute failed: \(describeError(primary)); CPU fallback failed: \(describeError(error))", NSUnderlyingErrorKey: error])
+        }
         completed = fallback
     }
     return (completed.results ?? []).compactMap { result in
@@ -513,24 +525,24 @@ case "ocr-profile":
     do { try emit(["revision": request.revision, "raw_frame_protocol": 2, "image_file_protocol": 1, "still_image_validation": 1]) } catch { fail("OCR: \(error)") }
 case "ocr-smoke":
     guard args.count <= 2, let variant = Int(args.count == 2 ? args[1] : "0"), (0...8).contains(variant) else { fail("ocr-smoke expects a synthetic variant 0–8") }
-    do { try ocrSmoke(variant) } catch { fail("OCR recognition smoke: \(error)") }
+    do { try ocrSmoke(variant) } catch { fail("OCR recognition smoke: \(describeError(error))") }
 case "video-ocr":
     guard (3...5).contains(args.count), ["raw", "corrected"].contains(args[2]),
           let interval = Int64(args.count >= 4 ? args[3] : "1000"), (100...60000).contains(interval)
     else { fail("video-ocr requires a local video, raw/corrected mode and optional interval (100–60000 ms)") }
-    do { try recognizeVideo(args[1], correction: args[2] == "corrected", interval: interval, sourceExtension: args.count == 5 ? args[4] : nil) } catch { fail("Video OCR: \(error)") }
+    do { try recognizeVideo(args[1], correction: args[2] == "corrected", interval: interval, sourceExtension: args.count == 5 ? args[4] : nil) } catch { fail("Video OCR: \(describeError(error))") }
 case "ocr-raw-stream":
     guard args.count == 2, ["raw", "corrected"].contains(args[1]) else { fail("ocr-raw-stream requires raw/corrected mode") }
-    do { try recognizeRawOCRStream(correction: args[1] == "corrected") } catch { fail("Raw video OCR: \(error)") }
+    do { try recognizeRawOCRStream(correction: args[1] == "corrected") } catch { fail("Raw video OCR: \(describeError(error))") }
 case "ocr-raw":
     guard args.count == 4, let width = Int(args[1]), let height = Int(args[2]), ["raw", "corrected"].contains(args[3]) else { fail("ocr-raw requires width height raw/corrected") }
-    do { try recognizeRawOCRImage(width, height, correction: args[3] == "corrected") } catch { fail("Raw image OCR: \(error)") }
+    do { try recognizeRawOCRImage(width, height, correction: args[3] == "corrected") } catch { fail("Raw image OCR: \(describeError(error))") }
 case "ocr-image-stream":
     guard args.count == 2, ["raw", "corrected"].contains(args[1]) else { fail("ocr-image-stream requires raw/corrected mode") }
-    do { try recognizeOCRFileStream(correction: args[1] == "corrected") } catch { fail("File OCR stream: \(error)") }
+    do { try recognizeOCRFileStream(correction: args[1] == "corrected") } catch { fail("File OCR stream: \(describeError(error))") }
 case "ocr-image":
     guard args.count == 3, ["raw", "corrected"].contains(args[2]) else { fail("ocr-image requires a local image and raw/corrected mode") }
-    do { try recognizeOCRImage(args[1], correction: args[2] == "corrected") } catch { fail("Image OCR: \(error)") }
+    do { try recognizeOCRImage(args[1], correction: args[2] == "corrected") } catch { fail("Image OCR: \(describeError(error))") }
 case "vision":
     guard #available(macOS 12.0, *) else { fail("Vision requires macOS 12+") }
     guard (2...7).contains(args.count) else { fail("vision requires one to six local images") }

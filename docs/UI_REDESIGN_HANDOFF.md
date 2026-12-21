@@ -55,3 +55,30 @@ Record regression tests for confirmed defects and measured results in the checkp
 8. Run an authorized representative pilot and reconcile all outstanding requirements before release.
 
 Do not stop at an audit when authorized to implement. Read the targeted source modules, fix confirmed defects with minimal compatible code, run focused regressions, update the checkpoint after each phase, and continue independent work if a physical test or approved corpus is unavailable. Before installing a release, build and verify the ARM64 bundle and its dependencies, retain the previous copy, and obtain any required installation authorization.
+
+## V5 implementation notes — 2026-12-21
+
+The reference audit records pinned upstream sources, license decisions and concrete UI patterns in [ui-reference-audit.md](ui-reference-audit.md). Existing media and output handling remains the source of truth.
+
+| Existing control or surface | V5 implementation path | Regression or acceptance |
+| --- | --- | --- |
+| Stage selection and saved counters | Compact `ribbon::stage_checkbox_saved` with actual completion badge, existing keyboard and selection state | Existing stage-button dispatch and accessibility tests; verify narrow and wide windows |
+| Settings / diagnostics / workspace navigation | Shared `ui::commands::Command` menu identities, AppKit menu entries, existing UI handlers | Verify native menu dispatch and disabled-state parity with ribbon |
+| File properties and playback | Existing right-side inspector, original FFplay seek/preview and explicit `player::open_default` action | Verify default-app selection with local/cached files, remote cache cancellation and successful launch |
+| Classification review | `review::inspect` retains immutable review history, adds independent speech/frame access and raw/verification/version data | Verify transcript-only and frames-only evidence, raw preservation and invalid version markers |
+
+The native menu uses the existing AppKit dependency family and retains winit's standard application menu. It routes command IDs through the application's effective enablement predicate. The default-player action verifies the source identity, uses the existing cache on explicit remote launch and requests `/usr/bin/open` from the playback worker. It does not replace the existing 10-second preview or timestamp seek mechanisms.
+
+These notes describe source implementation and integration targets. Native menu interaction, embedded AVKit preview, complete settings/ribbon parity, visual acceptance, keyboard accessibility, Retina screenshots and safe remote cache behavior still require installed-app checks. The reference survey does not establish source compatibility with newer egui frameworks.
+
+### V5 manual UI acceptance
+
+On macOS, launch the built app with the existing settings and a small approved library. Record the build identity and screenshots for each check:
+
+1. At narrow and wide window sizes, inspect ribbon wrapping, keyboard focus, menu shortcuts and disabled actions. Repeat in System, Light and Dark appearance on a Retina display.
+2. Open each Settings page and all six Whisper categories. Search for a field, inspect its help and validation, change a draft, cancel, then apply a valid change. Confirm paths and credentials remain intact after reset.
+3. Select a video and a still image. Inspect source and output locations, open review evidence and seek from a timestamp. Try the 10-second preview and explicitly open a local or cached original in the default app.
+4. During a small approved job, select a status history entry, pin it, return to live, and verify an unpinned selection returns after 10 seconds. Inspect pause and cancel confirmation without deleting any outputs.
+5. Confirm menu and ribbon commands reach the same page or action. Verify failures remain inspectable and the source and PhotoPrism stay read only.
+
+These are acceptance instructions; installed UI and screenshots remain unverified until performed.

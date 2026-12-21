@@ -90,6 +90,7 @@ pub fn suggestions(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<(Strin
 
 pub struct ClassificationReview {
     pub id: String,
+    pub primary_stage: Stage,
     pub tags: Vec<Tag>,
     pub music: Option<Vec<MusicWindow>>,
     pub category: String,
@@ -104,6 +105,9 @@ pub struct ClassificationReview {
     pub analyzed_seconds: Option<f64>,
     pub duration: f64,
     pub original_srt: Option<String>,
+    pub raw_srt: Option<String>,
+    pub verification_json: Option<String>,
+    pub transcript_versions: Vec<TranscriptVersion>,
     pub annotated_srt: Option<String>,
     pub transcript_folder: Option<PathBuf>,
     pub history: Vec<Review>,
@@ -111,6 +115,12 @@ pub struct ClassificationReview {
     pub image_metadata: Option<crate::webdav::StillMetadata>,
     pub image_text: Option<String>,
     pub image_ocr_id: Option<String>,
+}
+
+pub struct TranscriptVersion {
+    pub id: String,
+    pub folder: PathBuf,
+    pub valid: bool,
 }
 
 pub struct FoodOcr {
@@ -198,10 +208,35 @@ fn detected_music(saved: &Saved, cancel: &AtomicBool) -> Result<Option<Vec<Music
 pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<ClassificationReview> {
     let classified = find_classification(root, m, cancel)?;
     let ocr = pipeline::latest(root, m, Stage::Ocr, None, None, cancel)?;
+    let audio = pipeline::latest(root, m, Stage::Audio, None, None, cancel)?;
+    let transcript = if let Some(audio) = &audio {
+        pipeline::latest(
+            root,
+            m,
+            Stage::Transcript,
+            Some(&audio.artifact.id),
+            None,
+            cancel,
+        )?
+    } else {
+        None
+    };
+    let vision = pipeline::latest(root, m, Stage::Vision, None, None, cancel)?;
     let saved = classified
         .as_ref()
         .or(ocr.as_ref())
-        .context("Run Classify or video OCR before loading review")?;
+        .or(transcript.as_ref())
+        .or(vision.as_ref())
+        .context("No validated classification, transcript, frame or OCR evidence")?;
+    let primary_stage = if classified.is_some() {
+        Stage::Classification
+    } else if ocr.is_some() {
+        Stage::Ocr
+    } else if transcript.is_some() {
+        Stage::Transcript
+    } else {
+        Stage::Vision
+    };
     let (tags, music, classification) = if classified.is_some() {
         (
             classification_tags(saved)?,
@@ -236,13 +271,33 @@ pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Classifica
     } else {
         serde_json::Value::Null
     };
-    let transcript = pipeline::artifacts(root, m, Stage::Transcript)?
-        .into_iter()
-        .find(|item| item.artifact.id == saved.artifact.parent);
     let original_srt = transcript
         .as_ref()
         .map(|item| preview(&item.path.join("transcript.srt")))
         .transpose()?;
+    let transcript_file = |name: &str| -> Result<Option<String>> {
+        transcript
+            .as_ref()
+            .filter(|item| item.artifact.files.contains_key(name))
+            .map(|item| preview(&item.path.join(name)))
+            .transpose()
+    };
+    let raw_srt = transcript_file("raw.srt")?;
+    let verification_json = transcript_file("verification.json")?;
+    let mut transcript_versions = Vec::new();
+    for version in pipeline::artifacts(root, m, Stage::Transcript)?
+        .into_iter()
+        .rev()
+    {
+        safety::check_cancel(cancel)?;
+        let valid = pipeline::validate_saved(root, &version, cancel).is_ok();
+        transcript_versions.push(TranscriptVersion {
+            id: version.artifact.id,
+            folder: version.path,
+            valid,
+        });
+    }
+    safety::check_cancel(cancel)?;
     let annotated_srt = ["transcript.annotated.srt", "transcript-with-music.srt"]
         .into_iter()
         .find(|name| saved.artifact.files.contains_key(*name))
@@ -265,8 +320,12 @@ pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Classifica
         analyzed_seconds: summary["coverage"]["analyzed_seconds"].as_f64(),
         duration: saved.artifact.duration,
         original_srt,
+        primary_stage,
+        raw_srt,
+        verification_json,
+        transcript_versions,
         annotated_srt,
-        transcript_folder: transcript.map(|item| item.path),
+        transcript_folder: transcript.as_ref().map(|item| item.path.clone()),
         history: history(root, m)?,
 
         sf_status: classification["sf_status"].as_bool(),

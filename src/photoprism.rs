@@ -131,6 +131,44 @@ pub fn diagnose(c: &Config, cancel: &AtomicBool) -> Result<String> {
     api.search("", "1")?;
     Ok("Authenticated read-only PhotoPrism search succeeded; no writes permitted".into())
 }
+
+/// Source labels observed during an explicit read-only API preview of this
+/// exact source revision. No API request or original download occurs in search.
+pub fn saved_labels(root: &Path, media: &Media, cancel: &AtomicBool) -> Result<Vec<String>> {
+    safety::validate_media(media)?;
+    let Some(parent) = safety::existing_dir(root, &Path::new("sync-previews").join(&media.key))?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut entries = std::fs::read_dir(parent)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| {
+        (
+            entry.metadata().and_then(|m| m.modified()).ok(),
+            entry.file_name(),
+        )
+    });
+    for entry in entries.into_iter().rev() {
+        safety::check_cancel(cancel)?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Ok(preview) = safety::read_json::<Value>(&entry.path().join("preview.json")) else {
+            continue;
+        };
+        if preview["media"]["key"].as_str() != Some(&media.key)
+            || preview["media"]["revision"].as_str() != Some(&media.revision)
+            || preview["read_only"].as_bool() != Some(true)
+            || preview["server_modified"].as_bool() != Some(false)
+        {
+            continue;
+        }
+        let mut labels: Vec<String> = serde_json::from_value(preview["existing_labels"].clone())?;
+        labels.sort_unstable();
+        labels.dedup();
+        return Ok(labels);
+    }
+    Ok(Vec::new())
+}
 fn match_uid(rows: &[Value], path: &str, sha1: &str) -> Result<String> {
     let exact = rows
         .iter()

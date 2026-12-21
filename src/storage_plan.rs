@@ -166,6 +166,7 @@ pub struct Forecast {
     pub possible_cache_bytes: u128,
     pub cache_retry_payload_scenario: u128,
     pub named_file_retry_scenario: u128,
+    pub transcript_retry_files_scenario: u128,
     pub screenshot_scratch_cap: u128,
     pub output_volume_device: Option<String>,
     pub output_write_allowance: Option<u128>,
@@ -174,6 +175,8 @@ pub struct Forecast {
     pub cache_unknown: usize,
     pub wav_payload_bytes: u128,
     pub wav_unknown: usize,
+    /// Original PCM rate, channels and sample width are not known from duration alone.
+    pub source_audio_unknown: usize,
     pub ocr_slots: u128,
     pub still_observations: usize,
     pub still_metadata_checks: usize,
@@ -305,7 +308,7 @@ pub fn forecast(
                     observed.record(bytes);
                 }
             }
-            let files = if i.kind == crate::webdav::MediaKind::StillImage {
+            let mut files = if i.kind == crate::webdav::MediaKind::StillImage {
                 if stage == Stage::Classification {
                     2
                 } else {
@@ -314,6 +317,10 @@ pub fn forecast(
             } else {
                 counts[index][usize::from(!i.known_silent)]
             };
+            if stage == Stage::Audio && c.keep_source_audio && !i.known_silent {
+                files += 1;
+                f.source_audio_unknown += 1;
+            }
             f.potential_stage_files += files;
             f.named_stage_files[index] += files;
             // Three transient attempts, one cooling retry, and up to four OCR decoder attempts.
@@ -323,6 +330,19 @@ pub fn forecast(
                 6
             };
             f.named_file_retry_scenario += files * retries;
+            if stage == Stage::Transcript
+                && c.whisper_verification.enabled
+                && c.whisper_verification.auto_retry
+            {
+                // Each flagged window can retain TXT, SRT and an engine log;
+                // retries of the encompassing stage may create another run.
+                let candidates = crate::transcript_verification::MAX_RETRY_WINDOWS as u128
+                    * u128::from(c.whisper_verification.max_attempts)
+                    * 3
+                    * retries;
+                f.transcript_retry_files_scenario += candidates;
+                f.named_file_retry_scenario += candidates;
+            }
             if !force && i.saved[index] {
                 f.reuse_candidates += 1;
                 f.stage_reuse_candidates[index] += 1;
@@ -428,6 +448,9 @@ pub fn show(ui: &mut eframe::egui::Ui, f: &Forecast, c: &Config, capacity: Optio
     if f.wav_payload_bytes > 0 || f.wav_unknown > 0 {
         ui.label(format!("Estimated WAV payload {} ({} unknown durations; excludes headers; saved durations may differ from decoded audio)", source_size(f.wav_payload_bytes), f.wav_unknown));
     }
+    if f.source_audio_unknown > 0 {
+        ui.label(format!("{} source fidelity PCM outputs: size unknown until source format is verified; each is subject to the artifact cap.", f.source_audio_unknown));
+    }
     if f.ocr_slots > 0 || f.ocr_unknown > 0 {
         ui.label(format!(
             "Estimated OCR slots {} ({} unknown durations)",
@@ -502,6 +525,9 @@ pub fn show(ui: &mut eframe::egui::Ui, f: &Forecast, c: &Config, capacity: Optio
         "Retry scenario: {} potential named files; unknown model, index and allocation overhead",
         f.named_file_retry_scenario
     ));
+    if f.transcript_retry_files_scenario > 0 {
+        ui.label(format!("Transcript verification: up to {} candidate TXT/SRT/log files in the retry scenario; actual flagged ranges and bytes unknown before transcription.", f.transcript_retry_files_scenario));
+    }
     if f.screenshot_scratch_cap > 0 {
         ui.label(format!("Temporary OCR image peak per active worker: up to {}; failed attempts may retain files", source_size(f.screenshot_scratch_cap)));
     }
@@ -545,6 +571,40 @@ pub fn show(ui: &mut eframe::egui::Ui, f: &Forecast, c: &Config, capacity: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_fidelity_adds_a_capped_file_with_unknown_size() {
+        let c = Config {
+            keep_source_audio: true,
+            ..Config::default()
+        };
+        let input = || Input {
+            kind: crate::webdav::MediaKind::Video,
+            source_bytes: Some(100),
+            duration_seconds: Some(1.),
+            audio_duration_seconds: None,
+            known_silent: false,
+            bounded_probe: false,
+            interval_ms: None,
+            saved: [false; 5],
+            observed_stage_bytes: [None; 5],
+        };
+        let enabled = forecast(&c, &[Stage::Audio], false, [input()]);
+        let disabled = forecast(
+            &Config {
+                keep_source_audio: false,
+                ..c
+            },
+            &[Stage::Audio],
+            false,
+            [input()],
+        );
+        assert_eq!(enabled.source_audio_unknown, 1);
+        assert_eq!(
+            enabled.named_stage_files[0],
+            disabled.named_stage_files[0] + 1
+        );
+        assert_eq!(enabled.wav_payload_bytes, disabled.wav_payload_bytes);
+    }
     #[test]
     fn retry_scenario_and_temporary_screenshot_cap() {
         let c = Config {
@@ -658,6 +718,21 @@ mod tests {
         let f = forecast(&c, &[Stage::Audio, Stage::Ocr], false, [input]);
         assert_eq!(f.wav_payload_bytes, 64_000);
         assert_eq!(f.ocr_slots, 12);
+        let verification = forecast(&c, &[Stage::Transcript], true, [input]);
+        assert_eq!(
+            verification.transcript_retry_files_scenario,
+            crate::transcript_verification::MAX_RETRY_WINDOWS as u128
+                * u128::from(c.whisper_verification.max_attempts)
+                * 3
+                * 6
+        );
+        let mut disabled = c.clone();
+        disabled.whisper_verification.auto_retry = false;
+        assert_eq!(
+            forecast(&disabled, &[Stage::Transcript], true, [input])
+                .transcript_retry_files_scenario,
+            0
+        );
         let f = forecast(
             &c,
             &[Stage::Ocr],

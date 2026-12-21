@@ -60,6 +60,8 @@ pub struct Config {
     pub auto_scan: bool,
     pub scan_minutes: u64,
     pub auto_audio: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub keep_source_audio: bool,
     pub include_required_wav: bool,
     pub audio_workers: usize,
     pub auto_transcribe: bool,
@@ -90,6 +92,8 @@ pub struct Config {
     pub api_keychain_service: String,
     pub api_originals_prefix: String,
     pub whisper_settings: Whisper,
+    pub whisper_verification: crate::transcript_verification::Settings,
+    pub punctuation_style: crate::transcript_format::PunctuationStyle,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -118,6 +122,7 @@ impl Default for Config {
             auto_scan: false,
             scan_minutes: 15,
             auto_audio: false,
+            keep_source_audio: false,
             include_required_wav: false,
             audio_workers: 1,
             auto_transcribe: false,
@@ -144,6 +149,8 @@ impl Default for Config {
             api_keychain_service: "PhotoPrism Organizer API Read Token".into(),
             api_originals_prefix: String::new(),
             whisper_settings: Whisper::default(),
+            whisper_verification: Default::default(),
+            punctuation_style: Default::default(),
         }
     }
 }

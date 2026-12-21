@@ -30,10 +30,14 @@ mod storage_pool;
 mod stream;
 mod subtitles;
 mod thermal;
+mod transcript_format;
+mod transcript_verification;
+mod ui;
 mod vision;
 mod vlm;
 mod wav;
 mod webdav;
+mod whisper_settings;
 mod whisper_worker;
 use anyhow::{ensure, Context, Result};
 use config::Config;
@@ -235,6 +239,7 @@ fn selected_stages(selected: [bool; 5]) -> Vec<Stage> {
 #[derive(Clone, Copy)]
 enum Job {
     Diagnose,
+    CheckWhisper,
     BindStorage,
     EstimateStorage,
     Load,
@@ -248,7 +253,7 @@ enum Job {
     Resume,
 }
 fn status(tx: &mpsc::Sender<Msg>, s: impl Into<String>) {
-    let _ = tx.send(Msg::Status(s.into()));
+    let _ = tx.send(Msg::Status(journal::redact_detail(&s.into())));
 }
 
 fn report_retry_state(c: &Config, tx: &mpsc::Sender<Msg>) {
@@ -644,7 +649,10 @@ fn media_row(
             .or(legacy.as_ref())
             .map(|item| item.artifact.duration),
         storage_probe: None,
-        review: tr.is_some_and(|x| x.artifact.detail["empty_requires_review"] == true),
+        review: tr.is_some_and(|x| {
+            x.artifact.detail["empty_requires_review"] == true
+                || x.artifact.detail["verification_requires_review"] == true
+        }),
         no_audio: audio.is_none()
             && m.reliable
             && journal::known_no_audio(root, m).unwrap_or(false),
@@ -794,6 +802,12 @@ fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
             Ok("Image-worker protocol and text recognition verified".into())
         }),
     );
+    check(
+        tx,
+        "Frame analysis configuration",
+        vision::VisionProfile::read(c, cancel)
+            .map(|_| "Native helper and decoder identity verified".into()),
+    );
     if c.whisper_settings.gpu {
         ok &= check(
             tx,
@@ -926,6 +940,7 @@ fn retry_transient<T>(cancel: &AtomicBool, mut attempt: impl FnMut() -> Result<T
 struct WorkerControl {
     cancel: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
+    current: Arc<queue::CurrentRecording>,
 }
 
 fn worker(
@@ -933,12 +948,16 @@ fn worker(
     job: Job,
     selected: HashSet<String>,
     force: bool,
-    available: [bool; 5],
+    available: [bool; 6],
     forecast_rows: Vec<Row>,
     tx: mpsc::Sender<Msg>,
     control: WorkerControl,
 ) {
-    let WorkerControl { cancel, pause } = control;
+    let WorkerControl {
+        cancel,
+        pause,
+        current,
+    } = control;
     let res = (|| -> Result<()> {
         if matches!(job, Job::BindStorage) {
             let root = unbound_root(&c)?;
@@ -959,6 +978,23 @@ fn worker(
                 diagnose(&c, &tx, &cancel),
                 "One or more readiness checks failed"
             );
+            return Ok(());
+        }
+        if matches!(job, Job::CheckWhisper) {
+            let gpu = !c.whisper_settings.gpu
+                || check(
+                    &tx,
+                    "Metal",
+                    process::MediaSandbox::default()
+                        .short(&c.native_helper, &["metal"], &cancel)
+                        .map(|o| o.stdout),
+                );
+            let whisper = check(
+                &tx,
+                "Whisper configuration",
+                pipeline::whisper_preflight(&c, &cancel),
+            );
+            ensure!(gpu && whisper, "Whisper readiness check failed");
             return Ok(());
         }
         c.thermal_policy.validate()?;
@@ -1254,40 +1290,24 @@ fn worker(
             !matches!(job, Job::Stages(_) | Job::Resume) || !stages.is_empty(),
             "No applicable stages for the selected media"
         );
-        let stage_count = stages.len();
-        let audio_planned = stages.contains(&Stage::Audio);
-        let stages = stages
-            .into_iter()
-            .filter(|s| {
-                let n = match s {
-                    Stage::Audio => 0,
-                    Stage::Transcript => 1,
-                    Stage::Classification => 2,
-                    Stage::Vision => 0,
-                    Stage::Ocr => 3,
-                };
-                let dependency_ready =
-                    !audio_planned || available[0] || !matches!(s, Stage::Transcript);
-                let ready = if *s == Stage::Ocr {
-                    (!has_video || available[3]) && (!has_image || available[4])
-                } else if *s == Stage::Classification && !has_video {
-                    true // Metadata-only image classification needs no video inference engine.
-                } else {
-                    available[n]
-                };
-                if !ready || !dependency_ready {
-                    status(
-                        &tx,
-                        format!("{} blocked: diagnostics not passed", s.folder()),
-                    );
-                }
-                ready && dependency_ready
-            })
-            .collect::<Vec<_>>();
+        let blockers = stage_plan::blocked_stages(
+            &stages,
+            available,
+            has_video,
+            has_image,
+            c.discover_still_images && !c.direct_stream,
+        );
+        for (stage, reason) in &blockers {
+            status(&tx, format!("{} blocked: {reason}", stage.folder()));
+        }
         ensure!(
-            !matches!(job, Job::Stages(_) | Job::Resume) || stages.len() == stage_count,
+            !matches!(job, Job::Stages(_) | Job::Resume) || blockers.is_empty(),
             "Run diagnostics successfully for every requested stage"
         );
+        let stages: Vec<_> = stages
+            .into_iter()
+            .filter(|stage| !blockers.iter().any(|(blocked, _)| blocked == stage))
+            .collect();
         if stages.is_empty() {
             return Ok(());
         }
@@ -1404,7 +1424,8 @@ fn worker(
                              m: &Media,
                              mut prepared: Option<(pipeline::Saved, journal::Attempt)>,
                              excluded: &HashSet<PathBuf>,
-                             used_root: &mut Option<PathBuf>|
+                             used_root: &mut Option<PathBuf>,
+                             cancel: &Arc<AtomicBool>|
          -> Result<bool> {
             let item_stages: Vec<_> = stages
                 .iter()
@@ -1551,6 +1572,35 @@ fn worker(
                     retry_required = true;
                     continue;
                 }
+                if force && prepared.is_none() {
+                    if let Some(id) = queue.completed_stage(m, *s)? {
+                        let row = media_row(
+                            file_config,
+                            &root,
+                            m,
+                            &reuse_preview::Profiles::default(),
+                            cancel,
+                        )?;
+                        if let Some(index) =
+                            RUNNABLE_STAGES.iter().position(|(stage, _)| stage == s)
+                        {
+                            if row.compatible[index]
+                                && pipeline::latest(&root, m, *s, None, None, cancel)?
+                                    .is_some_and(|saved| saved.artifact.id == id)
+                            {
+                                status(
+                                    &tx,
+                                    format!(
+                                        "{} · {} · completed in this batch",
+                                        m.relative,
+                                        s.folder()
+                                    ),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let (saved, attempt) = match prepared.take() {
                     Some((saved, attempt)) => (Some(saved), attempt),
                     None => (None, journal::Attempt::begin(&root, m, s.folder(), force)?),
@@ -1581,6 +1631,12 @@ fn worker(
                         stage: n.clamp(0., 1.),
                     });
                 };
+                let backend = match s {
+                    Stage::Audio => &file_config.ffmpeg,
+                    Stage::Transcript => &file_config.whisper,
+                    _ => &file_config.native_helper,
+                };
+                attempt.event("info", "Stage started", Some(backend), Some(0.))?;
                 progress(0., s.folder());
                 if saved.is_none() && !matches!(s, Stage::Transcript) {
                     thermal::dispatch(&c.native_helper, &c.thermal_policy, &cancel, false, || {
@@ -1676,9 +1732,13 @@ fn worker(
                     }
                 };
                 let (success, detail) = match result {
-                    Ok(a) => (true, format!("Validated {}", a.path.display())),
+                    Ok(a) => {
+                        queue.finish_stage(m, *s, &a)?;
+                        (true, format!("Validated {}", a.path.display()))
+                    }
                     Err(e) => (false, format!("{e:#}")),
                 };
+                let detail = journal::redact_detail(&detail);
                 if !success && storage_pool::space_error(&detail) {
                     // A low-space lease may reject even journal writes. Retain its
                     // interrupted attempt and let the dispatcher choose another root.
@@ -1695,6 +1755,18 @@ fn worker(
                     "failed"
                 };
                 safety::verify_root(&root, &pinned_root, file_config.output_require_smb)?;
+                attempt.event(
+                    if success {
+                        "info"
+                    } else if no_audio {
+                        "warning"
+                    } else {
+                        "error"
+                    },
+                    &detail,
+                    Some(backend),
+                    success.then_some(1.),
+                )?;
                 attempt.finish_observed(state, &detail, &storage_totals)?;
                 if !success {
                     let _ = tx.send(Msg::FileOutcome {
@@ -1763,16 +1835,24 @@ fn worker(
         };
         let run =
             |i: usize, media: &Media, prepared: Option<(pipeline::Saved, journal::Attempt)>| {
+                let file_cancel = current.begin(&media.key, &cancel);
                 let mut prepared = prepared;
                 let mut excluded = HashSet::new();
                 let result = loop {
                     let mut used = None;
-                    let outcome = process_video(i, media, prepared.take(), &excluded, &mut used);
+                    let outcome = process_video(
+                        i,
+                        media,
+                        prepared.take(),
+                        &excluded,
+                        &mut used,
+                        &file_cancel,
+                    );
                     if let Err(error) = &outcome {
                         let detail = format!("{error:#}");
                         if !c.overflow_outputs.is_empty()
                             && c.max_job_mib == 0
-                            && !cancel.load(Ordering::Relaxed)
+                            && !file_cancel.load(Ordering::Relaxed)
                             && !_lock.faulted()
                             && storage_pool::space_error(&detail)
                         {
@@ -1796,6 +1876,7 @@ fn worker(
                     }
                     break outcome;
                 };
+                current.end(&media.key);
                 match result {
                     Ok(false) => {
                         let _ = tx.send(Msg::FileOutcome {
@@ -1808,13 +1889,13 @@ fn worker(
                         errors.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(error) => {
-                        let cancelled = cancel.load(Ordering::Relaxed);
+                        let cancelled = file_cancel.load(Ordering::Relaxed);
                         let _ = tx.send(Msg::FileOutcome {
                             index: i,
                             status: if cancelled { "Cancelled" } else { "Failed" }.into(),
                             detail: format!("{error:#}"),
                         });
-                        if cancelled {
+                        if cancel.load(Ordering::Relaxed) {
                             return;
                         }
                         errors.fetch_add(1, Ordering::Relaxed);
@@ -2133,6 +2214,7 @@ struct App {
     whisper_tab: usize,
     whisper_preset_name: String,
     whisper_preset_status: String,
+    whisper_draft: Option<Config>,
     checks: Vec<Check>,
     rows: Vec<Row>,
     rows_generation: u64,
@@ -2147,6 +2229,13 @@ struct App {
     rx: Option<mpsc::Receiver<Msg>>,
     cancel: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
+    cancel_confirmation: u8,
+    current: Arc<queue::CurrentRecording>,
+    cancel_target: Option<String>,
+    stage_regenerate: Option<(String, usize)>,
+    command_palette: bool,
+    command_query: String,
+    status_history: ui::processing_status::StatusHistory,
     progress: (String, f32),
     stage_progress: Option<f32>,
     scan_count: Option<usize>,
@@ -2158,7 +2247,7 @@ struct App {
     ready: bool,
     last_scan: Instant,
     active_job: Job,
-    stage_ready: [bool; 5],
+    stage_ready: [bool; 6],
     stages_selected: [bool; 5],
     search: library::Search,
     library_page: usize,
@@ -2265,6 +2354,7 @@ impl App {
             whisper_tab: 0,
             whisper_preset_name: String::new(),
             whisper_preset_status: String::new(),
+            whisper_draft: None,
             checks: vec![],
             rows: vec![],
             rows_generation: 0,
@@ -2279,6 +2369,13 @@ impl App {
             rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
             pause: Arc::new(AtomicBool::new(false)),
+            cancel_confirmation: 0,
+            current: Arc::new(queue::CurrentRecording::default()),
+            cancel_target: None,
+            stage_regenerate: None,
+            command_palette: false,
+            command_query: String::new(),
+            status_history: ui::processing_status::StatusHistory::default(),
             progress: (String::new(), 0.),
             stage_progress: None,
             scan_count: None,
@@ -2290,7 +2387,7 @@ impl App {
             ready: false,
             last_scan: Instant::now(),
             active_job: Job::Diagnose,
-            stage_ready: [false; 5],
+            stage_ready: [false; 6],
             stages_selected: [true, true, false, false, true],
             search: library::Search::default(),
             library_page: 0,
@@ -2425,6 +2522,14 @@ impl App {
         if self.rx.is_some() || self.folder_picker.is_some() {
             return;
         }
+        if let Job::Stages(stages) = j {
+            if !self.can_run_stages(stages) {
+                self.logs.push(
+                    "Run blocked: verify selection, applicable stages and diagnostics".into(),
+                );
+                return;
+            }
+        }
         if matches!(j, Job::Stages(_))
             && (self.rows.is_empty()
                 || ((self.selected.is_empty() || self.selected.len() == self.rows.len())
@@ -2445,15 +2550,24 @@ impl App {
         self.stage_progress = None;
         self.scan_count = None;
         self.batch_summary = None;
+        if matches!(j, Job::CheckWhisper) {
+            self.stage_ready[1] = false;
+            self.checks
+                .retain(|check| !matches!(check.label.as_str(), "Whisper configuration" | "Metal"));
+        }
         if matches!(j, Job::Diagnose) {
             self.ready = false;
-            self.stage_ready = [false; 5];
+            self.stage_ready = [false; 6];
             self.checks.clear();
         }
         if matches!(j, Job::Scan | Job::RefreshScan | Job::RecoverScan) {
             self.last_scan = Instant::now();
         }
-        if !matches!(j, Job::Diagnose | Job::Load | Job::BindStorage) && !self.ready {
+        if !matches!(
+            j,
+            Job::Diagnose | Job::CheckWhisper | Job::Load | Job::BindStorage
+        ) && !self.ready
+        {
             self.logs
                 .push("Run successful readiness checks before processing".into());
             return;
@@ -2479,6 +2593,10 @@ impl App {
         };
         self.pause = Arc::new(AtomicBool::new(false));
         let pause = self.pause.clone();
+        self.current = Arc::new(queue::CurrentRecording::default());
+        self.cancel_confirmation = 0;
+        self.cancel_target = None;
+        let current = self.current.clone();
         thread::spawn(move || {
             worker(
                 c,
@@ -2488,7 +2606,11 @@ impl App {
                 available,
                 forecast_rows,
                 tx,
-                WorkerControl { cancel, pause },
+                WorkerControl {
+                    cancel,
+                    pause,
+                    current,
+                },
             )
         });
         self.rx = Some(rx);
@@ -2605,12 +2727,14 @@ impl App {
                     }
                     Ok(Msg::SyncPreview(preview)) => self.sync_preview = Some(preview),
                     Ok(Msg::Status(s)) => {
+                        self.status_history.push(s.clone());
                         self.logs.push(s);
                         if self.logs.len() > 2000 {
                             self.logs.drain(..1000);
                         }
                     }
                     Ok(Msg::Progress(s, n)) => {
+                        self.status_history.push(s.clone());
                         self.progress = (s, n);
                         self.scan_count = None;
                         self.stage_progress = None;
@@ -2637,6 +2761,7 @@ impl App {
                         overall,
                         stage,
                     }) => {
+                        self.status_history.push(label.clone());
                         self.progress = (label, self.progress.1.max(overall));
                         self.scan_count = None;
                         self.stage_progress = Some(stage);
@@ -2722,10 +2847,17 @@ impl App {
                         && passed("FFprobe")
                         && passed("Apple Vision OCR"),
                     self.ready && passed("Apple Vision still OCR"),
+                    self.ready
+                        && passed("FFmpeg")
+                        && passed("FFprobe")
+                        && passed("Frame analysis configuration"),
                 ];
                 if passed("Platform") && passed("Output and free space") {
                     self.start(Job::Load);
                 }
+            } else if matches!(self.active_job, Job::CheckWhisper) {
+                self.stage_ready[1] =
+                    self.ready && done == Some(true) && !self.cancel.load(Ordering::Relaxed);
             }
         }
     }
@@ -2996,20 +3128,62 @@ fn whisper_ui(ui: &mut egui::Ui, c: &mut Config, tab: &mut usize) {
         }
     }
     ui.separator();
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Suggested presets (current model retained):");
-        for (name, beam, best, temp, nf) in [
-            ("Fast", 1, 1, 0.0, true),
-            ("Balanced", 5, 5, 0.0, false),
-            ("High accuracy", 8, 8, 0.0, false),
-            ("Speech-heavy journal", 5, 5, 0.0, true),
-        ] {
-            if ui.button(name).clicked() {
-                w.beam = beam;
-                w.best_of = best;
-                w.temperature = temp;
-                w.no_fallback = nf;
-            }
+    ui.collapsing("Preset comparison", |ui| {
+        use whisper_settings::Preset;
+        let id = ui.id().with("preset-choice");
+        let mut choice = ui.ctx().data(|data| {
+            data.get_temp::<Option<Preset>>(id)
+                .flatten()
+                .unwrap_or(Preset::Custom)
+        });
+        egui::ComboBox::from_label("Preset")
+            .selected_text(choice.name())
+            .show_ui(ui, |ui| {
+                for preset in Preset::ALL {
+                    ui.selectable_value(&mut choice, preset, preset.name());
+                }
+            });
+        ui.ctx().data_mut(|data| data.insert_temp(id, Some(choice)));
+        let changes = choice.diff(w);
+        for (field, old, new) in &changes {
+            ui.label(format!("{}: {old} → {new}", field.label()));
+        }
+        if ui
+            .add_enabled(!changes.is_empty(), egui::Button::new("Apply preset"))
+            .clicked()
+        {
+            *w = choice.candidate(w);
+        }
+    });
+    ui.collapsing("Whisper parameter reference", |ui| {
+        let id = ui.id().with("whisper-help-query");
+        let mut query = ui
+            .ctx()
+            .data(|data| data.get_temp::<String>(id).unwrap_or_default());
+        ui.text_edit_singleline(&mut query);
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(id, query.clone()));
+        let query = query.to_lowercase();
+        for field in whisper_settings::FIELDS.iter().filter(|field| {
+            format!(
+                "{} {} {} {}",
+                field.label(),
+                field.category,
+                field.flag,
+                field.help
+            )
+            .to_lowercase()
+            .contains(&query)
+        }) {
+            ui.collapsing(field.label(), |ui| {
+                ui.label(field.help);
+                ui.monospace(field.flag);
+                ui.label(format!(
+                    "Factory default: {} · Current: {}",
+                    field.default_value(),
+                    field.current_value(w)
+                ));
+            });
         }
     });
     if ui
@@ -3028,6 +3202,32 @@ fn whisper_ui(ui: &mut egui::Ui, c: &mut Config, tab: &mut usize) {
         w.vad_model = v;
         w.vad_sha256 = vs;
     }
+    ui.collapsing("Transcript verification and formatting", |ui| {
+        let verification = &mut c.whisper_verification;
+        toggle(ui, "Verify transcription", &mut verification.enabled, "Flag suspicious repeated words, timing anomalies and evidence-supported gaps; retain raw transcription.");
+        ui.add_enabled_ui(verification.enabled, |ui| {
+            toggle(ui, "Retry suspicious ranges", &mut verification.auto_retry, "Bounded independent recovery attempts preserve candidate versions.");
+            toggle(ui, "Repeated phrases", &mut verification.detect_repetition, "Flag repeated patterns for review.");
+            toggle(ui, "Speech gaps", &mut verification.detect_gaps, "Use available timed speech evidence to flag potential omissions.");
+            toggle(ui, "Timing anomalies", &mut verification.detect_timing, "Flag implausible word rates and timestamp issues.");
+            toggle(ui, "Alternate VAD", &mut verification.alternate_vad, "Permit alternate speech gating on recovery candidates.");
+            egui::ComboBox::from_label("Maximum attempts").selected_text(verification.max_attempts.to_string()).show_ui(ui, |ui| {
+                for value in [1, 2, 3, 5] { ui.selectable_value(&mut verification.max_attempts, value, value.to_string()); }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Chunk duration"); ui.add(egui::DragValue::new(&mut verification.chunk_seconds).range(10..=30).suffix(" s"));
+                ui.label("Overlap"); ui.add(egui::DragValue::new(&mut verification.overlap_seconds).range(2..=5).suffix(" s"));
+                ui.label("Maximum word rate"); ui.add(egui::DragValue::new(&mut verification.max_word_rate).range(3..=20).suffix(" words/s"));
+            });
+            if let Err(error) = verification.validate() { ui.colored_label(egui::Color32::RED, error.to_string()); }
+        });
+        egui::ComboBox::from_label("Punctuation").selected_text(format!("{:?}", c.punctuation_style)).show_ui(ui, |ui| {
+            use transcript_format::PunctuationStyle;
+            ui.selectable_value(&mut c.punctuation_style, PunctuationStyle::Original, "Original");
+            ui.selectable_value(&mut c.punctuation_style, PunctuationStyle::Minimal, "Minimal");
+            ui.selectable_value(&mut c.punctuation_style, PunctuationStyle::None, "None");
+        });
+    });
     ui.hyperlink_to(
         "Official Whisper.cpp CLI reference",
         "https://github.com/ggml-org/whisper.cpp/blob/master/examples/cli/README.md",
@@ -3044,7 +3244,7 @@ fn whisper_ui(ui: &mut egui::Ui, c: &mut Config, tab: &mut usize) {
     }
 }
 impl App {
-    fn whisper_presets(&mut self, ui: &mut egui::Ui) {
+    fn whisper_presets(&mut self, ui: &mut egui::Ui, draft: &mut Config) {
         ui.collapsing("Custom presets", |ui| {
             let mut action = None;
             ui.horizontal_wrapped(|ui| {
@@ -3060,7 +3260,7 @@ impl App {
             });
             if let Some(save) = action {
                 self.whisper_preset_status =
-                    match whisper_preset(&mut self.config, self.whisper_preset_name.trim(), save) {
+                    match whisper_preset(draft, self.whisper_preset_name.trim(), save) {
                         Ok(()) if save => "Preset saved".into(),
                         Ok(()) => "Preset loaded".into(),
                         Err(error) => format!("{error:#}"),
@@ -3546,7 +3746,7 @@ impl App {
                 });
             });
         if let Some(media) = playback {
-            self.start_playback(media, None, false);
+            self.start_playback(media, None, false, true);
         }
     }
 }
@@ -3571,7 +3771,13 @@ impl App {
             .unwrap_or_else(|| self.config.clone())
     }
 
-    fn start_playback(&mut self, media: Media, at: Option<(u64, bool)>, preview: bool) {
+    fn start_playback(
+        &mut self,
+        media: Media,
+        at: Option<(u64, bool)>,
+        preview: bool,
+        default_player: bool,
+    ) {
         if self.rx.is_some() || self.folder_picker.is_some() {
             return;
         }
@@ -3595,6 +3801,21 @@ impl App {
         self.scan_count = None;
         thread::spawn(move || {
             let result = Dav::connect(&config, &cancel).and_then(|dav| {
+                if default_player {
+                    return player::open_default(
+                        &config,
+                        root(&config).ok().as_deref(),
+                        &dav,
+                        &media,
+                        &cancel,
+                        |fraction| {
+                            let _ = tx.send(Msg::Progress(
+                                "Preparing verified original".into(),
+                                fraction,
+                            ));
+                        },
+                    );
+                }
                 player::play(
                     &config,
                     root(&config).ok().as_deref(),
@@ -3606,6 +3827,7 @@ impl App {
                 )
             });
             let message = match &result {
+                Ok(()) if default_player => "Opened in default media player".into(),
                 Ok(()) => "Playback closed".into(),
                 Err(error) => format!("Playback: {error:#}"),
             };
@@ -3740,7 +3962,7 @@ impl App {
                     ui.label(text);
                 });
             }
-            if !ocr_only {
+            if data.primary_stage == Stage::Classification {
                 ui.label(format!("Suggested category: {}", data.category));
                 ui.label(format!("Semantic analysis: {}", data.semantic_status));
             }
@@ -3765,11 +3987,7 @@ impl App {
             }
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .button(if ocr_only {
-                        "Open OCR folder"
-                    } else {
-                        "Open classification folder"
-                    })
+                    .button(format!("Open {} folder", data.primary_stage.folder()))
                     .clicked()
                 {
                     if let Err(error) = open_output(&data.folder) {
@@ -3791,7 +4009,8 @@ impl App {
                 ));
             }
             let mut requested = None;
-            if data.annotated_srt.is_none()
+            if data.primary_stage == Stage::Classification
+                && data.annotated_srt.is_none()
                 && data
                     .music
                     .as_ref()
@@ -3877,6 +4096,36 @@ impl App {
                         });
                 });
             }
+            if let Some(raw) = &data.raw_srt {
+                ui.collapsing("Raw transcription", |ui| {
+                    ui.add(egui::Label::new(raw).selectable(true));
+                });
+            }
+            if let Some(report) = &data.verification_json {
+                ui.collapsing("Transcript verification", |ui| {
+                    ui.add(egui::Label::new(report).selectable(true));
+                });
+            }
+            ui.collapsing("Transcript versions", |ui| {
+                for version in &data.transcript_versions {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "{} · {}",
+                            version.id,
+                            if version.valid {
+                                "Validated"
+                            } else {
+                                "Invalid"
+                            }
+                        ));
+                        if ui.button("Open version folder").clicked() {
+                            if let Err(error) = open_output(&version.folder) {
+                                self.review_status = format!("{error:#}");
+                            }
+                        }
+                    });
+                }
+            });
             if !data.history.is_empty() {
                 ui.collapsing("Review history", |ui| {
                     egui::ScrollArea::vertical()
@@ -3913,70 +4162,73 @@ impl App {
                         });
                 });
             }
-            ui.add_enabled_ui(!busy && local_ready, |ui| {
-                let food_category = if data.sf_status == Some(true) {
-                    "SF – food"
-                } else {
-                    "Food"
-                };
-                if let Some(ocr) = &data.food_ocr {
-                    if ocr.cues.is_empty() {
-                        ui.label("No clear food cues in saved OCR");
+            ui.add_enabled_ui(
+                !busy && local_ready && (data.primary_stage == Stage::Classification || ocr_only),
+                |ui| {
+                    let food_category = if data.sf_status == Some(true) {
+                        "SF – food"
                     } else {
-                        ui.collapsing(
-                            format!("OCR food evidence · {} ms interval", ocr.interval_ms),
-                            |ui| {
-                                for (at, text) in &ocr.cues {
-                                    ui.label(format!("{}  {}", format_time_ms(*at), text));
+                        "Food"
+                    };
+                    if let Some(ocr) = &data.food_ocr {
+                        if ocr.cues.is_empty() {
+                            ui.label("No clear food cues in saved OCR");
+                        } else {
+                            ui.collapsing(
+                                format!("OCR food evidence · {} ms interval", ocr.interval_ms),
+                                |ui| {
+                                    for (at, text) in &ocr.cues {
+                                        ui.label(format!("{}  {}", format_time_ms(*at), text));
+                                    }
+                                    if ui.button(format!("Use {food_category}")).clicked() {
+                                        self.approved_category = food_category.into();
+                                        self.review_food_ocr = Some(ocr.id.clone());
+                                    }
+                                },
+                            );
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Approved category");
+                        egui::ComboBox::from_id_salt("approved-category")
+                            .selected_text(&self.approved_category)
+                            .show_ui(ui, |ui| {
+                                for category in classification::CATEGORIES {
+                                    ui.selectable_value(
+                                        &mut self.approved_category,
+                                        (*category).to_owned(),
+                                        *category,
+                                    );
                                 }
-                                if ui.button(format!("Use {food_category}")).clicked() {
-                                    self.approved_category = food_category.into();
-                                    self.review_food_ocr = Some(ocr.id.clone());
-                                }
-                            },
-                        );
-                    }
-                }
-                ui.horizontal(|ui| {
-                    ui.label("Approved category");
-                    egui::ComboBox::from_id_salt("approved-category")
-                        .selected_text(&self.approved_category)
-                        .show_ui(ui, |ui| {
-                            for category in classification::CATEGORIES {
-                                ui.selectable_value(
-                                    &mut self.approved_category,
-                                    (*category).to_owned(),
-                                    *category,
-                                );
-                            }
-                        });
-                });
-                ui.label("Approved labels (one per line)");
-                ui.text_edit_multiline(&mut self.review_labels);
-                ui.label("Review notes");
-                ui.text_edit_multiline(&mut self.review_note);
-                ui.horizontal(|ui| {
-                    if ui.button("Approve").clicked() {
-                        requested = Some(ReviewAction::Approve {
-                            id: data.id.clone(),
-                            ocr_id: data.image_ocr_id.clone().or_else(|| {
-                                self.review_food_ocr
-                                    .clone()
-                                    .filter(|_| self.approved_category == food_category)
-                            }),
-                            category: self.approved_category.clone(),
-                            labels: self.review_labels.clone(),
-                            note: self.review_note.clone(),
-                        });
-                    }
-                    if ui.button("Reject").clicked() {
-                        requested = Some(ReviewAction::Reject {
-                            id: data.id.clone(),
-                            note: self.review_note.clone(),
-                        });
-                    }
-                });
-            });
+                            });
+                    });
+                    ui.label("Approved labels (one per line)");
+                    ui.text_edit_multiline(&mut self.review_labels);
+                    ui.label("Review notes");
+                    ui.text_edit_multiline(&mut self.review_note);
+                    ui.horizontal(|ui| {
+                        if ui.button("Approve").clicked() {
+                            requested = Some(ReviewAction::Approve {
+                                id: data.id.clone(),
+                                ocr_id: data.image_ocr_id.clone().or_else(|| {
+                                    self.review_food_ocr
+                                        .clone()
+                                        .filter(|_| self.approved_category == food_category)
+                                }),
+                                category: self.approved_category.clone(),
+                                labels: self.review_labels.clone(),
+                                note: self.review_note.clone(),
+                            });
+                        }
+                        if ui.button("Reject").clicked() {
+                            requested = Some(ReviewAction::Reject {
+                                id: data.id.clone(),
+                                note: self.review_note.clone(),
+                            });
+                        }
+                    });
+                },
+            );
             if let Some(action) = requested {
                 self.start_review(media.clone(), action);
             }
@@ -3993,12 +4245,13 @@ impl App {
         } else {
             let state = |ready| if ready { "Ready" } else { "Unavailable" };
             ui.label(format!(
-                "Audio: {} · Transcription: {} · Classification: {} · Video OCR: {} · Still OCR: {}",
+                "Audio: {} · Transcription: {} · Classification: {} · Video OCR: {} · Still OCR: {} · Frames: {}",
                 state(self.stage_ready[0]),
                 state(self.stage_ready[1]),
                 state(self.stage_ready[2]),
                 state(self.stage_ready[3]),
-                state(self.stage_ready[4])
+                state(self.stage_ready[4]),
+                state(self.stage_ready[5])
             ));
         }
         for check in &self.checks {
@@ -4024,9 +4277,121 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn can_run_stages(&self, selected: [bool; 5]) -> bool {
+        let summary = self.summary(true);
+        let has_video = summary.total > summary.still;
+        let has_image = summary.still > 0;
+        let resolved = stage_plan::resolve(
+            selected_stages(selected),
+            self.config.include_required_wav,
+            self.config.sound,
+        );
+        self.rx.is_none()
+            && self.folder_picker.is_none()
+            && self.ready
+            && (!(self.selected.is_empty() || self.selected.len() == self.rows.len())
+                || self.confirm_library)
+            && self.rows.iter().any(|row| {
+                (self.selected.is_empty() || self.selected.contains(&row.media.key))
+                    && resolved
+                        .iter()
+                        .any(|stage| stage.applies_to(row.media.kind))
+            })
+            && stage_plan::blocked_stages(
+                &resolved,
+                self.stage_ready,
+                has_video,
+                has_image,
+                self.config.discover_still_images && !self.config.direct_stream,
+            )
+            .is_empty()
+    }
+
+    fn command_enabled(&self, command: ui::commands::Command) -> bool {
+        use ui::commands::Command::*;
+        let busy = self.rx.is_some() || self.folder_picker.is_some();
+        match command {
+            RunSelected => self.can_run_stages(self.stages_selected),
+            RunAll => self.can_run_stages([true; 5]),
+            Retry => {
+                !busy
+                    && self.ready
+                    && self
+                        .retry_state
+                        .as_ref()
+                        .is_some_and(|state| state.as_ref().is_ok_and(|count| *count > 0))
+            }
+            Pause => {
+                self.rx.is_some()
+                    && matches!(self.active_job, Job::Stages(_) | Job::Resume | Job::Scan)
+                    && !self.pause.load(Ordering::Relaxed)
+            }
+            Cancel => self.rx.is_some(),
+            RunDiagnostics | ChooseSource | ChooseOutput | RefreshResults => !busy,
+            RefreshLibrary => !busy && self.ready,
+            _ => true,
+        }
+    }
+
+    fn dispatch_command(&mut self, command: ui::commands::Command) {
+        use ui::commands::Command::*;
+        if !self.command_enabled(command) {
+            return;
+        }
+        match command {
+            RunSelected => self.start(Job::Stages(self.stages_selected)),
+            RunAll => self.start(Job::Stages([true; 5])),
+            Retry => self.start(Job::Resume),
+            Pause => self.pause.store(true, Ordering::Relaxed),
+            Cancel => self.cancel_confirmation = 1,
+            RunDiagnostics => self.start(Job::Diagnose),
+            ChooseSource => self.choose_folder(FolderTarget::MountedSource),
+            ChooseOutput => self.choose_folder(FolderTarget::Output),
+            RefreshLibrary => self.start(Job::RefreshScan),
+            RefreshResults => self.start(Job::Load),
+            _ => {
+                self.options_open = false;
+                self.examples_open = false;
+                self.ocr_open = false;
+                self.example_verification.reset();
+                match command {
+                    Library => self.stage_page = 0,
+                    Overview => self.stage_page = 4,
+                    Processing => self.stage_page = 1,
+                    Review => self.stage_page = 2,
+                    Timeline | Search => self.stage_page = 3,
+                    Ocr => self.ocr_open = true,
+                    Examples => {
+                        self.examples_open = true;
+                        self.example_stages = self.stages_selected;
+                        self.example_include_wav = self.config.include_required_wav;
+                        self.example_force = self.force;
+                    }
+                    Settings | Whisper | Storage | Qwen | Thermal | PhotoPrism | Diagnostics => {
+                        self.options_open = true;
+                        self.tab = match command {
+                            Diagnostics => 0,
+                            Whisper => 1,
+                            Settings => 2,
+                            PhotoPrism => 3,
+                            Storage => 4,
+                            Qwen => 5,
+                            Thermal => 7,
+                            _ => unreachable!(),
+                        };
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
     fn render(&mut self, ctx: &egui::Context) {
         self.poll();
         self.poll_folder_picker();
+        #[cfg(target_os = "macos")]
+        for command in ui::native_menu::poll(ctx, |command| self.command_enabled(command)) {
+            self.dispatch_command(command);
+        }
         let busy = self.rx.is_some() || self.folder_picker.is_some();
         if busy {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -4040,9 +4405,149 @@ impl App {
         }
         let job_busy = self.rx.is_some();
         let busy = job_busy || self.folder_picker.is_some();
-        let diagnosing = job_busy && matches!(self.active_job, Job::Diagnose);
+        let diagnosing = job_busy && matches!(self.active_job, Job::Diagnose | Job::CheckWhisper);
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.command_palette = !self.command_palette;
+        }
+        if self.command_palette {
+            let mut open = true;
+            let mut command = None;
+            egui::Window::new("Command search")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.command_query)
+                            .hint_text("Find a command"),
+                    );
+                    let query = self.command_query.to_lowercase();
+                    for item in std::iter::once(&ui::commands::SETTINGS).chain(
+                        ui::commands::GROUPS
+                            .iter()
+                            .flat_map(|(_, items)| items.iter()),
+                    ) {
+                        if item.label.to_lowercase().contains(&query)
+                            && ui
+                                .add_enabled(
+                                    self.command_enabled(item.command),
+                                    egui::Button::new(item.label),
+                                )
+                                .clicked()
+                        {
+                            command = Some(item.command);
+                        }
+                    }
+                });
+            self.command_palette = open && command.is_none();
+            if let Some(command) = command {
+                self.dispatch_command(command);
+            }
+        }
+        if let Some((key, index)) = self.stage_regenerate.clone() {
+            if let Some(row) = self.rows.iter().find(|row| row.media.key == key) {
+                let stage = RUNNABLE_STAGES[index].0;
+                let name = row.media.relative.clone();
+                let plan = stage_plan::resolve(
+                    vec![stage],
+                    self.config.include_required_wav,
+                    self.config.sound,
+                );
+                let readiness = stage_plan::blocked_stages(
+                    &plan,
+                    self.stage_ready,
+                    !row.media.is_still(),
+                    row.media.is_still(),
+                    self.config.discover_still_images && !self.config.direct_stream,
+                );
+                egui::Window::new("Regenerate stage")
+                    .collapsible(false)
+                    .show(ctx, |ui| {
+                        ui.label(format!("{} · {name}", RUNNABLE_STAGES[index].1));
+                        ui.label("A new version will be saved. Existing results stay available.");
+                        for (_, reason) in &readiness {
+                            ui.label(*reason);
+                        }
+                        if ui.button("Keep existing results").clicked() {
+                            self.stage_regenerate = None;
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy && self.ready && readiness.is_empty(),
+                                egui::Button::new("Regenerate selected stage"),
+                            )
+                            .clicked()
+                        {
+                            let previous =
+                                std::mem::replace(&mut self.selected, HashSet::from([key.clone()]));
+                            let old_force = self.force;
+                            self.force = true;
+                            self.confirm_library = self.rows.len() == 1;
+                            let mut requested = [false; 5];
+                            requested[index] = true;
+                            self.start(Job::Stages(requested));
+                            self.selected = previous;
+                            self.force = old_force;
+                            self.stage_regenerate = None;
+                        }
+                    });
+            } else {
+                self.stage_regenerate = None;
+            }
+        }
+        if self.cancel_confirmation != 0 && job_busy {
+            egui::Window::new("Cancel processing").collapsible(false).resizable(false).show(ctx, |ui| {
+                if self.cancel_confirmation == 1 {
+                    ui.label("Completed artifacts remain saved.");
+                    if ui.button("Keep processing").clicked() { self.cancel_confirmation = 0; self.cancel_target = None; }
+                    let keys = self.current.active_keys();
+                    for key in keys {
+                        let name = self.rows.iter().find(|row| row.media.key == key).map(|row| row.media.relative.as_str()).unwrap_or(&key);
+                        if ui.button(format!("Cancel current: {name}")).clicked() {
+                            self.cancel_target = Some(key.clone()); self.cancel_confirmation = 3;
+                        }
+                    }
+                    if self.current.active_keys().is_empty() && matches!(self.active_job, Job::Stages(_) | Job::Resume) {
+                        ui.label("Individual cancellation is unavailable while a shared backend group is active or between recordings.");
+                    }
+                    if ui.button("Cancel entire batch or active job").clicked() { self.cancel_confirmation = 2; }
+                } else if self.cancel_confirmation == 2 {
+                    let complete = self.file_progress.iter().filter(|file| file.status == "Completed").count();
+                    ui.label(format!("Cancel processing? {} completed, {} unfinished. Completed artifacts remain saved.", complete, self.file_progress.len().saturating_sub(complete)));
+                    if ui.button("Keep processing").clicked() { self.cancel_confirmation = 0; }
+                    if ui.button("Confirm cancel entire batch").clicked() {
+                        self.current.cancel_batch(&self.cancel); self.cancel_confirmation = 0;
+                    }
+                } else if let Some(key) = self.cancel_target.clone() {
+                    let name = self.rows.iter().find(|row| row.media.key == key).map(|row| row.media.relative.as_str()).unwrap_or(&key);
+                    ui.label(format!("Cancel {name} and continue with the next recording? Saved stages remain available."));
+                    if ui.button("Keep processing").clicked() { self.cancel_confirmation = 0; self.cancel_target = None; }
+                    if ui.add_enabled(self.current.is_active(&key), egui::Button::new("Confirm cancel recording")).clicked() {
+                        if !self.current.cancel_current(&key) { self.logs.push("Recording already finished; no cancellation sent".into()); }
+                        self.cancel_confirmation = 0; self.cancel_target = None;
+                    }
+                }
+            });
+        } else if !job_busy {
+            self.cancel_confirmation = 0;
+            self.cancel_target = None;
+        }
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            let ribbon_id = egui::Id::new("command-ribbon-tab");
+            let mut tab = ctx.data(|data| data.get_temp::<usize>(ribbon_id).unwrap_or(0));
+            ui.horizontal_wrapped(|ui| {
+                for (index, (label, _)) in ui::commands::RIBBON_TABS.iter().enumerate() {
+                    ui.selectable_value(&mut tab, index, *label);
+                }
+            });
+            ctx.data_mut(|data| data.insert_temp(ribbon_id, tab));
+            if let Some((label, _)) = ui::commands::RIBBON_TABS.get(tab) {
+                if let Some(command) = ui::commands::ribbon(ui, label, |command| self.command_enabled(command)) {
+                    self.dispatch_command(command);
+                }
+            }
+            ui.separator();
             ui.horizontal(|ui| {
+                if ui.button("Command search").on_hover_text("Cmd+K").clicked() { self.command_palette = true; }
                 if ribbon::stages_tab(ui, !self.options_open && !self.examples_open && !self.ocr_open).clicked() {
                     self.options_open = false;
                     self.examples_open = false;
@@ -4115,13 +4620,16 @@ impl App {
                     self.start(Job::Diagnose);
                 }
                 if !self.examples_open {
+                    if self.ready && !self.stage_ready[1] && ui.add_enabled(!busy, egui::Button::new("Check Whisper")).clicked() {
+                        self.start(Job::CheckWhisper);
+                    }
                     self.show_retry_action(ui, busy);
                 }
                 if ui
-                    .add_enabled(job_busy, egui::Button::new("Cancel active job"))
+                    .add_enabled(job_busy && !self.cancel.load(Ordering::Relaxed), egui::Button::new(if job_busy && self.cancel.load(Ordering::Relaxed) { "Cancelling…" } else { "Cancel active job" }))
                     .clicked()
                 {
-                    self.cancel.store(true, Ordering::Relaxed);
+                    self.cancel_confirmation = 1;
                 }
                 if job_busy && matches!(self.active_job, Job::Stages(_) | Job::Resume | Job::Scan) {
                     let paused = self.pause.load(Ordering::Relaxed);
@@ -4156,7 +4664,7 @@ impl App {
                 if let Some(count) = self.scan_count {
                     ui.label(format!("Scanning WebDAV · {count} videos found"));
                 } else {
-                    ui.label(&self.progress.0);
+                    self.status_history.show(ui);
                     if let Some(stage) = self.stage_progress {
                         ui.add(
                             egui::ProgressBar::new(self.progress.1)
@@ -4174,6 +4682,14 @@ impl App {
                 ui.label(summary);
             }
         });
+        if self.options_open {
+            egui::SidePanel::left("settings-navigation")
+                .resizable(true)
+                .default_width(200.)
+                .show(ctx, |ui| {
+                    ui::settings::navigation(ui, &mut self.tab);
+                });
+        }
         if !self.examples_open && !self.ocr_open && !self.options_open {
             egui::SidePanel::left("workspace-navigation")
                 .resizable(false)
@@ -4231,12 +4747,48 @@ impl App {
                     0 => self.show_diagnostics(ui, diagnosing),
                     1 => {
                         ui.heading("Whisper configuration");
-                        let old = serde_json::to_vec(&self.config).ok();
+                        let mut draft = self
+                            .whisper_draft
+                            .take()
+                            .unwrap_or_else(|| self.config.clone());
+                        let mut keep_draft = true;
                         ui.add_enabled_ui(!busy, |ui| {
-                            whisper_ui(ui, &mut self.config, &mut self.whisper_tab);
-                            self.whisper_presets(ui);
+                            whisper_ui(ui, &mut draft, &mut self.whisper_tab);
+                            self.whisper_presets(ui, &mut draft);
+                            let validation = draft
+                                .whisper_settings
+                                .args()
+                                .and_then(|_| draft.whisper_verification.validate());
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        validation.is_ok(),
+                                        egui::Button::new("Apply Whisper settings"),
+                                    )
+                                    .clicked()
+                                {
+                                    let previous = serde_json::to_vec(&self.config).ok();
+                                    self.config.whisper_settings = draft.whisper_settings.clone();
+                                    self.config.whisper_verification =
+                                        draft.whisper_verification.clone();
+                                    self.config.punctuation_style = draft.punctuation_style;
+                                    self.invalidate_after_config_edit(previous);
+                                    keep_draft = false;
+                                    if self.ready && !self.stage_ready[1] {
+                                        self.start(Job::CheckWhisper);
+                                    }
+                                }
+                                if ui.button("Cancel changes").clicked() {
+                                    keep_draft = false;
+                                }
+                                if let Err(error) = &validation {
+                                    ui.colored_label(egui::Color32::RED, error.to_string());
+                                }
+                            });
                         });
-                        self.invalidate_after_config_edit(old);
+                        if keep_draft {
+                            self.whisper_draft = Some(draft);
+                        }
                     }
                     3 => self.show_photoprism(ui, busy),
                     _ => self.show_settings(ui, busy),
@@ -4248,11 +4800,36 @@ impl App {
 impl App {
     fn invalidate_after_config_edit(&mut self, previous: Option<Vec<u8>>) {
         if previous != serde_json::to_vec(&self.config).ok() {
+            if let Some(mut old) = previous
+                .as_ref()
+                .and_then(|bytes| serde_json::from_slice::<Config>(bytes).ok())
+            {
+                old.whisper_settings = self.config.whisper_settings.clone();
+                old.whisper_verification = self.config.whisper_verification.clone();
+                old.punctuation_style = self.config.punctuation_style;
+                old.whisper = self.config.whisper.clone();
+                if serde_json::to_vec(&old).ok() == serde_json::to_vec(&self.config).ok() {
+                    self.stage_ready[1] = false;
+                    self.checks.retain(|check| {
+                        !matches!(check.label.as_str(), "Whisper configuration" | "Metal")
+                    });
+                    for row in &mut self.rows {
+                        if !row.media.is_still() {
+                            row.compatible[1] = false;
+                            row.compatible[2] = false;
+                            row.compatible[4] = false;
+                        }
+                    }
+                    self.rows_generation += 1;
+                    self.example_verification.reset();
+                    return;
+                }
+            }
             self.ready = false;
             self.storage_capacity = None;
             self.pool_capacity.clear();
             self.retry_state = None;
-            self.stage_ready = [false; 5];
+            self.stage_ready = [false; 6];
             self.checks.clear();
             self.rows.clear();
             self.rows_generation += 1;
@@ -4707,29 +5284,9 @@ impl App {
     }
 
     fn show_stage_controls(&mut self, ui: &mut egui::Ui, busy: bool) {
-        let mut ready = [
-            self.stage_ready[0],
-            self.stage_ready[1],
-            self.stage_ready[0],
-            self.stage_ready[3],
-            self.stage_ready[2],
-        ];
         let summary = self.summary(true);
         let has_video = summary.total > summary.still;
         let has_image = summary.still > 0;
-        ready[3] = (!has_video || self.stage_ready[3])
-            && (!has_image
-                || (self.stage_ready[4]
-                    && !self.config.direct_stream
-                    && self.config.discover_still_images));
-        if !has_video {
-            for i in [0, 1, 2] {
-                ready[i] = true;
-            }
-            ready[4] = !self.config.direct_stream && self.config.discover_still_images;
-        } else if has_image {
-            ready[4] &= !self.config.direct_stream && self.config.discover_still_images;
-        }
         ui.add_enabled(!busy, egui::Checkbox::new(&mut self.config.include_required_wav, "Automatically extract required audio"))
             .on_hover_text("Explicit permission to extract or reuse WAV before speech or enabled sound classification. Also applies to automatic jobs; saved batches retain their stage plan.");
         ui.add_enabled(
@@ -4773,27 +5330,14 @@ impl App {
                 });
             }
             ui.vertical(|ui| {
-                let include_wav = self.config.include_required_wav;
-                let sound = self.config.sound;
-                let can_run = |selected: [bool; 5]| {
-                    let resolved =
-                        stage_plan::resolve(selected_stages(selected), include_wav, sound);
-                    let selected = RUNNABLE_STAGES.map(|(stage, _)| resolved.contains(&stage));
-                    !busy
-                        && library_confirmed
-                        && self.ready
-                        && (has_video || (has_image && (selected[3] || selected[4])))
-                        && selected.iter().any(|checked| *checked)
-                        && selected
-                            .into_iter()
-                            .zip(ready)
-                            .all(|(checked, ready)| !checked || ready)
-                };
                 let run = ui.add_enabled(
-                    can_run(self.stages_selected),
+                    self.can_run_stages(self.stages_selected),
                     egui::Button::new("Run").min_size(egui::vec2(112., 32.)),
                 );
-                let all = ui.add_enabled(can_run([true; 5]), egui::Button::new("Run all").small());
+                let all = ui.add_enabled(
+                    self.can_run_stages([true; 5]),
+                    egui::Button::new("Run all").small(),
+                );
                 if run
                     .on_disabled_hover_text(
                         "Check at least one stage and verify readiness in Diagnostics.",
@@ -4809,6 +5353,32 @@ impl App {
                 }
             });
         });
+        let requested = stage_plan::resolve(
+            selected_stages(self.stages_selected),
+            self.config.include_required_wav,
+            self.config.sound,
+        );
+        if !self.ready {
+            ui.label("Run unavailable: verify source and output diagnostics.");
+        }
+        if total == 0 {
+            ui.label("Run unavailable: no discovered media.");
+        }
+        if !library_confirmed {
+            ui.label("Run unavailable: confirm the entire library or select media.");
+        }
+        if requested.is_empty() {
+            ui.label("Run unavailable: select a processing stage.");
+        }
+        for (stage, reason) in stage_plan::blocked_stages(
+            &requested,
+            self.stage_ready,
+            has_video,
+            has_image,
+            self.config.discover_still_images && !self.config.direct_stream,
+        ) {
+            ui.label(format!("{}: {reason}", stage.folder()));
+        }
         if self.config.direct_stream && self.stages_selected[3] {
             ui.label(
                 "Text from Video uses the local range bridge in direct-stream mode; may be slower.",
@@ -4955,8 +5525,8 @@ impl App {
 
     fn show_inspector_panel(&mut self, ctx: &egui::Context, busy: bool) {
         egui::SidePanel::right("media-properties")
-            .default_width(310.)
-            .width_range(240. ..=480.)
+            .default_width(380.)
+            .width_range(260. ..=620.)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if let Some(key) = self.inspected_key.clone() {
@@ -5002,16 +5572,22 @@ impl App {
         if !row.tag_names.is_empty() {
             ui.label(format!("Tags: {}", row.tag_names.join(", ")));
         }
+        if ui
+            .add_enabled(!busy, egui::Button::new("Open in default media player"))
+            .clicked()
+        {
+            self.start_playback(row.media.clone(), None, false, true);
+        }
         if !row.media.is_still() {
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(!busy, egui::Button::new("Play")).clicked() {
-                    self.start_playback(row.media.clone(), None, false);
+                    self.start_playback(row.media.clone(), None, false, false);
                 }
                 if ui
                     .add_enabled(!busy, egui::Button::new("Preview 10 s"))
                     .clicked()
                 {
-                    self.start_playback(row.media.clone(), None, true);
+                    self.start_playback(row.media.clone(), None, true, false);
                 }
             });
         }
@@ -5056,6 +5632,13 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(label);
                         ui.strong(row.stage_status(index));
+                        if RUNNABLE_STAGES[index].0.applies_to(row.media.kind)
+                            && ui
+                                .add_enabled(!busy && self.ready, egui::Button::new("Regenerate"))
+                                .clicked()
+                        {
+                            self.stage_regenerate = Some((row.media.key.clone(), index));
+                        }
                         if let Some(path) = &row.stage_paths[index] {
                             if ui.button(format!("Open {label} folder")).clicked() {
                                 if let Err(error) = open_output(path) {
@@ -5303,6 +5886,7 @@ impl App {
         ui.add_enabled_ui(!busy, |ui| {
             match self.tab {
                 4 => {
+                    ui.checkbox(&mut self.config.keep_source_audio, "Retain optional source-fidelity audio").on_hover_text("Keep a separate decoded PCM file using original sample rate and channel count. Whisper continues to use mono 16 kHz WAV. Extra storage required.");
                     if storage_fields(ui, &mut self.config) {
                         pick = Some(FolderTarget::Output);
                     }
@@ -5902,6 +6486,22 @@ mod ui_tests {
     use super::*;
 
     #[test]
+    fn whisper_edit_keeps_storage_ready_and_existing_selection() {
+        let mut app = App::empty(Config::default(), "config.toml".into(), "Fixture".into());
+        app.ready = true;
+        app.stage_ready = [true; 6];
+        app.selected.insert("selected-recording".into());
+        let previous = serde_json::to_vec(&app.config).ok();
+        app.config.whisper_settings.beam += 1;
+        app.invalidate_after_config_edit(previous);
+        assert!(app.ready);
+        assert!(app.stage_ready[0]);
+        assert!(!app.stage_ready[1]);
+        assert!(app.stage_ready[3]);
+        assert!(app.selected.contains("selected-recording"));
+    }
+
+    #[test]
     fn folder_selection_invalidates_readiness_and_preserves_storage_binding_rules() {
         let mut config = Config::default();
         config.output = "/Volumes/Old/Output".into();
@@ -6285,7 +6885,7 @@ mod ui_tests {
                 "Fixture configuration".into(),
             );
             app.ready = true;
-            app.stage_ready = [true; 5];
+            app.stage_ready = [true; 6];
             let media = Media {
                 kind: webdav::MediaKind::Video,
                 url: "http://127.0.0.1/synthetic.mp4".into(),
@@ -6965,7 +7565,7 @@ impl App {
                 .find(|r| r.media.key == key)
                 .map(|r| r.media.clone())
             {
-                self.start_playback(media, Some((at, relative)), false);
+                self.start_playback(media, Some((at, relative)), false, false);
                 return;
             }
         }

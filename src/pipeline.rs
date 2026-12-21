@@ -452,7 +452,7 @@ pub(crate) fn audio_profile(c: &Config, cancel: &AtomicBool) -> Result<(String, 
     let probe_version = MediaSandbox::default()
         .short(&c.ffprobe, &["-version"], cancel)?
         .stdout;
-    let fp = safety::hash_bytes(&serde_json::to_vec(&(
+    let mut fp = safety::hash_bytes(&serde_json::to_vec(&(
         "pcm16-mono-16k-v3",
         &ffmpeg,
         &ffprobe,
@@ -461,6 +461,9 @@ pub(crate) fn audio_profile(c: &Config, cancel: &AtomicBool) -> Result<(String, 
         &c.mounted_source,
         c.direct_stream,
     ))?);
+    if c.keep_source_audio {
+        fp = safety::hash_bytes(format!("{fp}:source-pcm-v1").as_bytes());
+    }
     ensure!(
         safety::executable_hash(&c.ffmpeg, cancel)? == ffmpeg
             && safety::executable_hash(&c.ffprobe, cancel)? == ffprobe,
@@ -618,6 +621,113 @@ pub fn audio(
     );
     progress(0.87, "Full decoding and output validation");
     let d = validate_wav(c, &output, expected, cancel, guard)?;
+    let mut files = crate::inventory::AUDIO.to_vec();
+    let mut source_audio = None;
+    if c.keep_source_audio {
+        let rate = numeric(&stream["sample_rate"]).context("Unknown source sample rate")?;
+        let channels = numeric(&stream["channels"]).context("Unknown source channels")?;
+        ensure!(
+            rate >= 1. && rate <= 768000. && channels >= 1. && channels <= 64.,
+            "Invalid source audio format"
+        );
+        let codec = if stream["sample_fmt"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("flt") || s.starts_with("dbl"))
+        {
+            "pcm_f64le"
+        } else {
+            "pcm_s32le"
+        };
+        let target = path.join("source-audio.wav");
+        safety::free(
+            root,
+            c.min_free_gib,
+            (d * rate * channels * if codec == "pcm_f64le" { 8. } else { 4. }) as u64,
+        )?;
+        let mut argv = args(&[
+            "-nostdin",
+            "-n",
+            "-v",
+            "error",
+            "-xerror",
+            "-protocol_whitelist",
+            if bridge.is_some() {
+                "http,tcp"
+            } else {
+                "file,pipe"
+            },
+        ]);
+        if bridge.is_some() {
+            argv.extend(args(&["-format_whitelist", STREAM_FORMATS]));
+        }
+        argv.extend(args(&[
+            "-i",
+            &input,
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-c:a",
+            codec,
+            "-rf64",
+            "auto",
+            &string(&target)?,
+        ]));
+        progress(0.88, "Extracting source fidelity audio");
+        let result = MediaSandbox {
+            outputs: &[&target],
+            bridge_port,
+        }
+        .run_guarded(
+            &c.ffmpeg,
+            &argv,
+            cancel,
+            Duration::from_secs(86400),
+            |_| {},
+            || safety::free(root, c.min_free_gib, 0).map(|_| ()),
+        )?;
+        ensure!(
+            result.stderr.trim().is_empty(),
+            "Source fidelity extraction failed: {}",
+            result.stderr
+        );
+        let probe = probe(c, &target, cancel)?;
+        let actual = audio_stream(&probe).context("Source fidelity audio missing")?;
+        ensure!(
+            actual["codec_name"] == codec
+                && numeric(&actual["sample_rate"]) == Some(rate)
+                && numeric(&actual["channels"]) == Some(channels)
+                && duration(&probe).is_some_and(|v| (v - d).abs() <= 0.25_f64.max(d * 0.002)),
+            "Source fidelity audio format or duration mismatch"
+        );
+        let decoded = MediaSandbox::default().run_guarded(
+            &c.ffmpeg,
+            &args(&[
+                "-nostdin",
+                "-v",
+                "error",
+                "-xerror",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-i",
+                &string(&target)?,
+                "-map",
+                "0:a:0",
+                "-f",
+                "null",
+                "-",
+            ]),
+            cancel,
+            Duration::from_secs(86400),
+            |_| {},
+            || safety::free(root, c.min_free_gib, 0).map(|_| ()),
+        )?;
+        ensure!(
+            decoded.stderr.trim().is_empty(),
+            "Source fidelity decode failed"
+        );
+        source_audio = Some(probe);
+        files.push("source-audio.wav");
+    }
     if let Some(p) = &local {
         ensure!(
             Some(safety::hash_file(p, cancel)?) == source_hash,
@@ -640,8 +750,8 @@ pub fn audio(
         fp,
         String::new(),
         d,
-        crate::inventory::AUDIO,
-        json!({"ffmpeg":version.lines().next(),"source_hash":source_hash}),
+        &files,
+        json!({"ffmpeg":version.lines().next(),"source_hash":source_hash,"source_audio_probe":source_audio}),
         cancel,
     )
 }
@@ -652,9 +762,18 @@ pub fn whisper_preflight(c: &Config, cancel: &AtomicBool) -> Result<String> {
         safety::model_file(&c.whisper_settings.vad_model)?;
     }
     whisper_options(c, cancel)?;
+    if c.whisper_settings.beam.max(c.whisper_settings.best_of) > 8 {
+        let (_, fingerprint, _) = whisper_profile(c, cancel)?;
+        verify_decoder_capacity(c, &fingerprint, cancel)?;
+        return Ok(format!(
+            "Whisper --help passed; actual fixture inference verified requested decoder count {}",
+            c.whisper_settings.beam.max(c.whisper_settings.best_of)
+        ));
+    }
     Ok("Model files found and Whisper --help passed. Model integrity is checked when a job starts.".into())
 }
 fn whisper_options(c: &Config, cancel: &AtomicBool) -> Result<(Vec<String>, String)> {
+    c.whisper_verification.validate()?;
     let a = c.whisper_settings.args()?;
     let h = MediaSandbox::default().short(&c.whisper, &["--help"], cancel)?;
     let h = format!("{}\n{}", h.stdout, h.stderr);
@@ -731,7 +850,15 @@ pub fn whisper_profile(c: &Config, cancel: &AtomicBool) -> Result<(Vec<String>, 
         safety::executable_hash(&c.whisper, cancel)? == executable,
         "Whisper executable changed during capability checks"
     );
-    let mut fp = safety::hash_bytes(&serde_json::to_vec(&(&a, &model, &vad, &v, &h))?);
+    let mut fp = safety::hash_bytes(&serde_json::to_vec(&(
+        &a,
+        &model,
+        &vad,
+        &v,
+        &h,
+        &c.whisper_verification,
+        c.punctuation_style,
+    ))?);
     if c.whisper_settings.processors == 1 {
         if let Some(worker) = crate::whisper_worker::executable(&executable) {
             fp = safety::hash_bytes(&serde_json::to_vec(&(
@@ -741,6 +868,105 @@ pub fn whisper_profile(c: &Config, cancel: &AtomicBool) -> Result<(Vec<String>, 
         }
     }
     Ok((a, fp, v))
+}
+/// For requests beyond the common upstream ceiling, require actual inference on the configured local backend.
+/// Cache by the verified executable/model/settings fingerprint only for the current process.
+fn verify_decoder_capacity(c: &Config, fingerprint: &str, cancel: &AtomicBool) -> Result<()> {
+    if c.whisper_settings.beam.max(c.whisper_settings.best_of) <= 8 {
+        return Ok(());
+    }
+    static VERIFIED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let mut verified = VERIFIED
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Decoder capability cache unavailable"))?;
+    if verified.contains(fingerprint) {
+        return Ok(());
+    }
+    safety::check_cancel(cancel)?;
+    ensure!(Path::new(&c.fixture).is_file(), "Decoder capability unknown; local diagnostic WAV missing. Select compatible beam/best-of 8 or provide a fixture.");
+    let mut profile = c.whisper_settings.clone();
+    // A silent fixture would otherwise be skipped by VAD before testing the decoder allocation.
+    profile.vad = false;
+    profile.prompt.clear();
+    profile.carry_prompt = false;
+    profile.no_context = true;
+    profile.max_context = 0;
+    let args = profile.args()?;
+    let cpu = crate::thermal::dispatch(
+        &c.native_helper,
+        &c.thermal_policy,
+        cancel,
+        profile.gpu,
+        || {},
+    )? == crate::thermal::Decision::CpuFallback;
+    ensure!(
+        !cpu,
+        "Decoder capability probe postponed during GPU cooling; retry after recovery"
+    );
+    let guard = || crate::thermal::check_active(&c.native_helper, &c.thermal_policy, cancel, false);
+    let failure = || {
+        format!("Requested decoder count {} is unverified. Use a supported beam/best-of setting (8 or below) or verify the installed build.",profile.beam.max(profile.best_of))
+    };
+    let mut cli_args = args.clone();
+    cli_args.extend(crate::pipeline::args(&[
+        "--file",
+        &c.fixture,
+        "--duration",
+        "1000",
+    ]));
+    let output = MediaSandbox::default()
+        .run_guarded(
+            &c.whisper,
+            &cli_args,
+            cancel,
+            Duration::from_secs(120),
+            |_| {},
+            guard,
+        )
+        .with_context(failure)?;
+    let cli_log = format!("{}\n{}", output.stdout, output.stderr);
+    let check = |log: &str| -> Result<()> {
+        let lower = log.to_lowercase();
+        ensure!(
+            lower.contains("whisper_print_timings")
+                && !lower.contains("error:")
+                && !lower.contains("failed to")
+                && !lower.contains("too many decoders requested"),
+            "{}",
+            failure()
+        );
+        ensure!(
+            !profile.gpu || gpu_confirmed(log),
+            "Decoder capability probe did not confirm Metal"
+        );
+        Ok(())
+    };
+    check(&cli_log)?;
+    if profile.processors == 1 {
+        if let Some(exe) =
+            crate::whisper_worker::executable(&safety::executable_hash(&c.whisper, cancel)?)
+        {
+            let mut session = crate::whisper_worker::Session::default();
+            let (_, _, log, _) = session
+                .transcribe(
+                    crate::whisper_worker::Profile {
+                        exe: &exe,
+                        args: &args,
+                        key: fingerprint,
+                    },
+                    &c.fixture,
+                    cancel,
+                    |_| {},
+                    guard,
+                )
+                .with_context(failure)?;
+            check(&log)?;
+        }
+    }
+    verified.insert(fingerprint.into());
+    Ok(())
 }
 pub fn gpu_confirmed(log: &str) -> bool {
     let log = log.to_lowercase();
@@ -872,6 +1098,7 @@ pub fn transcripts(
         "Whisper multi-input mode requires a compatible single-processor profile"
     );
     let (mut args_out, fingerprint, version) = whisper_profile(c, cancel)?;
+    verify_decoder_capacity(c, &fingerprint, cancel)?;
     let worker_args = args_out.clone();
     let worker = if c.whisper_settings.processors == 1 {
         crate::whisper_worker::executable(&safety::executable_hash(&c.whisper, cancel)?)
@@ -891,7 +1118,7 @@ pub fn transcripts(
                     "--file",
                     &wav,
                     "--output-file",
-                    &string(&output.join("transcript"))?,
+                    &string(&output.join("raw"))?,
                 ]));
                 pending.push(TranscriptInput {
                     index,
@@ -908,12 +1135,7 @@ pub fn transcripts(
         args_out.extend(args(&["--output-txt", "--output-srt", "--print-progress"]));
         let allowed: Vec<_> = pending
             .iter()
-            .flat_map(|item| {
-                [
-                    item.output.join("transcript.txt"),
-                    item.output.join("transcript.srt"),
-                ]
-            })
+            .flat_map(|item| [item.output.join("raw.txt"), item.output.join("raw.srt")])
             .collect();
         let markers: Vec<_> = pending
             .iter()
@@ -991,8 +1213,8 @@ pub fn transcripts(
                         }),
                     "Whisper backend or timing verification failed"
                 );
-                safety::write_new(&item.output.join("transcript.txt"), &txt)?;
-                safety::write_new(&item.output.join("transcript.srt"), &srt)?;
+                safety::write_new(&item.output.join("raw.txt"), &txt)?;
+                safety::write_new(&item.output.join("raw.srt"), &srt)?;
                 safety::write_new(&item.output.join("whisper.log"), log.as_bytes())?;
                 retained[item.index] = reused;
                 observed.push(index);
@@ -1108,14 +1330,45 @@ pub fn transcripts(
         let group_size = pending.len();
         for item in pending {
             safety::check_cancel(cancel)?;
+            let index = item.index;
             let result = (|| {
-                let txt = std::io::read_to_string(safety::open_artifact(
-                    &item.output.join("transcript.txt"),
-                )?)?;
-                let srt = std::io::read_to_string(safety::open_artifact(
-                    &item.output.join("transcript.srt"),
-                )?)?;
+                let txt =
+                    std::io::read_to_string(safety::open_artifact(&item.output.join("raw.txt"))?)?;
+                let srt =
+                    std::io::read_to_string(safety::open_artifact(&item.output.join("raw.srt"))?)?;
                 let cues = validate_srt(&txt, &srt, item.audio.artifact.duration)?;
+                progress(item.index, 0.99, "Verifying transcript");
+                let speech_evidence =
+                    if c.whisper_verification.enabled && c.whisper_verification.detect_gaps {
+                        match saved_speech_evidence(root, &item, cancel)? {
+                            Some(evidence) => Some(evidence),
+                            None => fresh_speech_evidence(c, root, &item, cancel)?,
+                        }
+                    } else {
+                        None
+                    };
+                let mut report = crate::transcript_verification::inspect(
+                    &srt,
+                    item.audio.artifact.duration,
+                    speech_evidence.as_deref().unwrap_or_default(),
+                    &c.whisper_verification,
+                )?;
+                report.speech_evidence_available = speech_evidence.is_some();
+                let mut names = crate::inventory::SPEECH.to_vec();
+                names.extend(["raw.txt", "raw.srt", "verification.json"]);
+                let retry_files = verify_ranges(c, root, &item, &mut report, cancel, |label| {
+                    progress(item.index, 0.99, label)
+                })?;
+                names.extend(retry_files.iter().map(String::as_str));
+                safety::json_new(&item.output.join("verification.json"), &report)?;
+                let formatted = crate::transcript_format::format(
+                    &txt,
+                    &srt,
+                    item.audio.artifact.duration,
+                    c.punctuation_style,
+                )?;
+                safety::write_new(&item.output.join("transcript.txt"), formatted.0.as_bytes())?;
+                safety::write_new(&item.output.join("transcript.srt"), formatted.1.as_bytes())?;
                 validate_saved(root, &item.audio, cancel)?;
                 commit(
                     root,
@@ -1125,19 +1378,280 @@ pub fn transcripts(
                     fingerprint.clone(),
                     item.audio.artifact.id,
                     item.audio.artifact.duration,
-                    crate::inventory::SPEECH,
+                    &names,
                     json!({"version":version,"settings":c.whisper_settings,"cue_count":cues,
-                        "empty_requires_review":cues==0,"model_load_group_size":group_size,"retained_context":retained[item.index],"thermal_cpu_fallback":thermal_cpu[item.index],"effective_gpu":c.whisper_settings.gpu && !thermal_cpu[item.index]}),
+                        "empty_requires_review":cues==0,"verification_requires_review":report.requires_review(),"verification_ranges":report.ranges.len(),"punctuation_style":c.punctuation_style,"model_load_group_size":group_size,"retained_context":retained[item.index],"thermal_cpu_fallback":thermal_cpu[item.index],"effective_gpu":c.whisper_settings.gpu && !thermal_cpu[item.index]}),
                     cancel,
                 )
             })();
-            results[item.index] = Some(result);
+            results[index] = Some(result);
         }
     }
     results
         .into_iter()
         .map(|result| result.context("Missing transcript result"))
         .collect()
+}
+/// Use existing, validated SoundAnalysis evidence for the same immutable WAV lineage.
+fn saved_speech_evidence(
+    root: &Path,
+    item: &TranscriptInput<'_>,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<(u64, u64)>>> {
+    for saved in artifacts(root, item.media, Stage::Classification)?
+        .into_iter()
+        .rev()
+    {
+        safety::check_cancel(cancel)?;
+        if !saved.artifact.files.contains_key("sound-summary.json")
+            || validate_saved(root, &saved, cancel).is_err()
+        {
+            continue;
+        }
+        let classification: Value = safety::read_json(&saved.path.join("classification.json"))?;
+        if classification["audio_id"].as_str() != Some(&item.audio.artifact.id)
+            || classification["audio_engine"] != "complete"
+        {
+            continue;
+        }
+        let summary: Value = safety::read_json(&saved.path.join("sound-summary.json"))?;
+        let sounds: Vec<crate::classification::Sound> =
+            serde_json::from_value(summary["sounds"].clone())?;
+        let duration = (item.audio.artifact.duration * 1000.).round() as u64;
+        return Ok(Some(
+            sounds
+                .iter()
+                .filter(|sound| sound.label == "speech")
+                .flat_map(|sound| &sound.sustained)
+                .map(|interval| {
+                    (
+                        (interval.start * 1000.).round() as u64,
+                        ((interval.end * 1000.).round() as u64).min(duration),
+                    )
+                })
+                .filter(|(start, end)| start < end)
+                .collect(),
+        ));
+    }
+    Ok(None)
+}
+/// Obtain independent speech hints without gating or changing the source WAV.
+fn fresh_speech_evidence(
+    c: &Config,
+    root: &Path,
+    item: &TranscriptInput<'_>,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<(u64, u64)>>> {
+    let mut intervals = Vec::new();
+    let mut complete = false;
+    let duration = item.audio.artifact.duration;
+    let result = MediaSandbox::default().stream_stdout(
+        &c.native_helper,
+        &["analyze".into(), item.wav.clone()],
+        cancel,
+        Duration::from_secs(86400),
+        &mut |line| {
+            if line == r#"{"completed":true}"# {
+                complete = true;
+                return Ok(());
+            }
+            let value: Value = serde_json::from_str(line)?;
+            if value.get("classifier").is_some() {
+                return Ok(());
+            }
+            let event: SoundEvent = serde_json::from_value(value)?;
+            ensure!(
+                event.start.is_finite()
+                    && event.duration.is_finite()
+                    && event.start >= 0.
+                    && event.duration > 0.
+                    && event.start < duration
+                    && event.start + event.duration <= duration + 3.
+                    && (0.0..=1.0).contains(&event.confidence),
+                "Invalid speech evidence"
+            );
+            if event.label == "speech" && event.confidence >= 0.65 {
+                intervals.push((
+                    (event.start * 1000.).round() as u64,
+                    ((event.start + event.duration).min(duration) * 1000.).round() as u64,
+                ));
+            }
+            Ok(())
+        },
+        || {
+            crate::thermal::check_active(&c.native_helper, &c.thermal_policy, cancel, false)?;
+            safety::free(root, c.min_free_gib, 0).map(|_| ())
+        },
+    );
+    safety::check_cancel(cancel)?;
+    Ok((result.is_ok() && complete).then_some(intervals))
+}
+/// Retry bounded suspicious windows with fresh CLI contexts. Candidates stay separate until an explicit review accepts them.
+fn verify_ranges(
+    c: &Config,
+    root: &Path,
+    item: &TranscriptInput<'_>,
+    report: &mut crate::transcript_verification::Report,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(&str),
+) -> Result<Vec<String>> {
+    let windows = report.retry_windows(
+        &c.whisper_verification,
+        (item.audio.artifact.duration * 1000.).round() as u64,
+    );
+    let mut files = Vec::new();
+    if windows.is_empty() {
+        return Ok(files);
+    }
+    let (_, help) = whisper_options(c, cancel)?;
+    if !help
+        .split_whitespace()
+        .any(|flag| flag.trim_end_matches(',') == "--offset-t")
+    {
+        return Ok(files);
+    }
+    crate::whisper_worker::release()?;
+    let alternate_vad = c.whisper_verification.alternate_vad
+        && safety::model_file(&c.whisper_settings.vad_model).is_ok();
+    if alternate_vad {
+        safety::model(
+            &c.whisper_settings.vad_model,
+            &c.whisper_settings.vad_sha256,
+            cancel,
+        )?;
+    }
+    for (index, (start, end)) in windows.into_iter().enumerate() {
+        if end > i32::MAX as u64 {
+            continue;
+        }
+        for attempt in 0..c.whisper_verification.max_attempts {
+            safety::check_cancel(cancel)?;
+            safety::free(root, c.min_free_gib, 0)?;
+            let cpu = crate::thermal::dispatch(
+                &c.native_helper,
+                &c.thermal_policy,
+                cancel,
+                c.whisper_settings.gpu,
+                || progress("Waiting for thermal recovery"),
+            )? == crate::thermal::Decision::CpuFallback;
+            let mut profile = c.whisper_settings.clone();
+            profile.no_context = true;
+            profile.max_context = 0;
+            profile.carry_prompt = false;
+            profile.prompt.clear();
+            // Keep the source time axis; only alternate VAD when a local model is configured.
+            profile.vad = alternate_vad && attempt % 2 == 1;
+            profile.no_speech = if attempt % 2 == 0 { 0.60 } else { 0.70 };
+            if cpu {
+                profile.gpu = false;
+            }
+            let prefix = format!("retry-{index}-{attempt}");
+            let txt = format!("{prefix}.txt");
+            let srt = format!("{prefix}.srt");
+            let log = format!("{prefix}.log");
+            let txt_path = item.output.join(&txt);
+            let srt_path = item.output.join(&srt);
+            let mut argv = profile.args()?;
+            argv.extend(args(&[
+                "--file",
+                &item.wav,
+                "--offset-t",
+                &start.to_string(),
+                "--duration",
+                &(end - start).to_string(),
+                "--output-file",
+                &string(&item.output.join(&prefix))?,
+                "--output-txt",
+                "--output-srt",
+                "--print-progress",
+            ]));
+            progress("Retrying flagged transcript range");
+            let mut receipt = crate::transcript_verification::Attempt {
+                start_ms: start,
+                end_ms: end,
+                args: argv.clone(),
+                txt: None,
+                srt: None,
+                log: None,
+                error: None,
+            };
+            let result = MediaSandbox {
+                outputs: &[&txt_path, &srt_path],
+                ..Default::default()
+            }
+            .run_guarded(
+                &c.whisper,
+                &argv,
+                cancel,
+                Duration::from_secs(300),
+                |_| {},
+                || {
+                    crate::thermal::check_active(&c.native_helper, &c.thermal_policy, cancel, cpu)?;
+                    safety::free(root, c.min_free_gib, 0).map(|_| ())
+                },
+            );
+            match result {
+                Ok(output) => {
+                    safety::write_new(&item.output.join(&log), output.stderr.as_bytes())?;
+                    files.push(log.clone());
+                    receipt.log = Some(log);
+                    let validated = (|| -> Result<()> {
+                        ensure!(
+                            !output.stderr.to_lowercase().contains("error:")
+                                && !output.stderr.to_lowercase().contains("failed to"),
+                            "Whisper retry reported an error"
+                        );
+                        ensure!(
+                            !profile.gpu || gpu_confirmed(&output.stderr),
+                            "Whisper retry GPU execution unconfirmed"
+                        );
+                        let candidate_txt =
+                            std::io::read_to_string(safety::open_artifact(&txt_path)?)?;
+                        let candidate_srt =
+                            std::io::read_to_string(safety::open_artifact(&srt_path)?)?;
+                        validate_srt(&candidate_txt, &candidate_srt, item.audio.artifact.duration)?;
+                        let cues =
+                            crate::subtitles::cues(&candidate_srt, item.audio.artifact.duration)?;
+                        ensure!(
+                            cues.iter().all(|cue| cue.start >= start.saturating_sub(200)
+                                && cue.end <= end.saturating_add(1500)),
+                            "Retry timestamps do not match the requested recording range"
+                        );
+                        Ok(())
+                    })();
+                    if let Err(error) = validated {
+                        receipt.error = Some(format!("{error:#}"));
+                    } else {
+                        let candidate_srt =
+                            std::io::read_to_string(safety::open_artifact(&srt_path)?)?;
+                        let original = std::io::read_to_string(safety::open_artifact(
+                            &item.output.join("raw.srt"),
+                        )?)?;
+                        report
+                            .comparisons
+                            .push(crate::transcript_verification::compare(
+                                &original,
+                                &candidate_srt,
+                                item.audio.artifact.duration,
+                                report.attempts.len(),
+                                start,
+                                end,
+                            )?);
+                        receipt.txt = Some(txt.clone());
+                        receipt.srt = Some(srt.clone());
+                        files.extend([txt, srt]);
+                    }
+                }
+                Err(error) => {
+                    safety::check_cancel(cancel)?;
+                    safety::free(root, c.min_free_gib, 0)?;
+                    receipt.error = Some(format!("{error:#}"));
+                }
+            }
+            report.attempts.push(receipt);
+        }
+    }
+    Ok(files)
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

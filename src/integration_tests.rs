@@ -3262,3 +3262,126 @@ fn real_disposable_volume_interrupt_and_rebind() -> anyhow::Result<()> {
     println!("Disposable mounted volume loss latched; existing completed/partial bytes preserved, explicit verified rebind permitted recovery (identity changed: {changed})");
     Ok(())
 }
+
+#[test]
+fn content_index_tracks_video_tags_visuals_and_deleted_media() {
+    use crate::pipeline::Stage;
+    let root = output();
+    let cancel = AtomicBool::new(false);
+    let media = seed_audio(&root);
+    let audio = pipeline::artifacts(&root, &media, Stage::Audio)
+        .unwrap()
+        .remove(0);
+    let vision_dir = safety::new_media_run(&root, Stage::Vision.folder(), &media).unwrap();
+    safety::json_new(&vision_dir.join("vision.json"), &serde_json::json!({"evidence":{"tags":{"piano_visible":[250,750]},"subject":"practice","subject_timestamp_ms":750}})).unwrap();
+    let vision = pipeline::commit(
+        &root,
+        vision_dir,
+        &media,
+        Stage::Vision,
+        "vision-test".into(),
+        String::new(),
+        2.,
+        &["vision.json"],
+        serde_json::json!({}),
+        &cancel,
+    )
+    .unwrap();
+    let classification_dir =
+        safety::new_media_run(&root, Stage::Classification.folder(), &media).unwrap();
+    safety::json_new(
+        &classification_dir.join("classification.json"),
+        &serde_json::json!({"tags":[]}),
+    )
+    .unwrap();
+    let classification = pipeline::commit(
+        &root,
+        classification_dir,
+        &media,
+        Stage::Classification,
+        "classification-test".into(),
+        audio.artifact.id,
+        2.,
+        &["classification.json"],
+        serde_json::json!({"vision_id":vision.artifact.id,"tags":["instrument"]}),
+        &cancel,
+    )
+    .unwrap();
+    let search = |scope, query, media: &[crate::webdav::Media]| {
+        index::search_evidence(
+            &root,
+            media,
+            None,
+            scope,
+            query,
+            None,
+            None,
+            [true; 3],
+            0,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap()
+    };
+    let (hits, count) = search(
+        index::Scope::Visuals,
+        "piano_visible",
+        std::slice::from_ref(&media),
+    );
+    assert_eq!(count, 2);
+    assert_eq!(
+        hits.iter().map(|hit| hit.start).collect::<Vec<_>>(),
+        vec![250, 750]
+    );
+    assert!(hits.iter().all(|hit| hit.time_basis == "video_sample"));
+    assert_eq!(
+        search(
+            index::Scope::Tags,
+            "instrument",
+            std::slice::from_ref(&media)
+        )
+        .1,
+        1
+    );
+    let mut another = media.clone();
+    another.relative = "another.wav".into();
+    another.url = "http://127.0.0.1/synthetic/another.wav".into();
+    another.key = safety::hash_bytes(another.url.as_bytes());
+    assert_eq!(
+        search(
+            index::Scope::Visuals,
+            "piano_visible",
+            &[media.clone(), another.clone()]
+        )
+        .1,
+        2
+    );
+    assert_eq!(
+        search(
+            index::Scope::Tags,
+            "instrument",
+            std::slice::from_ref(&another)
+        )
+        .1,
+        0
+    );
+    let config = Config::default();
+    let batch =
+        crate::queue::Batch::schedule(&root, &config, true, &[Stage::Classification], &[&media])
+            .unwrap();
+    assert_eq!(
+        batch
+            .completed_stage(&media, Stage::Classification)
+            .unwrap(),
+        None
+    );
+    batch
+        .finish_stage(&media, Stage::Classification, &classification)
+        .unwrap();
+    assert_eq!(
+        batch
+            .completed_stage(&media, Stage::Classification)
+            .unwrap(),
+        Some(classification.artifact.id)
+    );
+}

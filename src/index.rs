@@ -129,15 +129,17 @@ pub enum Scope {
     Sound,
     Filename,
     Tags,
+    Visuals,
 }
 impl Scope {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::All,
         Self::Ocr,
         Self::Speech,
         Self::Sound,
         Self::Filename,
         Self::Tags,
+        Self::Visuals,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -146,7 +148,8 @@ impl Scope {
             Self::Speech => "Speech — Whisper",
             Self::Sound => "Sound — SoundAnalysis",
             Self::Filename => "Filename",
-            Self::Tags => "Image tags",
+            Self::Tags => "Tags",
+            Self::Visuals => "Visuals — frame analysis",
         }
     }
     fn key(self) -> &'static str {
@@ -157,6 +160,7 @@ impl Scope {
             Self::Sound => "sound",
             Self::Filename => "filename",
             Self::Tags => "tag",
+            Self::Visuals => "visual",
         }
     }
 }
@@ -183,12 +187,16 @@ impl Evidence {
             "speech" => Scope::Speech.label(),
             "sound" => Scope::Sound.label(),
             "tag" => Scope::Tags.label(),
+            "source_tag" => "PhotoPrism labels — saved preview",
+            "visual" => Scope::Visuals.label(),
             _ => Scope::Filename.label(),
         }
     }
 }
 #[derive(Serialize, Deserialize)]
 struct ContentReceipt {
+    #[serde(default)]
+    schema: u8,
     fingerprint: String,
     sha256: String,
 }
@@ -199,8 +207,10 @@ struct Inputs<'a> {
     speech: Option<Saved>,
     sound: Option<Saved>,
     audio: Option<Saved>,
-    still_classification: Option<Saved>,
-    still_review: Option<crate::review::Review>,
+    classification: Option<Saved>,
+    vision: Option<Saved>,
+    review: Option<crate::review::Review>,
+    source_tags: Vec<String>,
 }
 
 /// WAV has no original container clock. Estimate its origin from the first
@@ -224,6 +234,7 @@ fn audio_origin_ms(meta: &serde_json::Value) -> Option<u64> {
 }
 fn inputs<'a>(root: &Path, m: &'a Media, cancel: &AtomicBool) -> Result<Inputs<'a>> {
     let ocr = pipeline::latest(root, m, Stage::Ocr, None, None, cancel)?;
+    let source_tags = crate::photoprism::saved_labels(root, m, cancel)?;
     if m.is_still() {
         let still_classification =
             pipeline::latest(root, m, Stage::Classification, None, None, cancel)?;
@@ -244,8 +255,10 @@ fn inputs<'a>(root: &Path, m: &'a Media, cancel: &AtomicBool) -> Result<Inputs<'
             speech: None,
             sound: None,
             audio: None,
-            still_classification,
-            still_review,
+            classification: still_classification,
+            vision: None,
+            review: still_review,
+            source_tags,
         });
     }
     let legacy_ocr = if ocr.is_none() {
@@ -266,9 +279,19 @@ fn inputs<'a>(root: &Path, m: &'a Media, cancel: &AtomicBool) -> Result<Inputs<'
     } else {
         None
     };
-    let sound = crate::review::current_classification(root, m, cancel)
-        .ok()
+    let classification = crate::review::current_classification(root, m, cancel).ok();
+    let sound = classification
+        .clone()
         .filter(|s| s.artifact.files.contains_key("sound-events.jsonl"));
+    let vision = pipeline::latest(root, m, Stage::Vision, None, None, cancel)?;
+    let review = crate::review::history(root, m)?.into_iter().find(|record| {
+        crate::review::matches_source(
+            record,
+            m,
+            classification.as_ref().map(|run| run.artifact.id.as_str()),
+            ocr.as_ref().map(|run| run.artifact.id.as_str()),
+        )
+    });
     safety::check_cancel(cancel)?;
     Ok(Inputs {
         media: m,
@@ -277,8 +300,10 @@ fn inputs<'a>(root: &Path, m: &'a Media, cancel: &AtomicBool) -> Result<Inputs<'
         speech,
         sound,
         audio,
-        still_classification: None,
-        still_review: None,
+        classification,
+        vision,
+        review,
+        source_tags,
     })
 }
 /// Rebuild or reopen a derived index keyed by the current validated evidence lineage.
@@ -299,36 +324,44 @@ fn content_db(
         sources.push(inputs(source_root, m, cancel)?);
         progress(n + 1, media.len());
     }
-    let fingerprint = safety::hash_bytes(&serde_json::to_vec(&(
-        if media.iter().any(Media::is_still) {
-            "content-index-v7-image-reviews"
-        } else {
-            "content-index-v7"
-        },
-        sources
-            .iter()
-            .map(|i| {
-                let mut artifacts = [&i.ocr, &i.legacy_ocr, &i.speech, &i.sound, &i.audio].to_vec();
-                if i.media.is_still() {
-                    artifacts.push(&i.still_classification);
-                }
-                (
-                    &i.media.key,
-                    &i.media.revision,
-                    &i.media.relative,
-                    &i.still_review,
-                    artifacts
-                        .into_iter()
-                        .map(|v| v.as_ref().map(|s| (&s.artifact.id, &s.artifact.files)))
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect::<Vec<_>>(),
-    ))?);
+    let lineage = sources
+        .iter()
+        .map(|i| {
+            let artifacts = [
+                &i.ocr,
+                &i.legacy_ocr,
+                &i.speech,
+                &i.sound,
+                &i.audio,
+                &i.classification,
+                &i.vision,
+            ];
+            let encoded = serde_json::to_vec(&(
+                &i.media.key,
+                &i.media.revision,
+                &i.media.relative,
+                &i.review,
+                &i.source_tags,
+                artifacts
+                    .into_iter()
+                    .map(|v| v.as_ref().map(|s| (&s.artifact.id, &s.artifact.files)))
+                    .collect::<Vec<_>>(),
+            ))?;
+            Ok(safety::hash_bytes(&encoded))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let fingerprint = safety::hash_bytes(&serde_json::to_vec(&("content-index-v9", &lineage))?);
     let parent = safety::dir(root, Path::new("content-index/snapshots"))?;
-    for entry in fs::read_dir(&parent)? {
+    let mut candidates = fs::read_dir(&parent)?.collect::<std::io::Result<Vec<_>>>()?;
+    candidates.sort_by_key(|entry| {
+        (
+            entry.metadata().and_then(|m| m.modified()).ok(),
+            entry.file_name(),
+        )
+    });
+    let mut previous = None;
+    for entry in candidates.into_iter().rev() {
         safety::check_cancel(cancel)?;
-        let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
@@ -336,15 +369,21 @@ fn content_db(
         let Ok(receipt) = safety::read_json::<ContentReceipt>(&dir.join("manifest.json")) else {
             continue;
         };
+        if receipt.schema != 9 || (previous.is_some() && receipt.fingerprint != fingerprint) {
+            continue;
+        }
         let db = dir.join("index.sqlite");
-        if receipt.fingerprint == fingerprint
-            && safety::hash_artifact(&db, cancel).is_ok_and(|h| h == receipt.sha256)
-        {
-            safety::check_cancel(cancel)?;
-            return Ok(Connection::open_with_flags(
-                db,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?);
+        if !safety::hash_artifact(&db, cancel).is_ok_and(|h| h == receipt.sha256) {
+            continue;
+        }
+        safety::check_cancel(cancel)?;
+        let connection =
+            Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if receipt.fingerprint == fingerprint {
+            return Ok(connection);
+        }
+        if previous.is_none() {
+            previous = Some(connection);
         }
     }
     let dir = safety::new_run(root, "content-index", "snapshots")?;
@@ -367,14 +406,44 @@ fn content_db(
             })?;
         ensure!(effective <= pages, "SQLite page cap could not be enforced");
     }
-    connection.execute_batch("PRAGMA journal_mode=MEMORY; PRAGMA synchronous=FULL; CREATE TABLE evidence(key TEXT NOT NULL, filename TEXT NOT NULL, source TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, requested_start INTEGER, requested_end INTEGER, text TEXT NOT NULL, folded TEXT NOT NULL, time_basis TEXT NOT NULL); CREATE INDEX by_media ON evidence(key,start);")?;
+    connection.execute_batch("PRAGMA journal_mode=MEMORY; PRAGMA synchronous=FULL; CREATE TABLE evidence(key TEXT NOT NULL, filename TEXT NOT NULL, source TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, requested_start INTEGER, requested_end INTEGER, text TEXT NOT NULL, folded TEXT NOT NULL, time_basis TEXT NOT NULL); CREATE INDEX by_media ON evidence(key,start); CREATE TABLE lineage(key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL) WITHOUT ROWID;")?;
     let transaction = connection.transaction()?;
     {
         let mut statement =
             transaction.prepare("INSERT INTO evidence VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?;
-        for (n, i) in sources.iter().enumerate() {
+        let mut lineage_insert = transaction.prepare("INSERT INTO lineage VALUES (?1,?2)")?;
+        for (n, (i, fingerprint)) in sources.iter().zip(&lineage).enumerate() {
             safety::check_cancel(cancel)?;
             safety::check_output_path(&db, None)?;
+            lineage_insert.execute(params![i.media.key, fingerprint])?;
+            if let Some(previous) = &previous {
+                let unchanged: bool = previous.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM lineage WHERE key=?1 AND fingerprint=?2)",
+                    params![i.media.key, fingerprint],
+                    |row| row.get(0),
+                )?;
+                if unchanged {
+                    let mut query = previous.prepare("SELECT filename,source,start,end,requested_start,requested_end,text,folded,time_basis FROM evidence WHERE key=?1")?;
+                    let mut rows = query.query([&i.media.key])?;
+                    while let Some(row) = rows.next()? {
+                        safety::check_cancel(cancel)?;
+                        statement.execute(params![
+                            i.media.key,
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, u64>(2)?,
+                            row.get::<_, u64>(3)?,
+                            row.get::<_, Option<u64>>(4)?,
+                            row.get::<_, Option<u64>>(5)?,
+                            row.get::<_, String>(6)?,
+                            row.get::<_, String>(7)?,
+                            row.get::<_, String>(8)?
+                        ])?;
+                    }
+                    progress(n + 1, sources.len());
+                    continue;
+                }
+            }
             // Only the derived index is shifted; original Whisper/SoundAnalysis
             // artifacts retain their WAV-relative times and checksums.
             let audio_origin = i
@@ -396,8 +465,9 @@ fn content_db(
                         Some(n) => (n, "audio_estimated"),
                         None => (0, "audio_relative"),
                     },
-                    "ocr" | "ocr_alt" => (0, "video_sample"),
-                    "ocr_image" | "ocr_image_alt" | "tag" => (0, "image"),
+                    "ocr" | "ocr_alt" | "visual" => (0, "video_sample"),
+                    "ocr_image" | "ocr_image_alt" => (0, "image"),
+                    "tag" if i.media.is_still() => (0, "image"),
                     "ocr_legacy" => (0, "legacy_sample"),
                     _ => (0, "none"),
                 };
@@ -420,17 +490,38 @@ fn content_db(
                 Ok(())
             };
             add("filename", 0, 0, None, &i.media.relative)?;
-            if let Some(review) = &i.still_review {
+            for label in &i.source_tags {
+                add("source_tag", 0, 0, None, label)?;
+            }
+            if let Some(review) = &i.review {
                 if review.approved {
                     for tag in &review.labels {
                         add("tag", 0, 0, None, tag)?;
                     }
                 }
-            } else if let Some(s) = &i.still_classification {
+            } else if let Some(s) = &i.classification {
                 if let Some(tags) = s.artifact.detail["tags"].as_array() {
                     for tag in tags.iter().filter_map(|tag| tag.as_str()) {
                         add("tag", 0, 0, None, tag)?;
                     }
+                }
+            }
+            if let Some(saved) = &i.vision {
+                let report: serde_json::Value = safety::read_json(&saved.path.join("vision.json"))?;
+                if let Some(tags) = report["evidence"]["tags"].as_object() {
+                    for (label, times) in tags {
+                        if let Some(times) = times.as_array() {
+                            for time in times.iter().filter_map(|time| time.as_u64()) {
+                                add("visual", time, time, None, label)?;
+                            }
+                        }
+                    }
+                }
+                if let (Some(subject), Some(time)) = (
+                    report["evidence"]["subject"].as_str(),
+                    report["evidence"]["subject_timestamp_ms"].as_u64(),
+                ) {
+                    add("visual", time, time, None, subject)?;
                 }
             }
             if let Some(s) = &i.ocr {
@@ -542,6 +633,7 @@ fn content_db(
     safety::json_new(
         &dir.join("manifest.json"),
         &ContentReceipt {
+            schema: 9,
             fingerprint,
             sha256,
         },
@@ -600,7 +692,7 @@ pub fn search_evidence_pooled(
     let key = key.unwrap_or("");
     let scope = scope.key();
     let anchor = anchor.unwrap_or(0);
-    let filter="WHERE (?1='' OR source=?1 OR (?1='ocr' AND source IN ('ocr_alt','ocr_legacy','ocr_image','ocr_image_alt'))) AND instr(folded,?2)>0 AND (?3='' OR (key=?3 AND source!='filename')) AND (end>=?4 OR requested_end>=?4 OR time_basis='audio_relative') AND (source NOT IN ('ocr_alt','ocr_image_alt') OR ?2!='') AND ((source IN ('ocr','ocr_alt','ocr_legacy','ocr_image','ocr_image_alt') AND ?5) OR (source='speech' AND ?6) OR (source='sound' AND ?7) OR source IN ('filename','tag'))";
+    let filter="WHERE (?1='' OR source=?1 OR (?1='tag' AND source='source_tag') OR (?1='ocr' AND source IN ('ocr_alt','ocr_legacy','ocr_image','ocr_image_alt'))) AND instr(folded,?2)>0 AND (?3='' OR (key=?3 AND source!='filename')) AND (end>=?4 OR requested_end>=?4 OR time_basis='audio_relative') AND (source NOT IN ('ocr_alt','ocr_image_alt') OR ?2!='') AND ((source IN ('ocr','ocr_alt','ocr_legacy','ocr_image','ocr_image_alt') AND ?5) OR (source='speech' AND ?6) OR (source='sound' AND ?7) OR source IN ('filename','tag','visual','source_tag'))";
     let filter = format!(
         "{filter}{}",
         if allowed.is_some() {

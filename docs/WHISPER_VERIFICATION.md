@@ -1,0 +1,9 @@
+# Transcript verification
+
+Transcription preserves raw TXT and SRT and emits a verification report. The canonical TXT/SRT pair uses the chosen punctuation style. Formatting is deterministic and retains raw output, timestamps, contractions, decimals and annotation markers. No model generates replacement words.
+
+The verifier identifies consecutive matching long cues, repeated phrases, implausible word rates and independent speech-evidence gaps when available. The pipeline uses validated saved SoundAnalysis intervals from the same WAV lineage when available; otherwise it requests fresh local SoundAnalysis. Failed analysis leaves evidence unavailable. Confidence values are explicitly unavailable in the report. A flagged span is a review hint, not proof of an incorrect transcript.
+
+When supported by the selected CLI, bounded retries use fresh contexts and source time offsets. Alternate attempts can use the configured local VAD model after integrity validation. Each retry preserves its argument list, candidate TXT/SRT and log, or records its failure. At most 12 overlapping windows and the configured 1, 2, 3 or 5 attempts per window are scheduled. Time aligned cue comparisons record agreement and differences; candidate selection remains unresolved pending explicit review. No alternate is silently substituted. Recovery reports retain the recording lineage.
+
+The source-level regression fixtures cover repeated consecutive 30-second cues, overlap planning, legitimate short repetition, potential missed speech and formatting. Native inference, time alignment on actual clips, integration with accepted-version review and fresh independent speech evidence, confidence capture, alternate VAD, enhancement, storage calibration and quality evaluation remain pending. No test execution or external Whisper modification was performed during this change.

@@ -13,22 +13,139 @@ pub struct Start {
     pub media: Media,
     pub stage: String,
     pub force: bool,
+    #[serde(default)]
+    pub timestamp_ms: u64,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct End {
     pub attempt: String,
     pub state: String,
     pub detail: String,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+    #[serde(default)]
+    pub elapsed_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<serde_json::Value>,
 }
 pub struct Attempt {
     path: PathBuf,
     id: String,
+    media_key: String,
     stage: String,
+    start: std::time::Instant,
     storage: Result<crate::storage_observation::Snapshot>,
 }
+
+/// Append-only diagnostic context associated with one stage attempt.
+#[derive(Serialize, Deserialize)]
+pub struct Event {
+    pub timestamp_ms: u64,
+    pub attempt: String,
+    pub media_key: String,
+    pub stage: String,
+    pub level: String,
+    pub detail: String,
+    pub backend: Option<String>,
+    pub progress: Option<f32>,
+}
+
+fn timestamp_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+}
+
+/// Preserve diagnostic text while stripping credential headers and URL query,
+/// fragment and user information. Never pass raw secret-bearing config here.
+pub fn redact_detail(detail: &str) -> String {
+    detail
+        .lines()
+        .map(|line| {
+            let folded = line.to_ascii_lowercase();
+            if [
+                "authorization:",
+                "proxy-authorization:",
+                "cookie:",
+                "set-cookie:",
+                "password=",
+                "token=",
+            ]
+            .iter()
+            .any(|key| folded.contains(key))
+            {
+                return "[redacted credential-bearing line]".to_owned();
+            }
+            line.split_inclusive(char::is_whitespace)
+                .map(|part| {
+                    let word = part.trim_end_matches(char::is_whitespace);
+                    let suffix = &part[word.len()..];
+                    if word.contains("://") {
+                        if let Ok(mut url) = reqwest::Url::parse(word) {
+                            let _ = url.set_username("");
+                            let _ = url.set_password(None);
+                            url.set_query(None);
+                            url.set_fragment(None);
+                            return format!("{url}{suffix}");
+                        }
+                        return format!("[redacted URL]{suffix}");
+                    }
+                    part.to_owned()
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    #[test]
+    fn sensitive_headers_and_url_credentials_are_not_persisted() {
+        let input = "File  words remain\nAuthorization: Bearer abc\nread https://user:pass@example.org/originals/a.mp4?token=secret";
+        let redacted = super::redact_detail(input);
+        assert!(redacted.starts_with("File  words remain\n"));
+        for credential in ["Bearer abc", "user:pass", "secret"] {
+            assert!(!redacted.contains(credential));
+        }
+        assert_eq!(
+            super::redact_detail("read https://example.org/a.mp4?x=123#internal"),
+            "read https://example.org/a.mp4"
+        );
+    }
+}
 impl Attempt {
+    /// Persist progress or backend diagnostics alongside the attempt receipt.
+    pub fn event(
+        &self,
+        level: &str,
+        detail: &str,
+        backend: Option<&str>,
+        progress: Option<f32>,
+    ) -> Result<()> {
+        ensure!(
+            ["info", "warning", "error", "debug"].contains(&level),
+            "Invalid event level"
+        );
+        ensure!(
+            progress.is_none_or(|p| p.is_finite() && (0.0..=1.0).contains(&p)),
+            "Invalid event progress"
+        );
+        let dir = safety::new_run(&self.path, "events", "entries")?;
+        safety::json_new(
+            &dir.join("event.json"),
+            &Event {
+                timestamp_ms: timestamp_ms(),
+                attempt: self.id.clone(),
+                media_key: self.media_key.clone(),
+                stage: self.stage.clone(),
+                level: level.into(),
+                detail: redact_detail(detail),
+                backend: backend.map(redact_detail),
+                progress,
+            },
+        )
+    }
     pub fn begin(root: &Path, media: &Media, stage: &str, force: bool) -> Result<Self> {
         let path = safety::new_run(root, "jobs", &media.key)?;
         let id = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -39,13 +156,16 @@ impl Attempt {
                 media: media.clone(),
                 stage: stage.into(),
                 force,
+                timestamp_ms: timestamp_ms(),
             },
         )?;
         let storage = crate::storage_observation::Snapshot::capture(root, media, stage);
         Ok(Self {
             path,
             id,
+            media_key: media.key.clone(),
             stage: stage.to_owned(),
+            start: std::time::Instant::now(),
             storage,
         })
     }
@@ -91,7 +211,9 @@ impl Attempt {
             &End {
                 attempt: self.id,
                 state: state.into(),
-                detail: detail.into(),
+                detail: redact_detail(detail),
+                timestamp_ms: timestamp_ms(),
+                elapsed_ms: self.start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                 storage: Some(observation),
             },
         )?;

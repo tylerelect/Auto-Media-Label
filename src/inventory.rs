@@ -64,11 +64,17 @@ pub fn outputs_for(
 pub fn outputs(stage: Stage, audio: bool, c: &Config) -> Vec<Output> {
     let mut rows = match stage {
         Stage::Audio => vec![file(AUDIO[0], "16-bit PCM, 16 kHz, mono audio for Whisper and SoundAnalysis."), file(AUDIO[1], "Source identity, verification and FFprobe metadata.")],
-        Stage::Transcript => vec![file(SPEECH[0], "Recognized speech as plain text."), file(SPEECH[1], "Timestamped speech subtitles."), file(SPEECH[2], "Transcription diagnostics.")],
+        Stage::Transcript => vec![file(SPEECH[0], "Recognized speech as plain text."), file(SPEECH[1], "Timestamped speech subtitles."), file(SPEECH[2], "Transcription diagnostics."), file("raw.txt", "Unformatted original Whisper text."), file("raw.srt", "Unformatted original Whisper subtitles."), file("verification.json", "Flagged transcript ranges and bounded retry attempt receipts.")],
         Stage::Vision => vec![file(VISION[0], "Selected-frame objects, text and optional local model evidence."), file(VISION[1], "Raw native Vision output.")],
         Stage::Ocr => vec![file(OCR[0], "Each scheduled slot, actual frame timestamp, OCR lines and recognition candidates."), file(OCR[1], "Merged observations; first and last observed times do not prove continuous visibility."), file(OCR[2], "Searchable table of observed on-screen text and timestamps."), file("ocr.txt", "Readable timestamped text including blank and missing slots.")],
         Stage::Classification => vec![file(CLASSIFICATION[0], "Proposed categories, tags and evidence for review.")],
     };
+    if stage == Stage::Audio && c.keep_source_audio {
+        rows.push(file(
+            "source-audio.wav",
+            "Optional source-fidelity decoded PCM at original sample rate and channels.",
+        ));
+    }
     if stage == Stage::Ocr && c.ocr_file_extraction {
         rows.push(file("frames.jsonl", "Original FFmpeg ticks/time base, actual and requested timestamps, image hash, size and retention for each slot."));
         rows.push(file(

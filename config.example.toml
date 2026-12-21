@@ -29,6 +29,7 @@ max_job_mib = 0
 auto_scan = false
 scan_minutes = 15
 auto_audio = false
+keep_source_audio = false # Retain separate source-rate/channel PCM; additional storage.
 include_required_wav = false # Opt-in: add WAV before speech or enabled sound classification.
 audio_workers = 1
 auto_transcribe = false
@@ -54,6 +55,7 @@ benchmark_profile = ""
 api_base = ""
 api_keychain_service = "PhotoPrism Organizer API Read Token"
 api_originals_prefix = ""
+punctuation_style = "original" # original, minimal, none
 
 [sound_settings]
 onset = 0.65
@@ -74,6 +76,18 @@ server = ""
 weights = ""
 projector = ""
 contact_sheet = false
+
+[whisper_verification]
+enabled = true
+auto_retry = true
+detect_repetition = true
+detect_gaps = true
+detect_timing = true
+max_attempts = 3
+chunk_seconds = 15
+overlap_seconds = 3
+max_word_rate = 8
+alternate_vad = true
 
 [whisper_settings]
 # model defaults to $HOME/whisper.cpp/models/ggml-large-v3.bin.

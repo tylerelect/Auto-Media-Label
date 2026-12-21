@@ -1,0 +1,29 @@
+# UI reference audit
+
+Reference survey for the native Media Label redesign. GitHub commit identities and source files were fetched through the GitHub connector. Public project pages were also checked. The local app uses Rust 2021, eframe/egui 0.31, image 0.25 PNG decoding and the existing Lucide asset directory. It does not specify a Cargo `rust-version`. The ArtCraft projects below use much newer egui 0.37 forks and Rust 1.95, so their UI crates are not drop-in dependencies for Media Label.
+
+| Reference | Pinned revision and inspected file | License | Applicable pattern |
+| --- | --- | --- | --- |
+| [WordCraft](https://getartcraft.com/apps/wordcraft) | [7c6debbc, ribbon.rs](https://github.com/storytold/wordcraft/blob/7c6debbc00100baed813f2840268889f80d4bb36/crates/ui-egui/src/ribbon.rs), `crates/ui-egui/src/lib.rs`, `Cargo.toml` | MIT OR Apache-2.0 | The UI shares a command dispatcher across menus, ribbon, shortcuts and external control. Ribbon tabs contain distinct command groups and compact controls. |
+| [Craft libraries](https://github.com/storytold/craft-libs) | [12beae40, UI lib](https://github.com/storytold/craft-libs/blob/12beae406fb6a7154889f50af4c546437ab39233/crates/ui/src/lib.rs), `Cargo.toml` | MIT OR Apache-2.0 | Common widgets, inspector, palette, preferences and docking patterns. Keep Media Label's existing egui primitives and command contract. |
+| [PhotoCraft](https://github.com/storytold/photocraft) | [9a868f36, UI lib](https://github.com/storytold/photocraft/blob/9a868f36d74963cfad621267914bfdf8eb0572dd/crates/ui-egui/src/lib.rs), `Cargo.toml` | MIT OR Apache-2.0 | Separate dock, file information, jobs and menu catalog. Stable inspector layout and explicit actions. |
+| [LightCraft](https://github.com/storytold/lightcraft) | [ee08fc20, UI lib](https://github.com/storytold/lightcraft/blob/ee08fc205f8537c063d453ea49ffe6d18df38b80/crates/ui-egui/src/lib.rs), `Cargo.toml` | MIT OR Apache-2.0 | Shared dispatcher with engine and UI commands. Its native menu dependency is muda 0.21. Media Label can use its existing objc2/AppKit dependency family instead. |
+| [FilmCraft](https://github.com/storytold/filmcraft) | [c4e987c1, UI lib](https://github.com/storytold/filmcraft/blob/c4e987c11c3b06e9f2d337421b6697ce7bb081d0/crates/ui-egui/src/lib.rs), `Cargo.toml` | MIT OR Apache-2.0 | Separate source playback, scrub, panels and menu model. Keep timestamp seeking aligned with actual evidence origins. |
+| [SoundCraft](https://github.com/storytold/soundcraft) | [d96681dc, UI lib](https://github.com/storytold/soundcraft/blob/d96681dcfdf2ec0d93e2e11c1715e2c5201b1aa3/crates/ui-egui/src/lib.rs), `Cargo.toml` | MIT OR Apache-2.0 | Separate waveform, media catalog, preferences and shortcuts. Keep audio evidence accessible without blocking processing. |
+| [GridCraft](https://github.com/storytold/gridcraft) | [22f12917, UI lib](https://github.com/storytold/gridcraft/blob/22f12917331d5c8c0672ff8eb594ec8b340f59c3/crates/ui-egui/src/lib.rs), `Cargo.toml` | MIT OR Apache-2.0 | Engine commands independent of thin ribbon/grid presentation. Retain stable rows and action identities. |
+| [Mister Download Manager](https://github.com/anefzaoui/misterdownloadmanager) | [06969831, Cargo.toml](https://github.com/anefzaoui/misterdownloadmanager/blob/0696983111200269ec6739e746568e5cf1d18c92/Cargo.toml), public project description | GPL-3.0-or-later | Queue and transfer UX inspiration only. No code or assets incorporated. Rust 1.98 and a custom egui 0.37 fork further discourage reuse. |
+| [Lucide](https://lucide.dev/icons/) | [b13ca521, upstream](https://github.com/lucide-icons/lucide/tree/b13ca521ef61ef05e1ec08b9535d45e082168c6d), local `assets/lucide/LICENSE` | ISC with bundled applicable notices | Existing locally bundled, tinted and cached icons. Preserve license. No runtime network, brand assets or reference source code copied. |
+
+## Platform references
+
+- [Apple Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines/) and [AVKit](https://developer.apple.com/documentation/avkit). Native standard menus and application responder roles, explicit playback, clear control states and support for user-selected display appearance. Apple documentation landing pages were reachable, but required JavaScript for content. Native APIs are verified against locally installed crate source and system frameworks at build time.
+- [Apple Vision](https://developer.apple.com/documentation/vision) and [SoundAnalysis](https://developer.apple.com/documentation/soundanalysis). Separate engine readiness, evidence and diagnostics are retained.
+- [Whisper.cpp](https://github.com/ggml-org/whisper.cpp), [PhotoPrism documentation](https://docs.photoprism.app/), and [SQLite FTS5](https://www.sqlite.org/fts5.html). Use the actual installed engine capability, existing read-only source integration and local artifact index. Engine/backend audit is recorded in the relevant workstream documentation.
+
+## Dependencies and reuse decisions
+
+No third-party reference application implementation or typography is imported. The existing UI and tests remain authoritative. Native menus use the objc2/AppKit family already in Cargo.lock rather than upgrading egui or adding a different menu toolkit. The native menu callback emits typed command IDs, and the coordinator supplies the shared enablement and dispatch. The existing FFplay preview/seek path remains available. The explicit default-player action uses `/usr/bin/open` and the existing validated source/cache mechanisms.
+
+## Verification limits
+
+Reference patterns have been audited at the pinned sources above. Git read-only connector access succeeded; local GitHub DNS was unavailable. Porting the patterns is separate from verifying native menu behavior, keyboard accessibility, Retina layouts and the installed app. No visual acceptance or screenshots are asserted by this audit.

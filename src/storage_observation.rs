@@ -68,6 +68,8 @@ pub struct VolumeTotals {
     pub stage_allocated_reported_bytes: u128,
     pub cache_logical_bytes: u128,
     pub cache_allocated_reported_bytes: u128,
+    /// Retained-file measurements cannot establish a temporary high water mark.
+    pub peak_scratch_bytes: Option<u64>,
 }
 #[derive(Default, Debug, Serialize)]
 pub struct StageTotals {
@@ -153,6 +155,11 @@ mod totals_tests {
         assert_eq!(t.by_stage["ocr"].unavailable_attempts, 1);
         assert_eq!(t.by_stage["ocr"].stage_logical_bytes, 7);
         assert_eq!(t.by_stage["audio"].cache_logical_bytes, 11);
+        assert_eq!(t.by_volume[&1].stage_logical_bytes, 14);
+        assert_eq!(t.by_volume[&1].stage_allocated_reported_bytes, 8192);
+        assert_eq!(t.by_volume[&1].cache_logical_bytes, 22);
+        assert_eq!(t.by_volume[&1].cache_allocated_reported_bytes, 16384);
+        assert_eq!(t.by_volume[&1].peak_scratch_bytes, None);
     }
 }
 

@@ -1026,6 +1026,12 @@ fn run_command<F: FnMut(&str), G: FnMut() -> Result<()>>(
         // Group was created for this child only. Kill descendants as well on Unix, including macOS.
         #[cfg(unix)]
         unsafe {
+            // Only explicit cancellation allows a short graceful exit. A
+            // failed output lease or thermal guard must stop writes immediately.
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                libc::kill(-(child.id() as i32), libc::SIGTERM);
+                thread::sleep(Duration::from_millis(250));
+            }
             libc::kill(-(child.id() as i32), libc::SIGKILL);
         }
         if exited.is_none() {
