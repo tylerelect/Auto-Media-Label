@@ -23,6 +23,40 @@ pub struct Batch {
     plan: Plan,
 }
 
+pub fn resume_pool(
+    volumes: &[crate::storage_pool::Volume],
+    config: &Config,
+    media: &[Media],
+) -> Result<(crate::storage_pool::Volume, Batch)> {
+    if volumes.len() == 1 {
+        return Ok((
+            volumes[0].clone(),
+            Batch::resume(&volumes[0].root, config, media)?,
+        ));
+    }
+    let mut candidates = Vec::new();
+    for volume in volumes {
+        match Batch::resume(&volume.root, config, media) {
+            Ok(batch) => {
+                let time = fs::metadata(batch.directory.join("batch.json"))?.modified()?;
+                candidates.push((time, volume.clone(), batch));
+            }
+            Err(error)
+                if error.to_string().starts_with("No saved batches")
+                    || error.to_string().starts_with("No unfinished batches") =>
+            {
+                ()
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let (_, volume, batch) = candidates
+        .into_iter()
+        .max_by_key(|(time, _, _)| *time)
+        .context("No unfinished batches on connected output folders")?;
+    Ok((volume, batch))
+}
+
 fn config_hash(config: &Config) -> Result<String> {
     // Preserve pre-v0.4 queue fingerprints when the new option is disabled.
     // Root binding and the new job write allowance are safety controls, not
@@ -30,6 +64,7 @@ fn config_hash(config: &Config) -> Result<String> {
     // invalidate an existing queue. The configured root is still fingerprinted.
     let mut fingerprint_config = config.clone();
     fingerprint_config.output_identity = None;
+    fingerprint_config.overflow_outputs.clear();
     fingerprint_config.max_job_mib = 0;
     fingerprint_config.ocr_rules = crate::ocr_policy::defaults();
     fingerprint_config.thermal_policy = crate::thermal::Policy::default();

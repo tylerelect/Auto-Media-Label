@@ -38,7 +38,7 @@ def unique_records(rows, description):
     require(isinstance(rows, list), f'{description} must be a list')
     out = {}
     for row in rows:
-        require(isinstance(row, dict) and isinstance(row.get('id'), str) and row['id'].strip(), f'Invalid {description} ID')
+        require(isinstance(row, dict) and isinstance(row.get('id'), str) and row['id'] and row['id'] == row['id'].strip(), f'Invalid {description} ID')
         require(row['id'] not in out, f'Duplicate {description} ID: {row["id"]}')
         out[row['id']] = row
     return out
@@ -99,7 +99,7 @@ def evaluate(corpus, predictions):
     heldout = set()
     for id_, row in refs.items():
         group, split = row.get('group'), row.get('split')
-        require(isinstance(group, str) and group.strip() and split in ('development', 'heldout'), f'Invalid group/split: {id_}')
+        require(isinstance(group, str) and group and group == group.strip() and split in ('development', 'heldout'), f'Invalid group/split: {id_}')
         require(group not in groups or groups[group] == split, f'Source-group leakage: {group}')
         groups[group] = split
         require(row.get('label') in CLASSES, f'Invalid reference label: {id_}')

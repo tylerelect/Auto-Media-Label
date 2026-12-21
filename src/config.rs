@@ -42,6 +42,8 @@ pub struct Config {
     pub output_require_smb: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_identity: Option<crate::safety::OutputIdentity>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overflow_outputs: Vec<crate::storage_pool::Destination>,
     pub ffmpeg: String,
     pub ffprobe: String,
     pub whisper: String,
@@ -103,6 +105,7 @@ impl Default for Config {
             output: String::new(),
             output_require_smb: false,
             output_identity: None,
+            overflow_outputs: Vec::new(),
             ffmpeg: "ffmpeg".into(),
             ffprobe: "ffprobe".into(),
             whisper: whisper_path("build/bin/whisper-cli"),
@@ -622,6 +625,25 @@ impl Whisper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_configuration_round_trips_without_replacing_existing_file() {
+        let config = Config {
+            output: "/Volumes/Test/Output".into(),
+            sample_interval_ms: 700,
+            discover_still_images: true,
+            ..Config::default()
+        };
+        let serialized = toml::to_string_pretty(&config).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("media-label-config-{}.toml", uuid::Uuid::new_v4()));
+        crate::safety::write_new(&path, serialized.as_bytes()).unwrap();
+        let restored: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(toml::to_string_pretty(&restored).unwrap(), serialized);
+        assert!(crate::safety::write_new(&path, b"replacement").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), serialized);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn vision_defaults_require_a_pair_and_preserve_explicit_paths() {

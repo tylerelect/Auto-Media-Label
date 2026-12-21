@@ -31,9 +31,33 @@ pub fn save_scan(root: &Path, source: &str, media: &[Media]) -> Result<()> {
     safety::json_new(&p, &snapshot)
 }
 pub fn load_scan(root: &Path, source: &str) -> Result<Vec<Media>> {
+    Ok(load_scan_version(root, source)?
+        .map(|snapshot| snapshot.media)
+        .unwrap_or_default())
+}
+
+pub fn load_pool_scan<'a>(
+    roots: impl IntoIterator<Item = &'a Path>,
+    source: &str,
+) -> Result<Vec<Media>> {
+    let mut newest: Option<Snapshot> = None;
+    for root in roots {
+        if let Some(snapshot) = load_scan_version(root, source)? {
+            if newest
+                .as_ref()
+                .is_none_or(|old| snapshot.created_ns > old.created_ns)
+            {
+                newest = Some(snapshot);
+            }
+        }
+    }
+    Ok(newest.map(|snapshot| snapshot.media).unwrap_or_default())
+}
+
+fn load_scan_version(root: &Path, source: &str) -> Result<Option<Snapshot>> {
     let folder = root.join("scans");
     if !folder.exists() {
-        return Ok(vec![]);
+        return Ok(None);
     }
     ensure!(
         fs::symlink_metadata(&folder)?.is_dir()
@@ -54,10 +78,10 @@ pub fn load_scan(root: &Path, source: &str) -> Result<Vec<Media>> {
                 safety::validate_media(m)?;
             }
             let _ = changes(&[], &v.media)?;
-            return Ok(v.media);
+            return Ok(Some(v));
         }
     }
-    Ok(vec![])
+    Ok(None)
 }
 pub fn changes(old: &[Media], new: &[Media]) -> Result<(usize, usize, usize, usize)> {
     // Only key equality and revision equality are needed. Avoid creating and
@@ -261,13 +285,18 @@ fn inputs<'a>(root: &Path, m: &'a Media, cancel: &AtomicBool) -> Result<Inputs<'
 fn content_db(
     root: &Path,
     media: &[Media],
+    routes: Option<&std::collections::HashMap<String, std::path::PathBuf>>,
     cancel: &AtomicBool,
     mut progress: impl FnMut(usize, usize),
 ) -> Result<Connection> {
     let mut sources = Vec::new();
     for (n, m) in media.iter().enumerate() {
         safety::check_cancel(cancel)?;
-        sources.push(inputs(root, m, cancel)?);
+        let source_root = routes
+            .and_then(|routes| routes.get(&m.key))
+            .map(|path| path.as_path())
+            .unwrap_or(root);
+        sources.push(inputs(source_root, m, cancel)?);
         progress(n + 1, media.len());
     }
     let fingerprint = safety::hash_bytes(&serde_json::to_vec(&(
@@ -524,6 +553,7 @@ fn content_db(
 }
 pub const EVIDENCE_PAGE: usize = 200;
 /// Literal, parameterized substring query; OCR alternatives and speech retain separate source labels.
+#[cfg(test)]
 pub fn search_evidence(
     root: &Path,
     media: &[Media],
@@ -537,7 +567,26 @@ pub fn search_evidence(
     cancel: &AtomicBool,
     progress: impl FnMut(usize, usize),
 ) -> Result<(Vec<Evidence>, usize)> {
-    let db = content_db(root, media, cancel, progress)?;
+    search_evidence_pooled(
+        root, media, None, allowed, scope, query, key, anchor, tracks, page, cancel, progress,
+    )
+}
+
+pub fn search_evidence_pooled(
+    root: &Path,
+    media: &[Media],
+    routes: Option<&std::collections::HashMap<String, std::path::PathBuf>>,
+    allowed: Option<&std::collections::HashSet<String>>,
+    scope: Scope,
+    query: &str,
+    key: Option<&str>,
+    anchor: Option<u64>,
+    tracks: [bool; 3],
+    page: usize,
+    cancel: &AtomicBool,
+    progress: impl FnMut(usize, usize),
+) -> Result<(Vec<Evidence>, usize)> {
+    let db = content_db(root, media, routes, cancel, progress)?;
     if let Some(keys) = allowed {
         // Filter the immutable index in memory; creating a snapshot for every UI filter would consume output space.
         db.execute_batch("PRAGMA temp_store=MEMORY; CREATE TEMP TABLE allowed_media (key TEXT PRIMARY KEY) WITHOUT ROWID;")?;

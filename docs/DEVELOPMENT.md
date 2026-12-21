@@ -177,16 +177,16 @@ The Options UI saves a **new** configuration file, never overwrites the old one.
 To make that file the Finder default, quit the app, back up the old config, and
 move the newly saved file into the exact `config.toml` location yourself.
 
-### Centralized output folder and resuming existing processing
+### Output folders, storage rollover and resuming existing processing
 
 All saved media artifacts, retained download caches, job receipts, discovery snapshots,
 review decisions, Whisper presets, logs and derived search indexes live under the
-single `output` folder. Models and the application configuration remain separate.
+registered output folders. With no overflow configured, they live under the primary `output` folder. Models and the application configuration remain separate.
 Choose a dedicated export folder outside PhotoPrism originals. Do not make the
 PhotoPrism originals share writable by the application.
 
 **Local disk:** create `~/Movies/Auto-Media-Label Output` in Finder (or choose any
-existing separate absolute directory). In Options → Application Settings, choose
+existing separate absolute directory). In Options → Storage, choose
 Local / other storage, then Use local default path or enter the existing folder.
 
 **NAS (SMB):** Finder → Go → Connect to Server (Cmd+K), connect to your existing
@@ -208,7 +208,7 @@ writable output shares. When changing roots, quit Media Label and **copy** the
 whole existing root (including `scans`, `jobs`, manifests and indexes) to the new
 folder, preserving its directory structure. Keep the original as a backup. Select
 the new root, run Diagnostics and Results; if no snapshot exists,
-use Library (no processing). The app does not migrate or delete your data.
+use Library (no processing). Automatic rollover is available for explicitly registered overflow folders in Options → Storage. See the [UI guide](UI_GUIDE.md#storage-and-automatic-rollover) for registration, capacity checks and retry. Existing data is retained; validated partial artifacts may be copied to the selected destination.
 The app's existing config save policy is unchanged; save a new config and follow
 the Finder default configuration steps above to persist the chosen folder.
 
@@ -351,8 +351,10 @@ in `target/prod` does not automatically update the installed copy.
 - **Missing model or worker libraries:** verify absolute paths and keep the local
   whisper.cpp build. `otool -L` and `otool -l` on the bundled worker show loaded
   libraries and search paths. A library built for a newer macOS can fail even
-  when the application deployment target is older. Build the dependency for the
-  oldest macOS you support. FFmpeg and FFprobe are external tools.
+  when the application deployment target is older. The worker build selects the
+  highest minimum deployment version declared by its local link inputs. Build
+  those dependencies for the oldest macOS you support. FFmpeg and FFprobe are
+  external tools.
 - **App fails from Finder but works from Terminal:** check the Finder config path,
   absolute executable/model paths, and Keychain permissions. Use the command below
   to see startup output without changing the bundle:

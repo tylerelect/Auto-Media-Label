@@ -48,6 +48,16 @@ class MediaFormScoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Duplicate'):
             score.evaluate(ref, pred)
 
+    def test_reject_whitespace_in_group_and_ids(self):
+        ref, pred = self.fixture()
+        ref['items'][1]['group'] = 'dev '
+        with self.assertRaisesRegex(ValueError, 'group/split'):
+            score.evaluate(ref, pred)
+        ref, pred = self.fixture()
+        pred['items'][0]['id'] = ' 0'
+        with self.assertRaisesRegex(ValueError, 'Invalid prediction ID'):
+            score.evaluate(ref, pred)
+
     def test_wilson_requires_support(self):
         self.assertIsNone(score.metric(0, 0)['rate'])
         self.assertLess(score.metric(10, 10)['wilson_95'][0], .99)

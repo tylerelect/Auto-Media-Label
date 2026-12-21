@@ -14,6 +14,14 @@
 
 # P0 — Output storage planning and mount safety
 
+## Registered overflow output folders — 2026-12-21
+
+Options > Storage accepts multiple explicitly chosen output directories, including Finder-mounted SMB shares. The primary folder retains first priority for new media. Each registered folder has a saved directory identity and optional SMB requirement; disconnected or replaced folders are excluded. Rebind a changed mount explicitly. Processing checks available space above the configured reserve at each media dispatch, and retries a space failure on another eligible folder when the batch control root remains healthy. If all eligible folders are exhausted, the queue pauses with unfinished items retained. Files are processed serially when overflow is enabled. A positive cumulative job write allowance restricts the job to one output volume to retain its existing accounting guarantee.
+
+New batch control records and derived indexes prefer the connected volume with the most free space. Resume finds unfinished plans across registered roots. Discovery uses the newest available snapshot; the library and evidence search resolve each media record through its validated current artifact lineage. When unfinished media moves to another folder, validated prior stage files may be copied there, with verified hashes and manifests published last; source artifacts remain immutable. A full forced run can create a fresh lineage at the destination. Existing outputs on an offline folder become accessible on reconnection after identity verification.
+
+The dispatch threshold includes known source cache size, known audio payload, observed carry-forward bytes and headroom. It is not an allocation guarantee for unknown scratch or retries. Mount loss affecting the queue's control volume still stops the job safely. Physical SMB and removable-drive rollover require an actual mounted-volume pilot.
+
 > **2026-12-04 development status (unverified):** Partial implementation: metadata-only shared forecast and in-process mount lease. No enforced budgets, per-volume fit, calibrated scratch/output estimates, or physical mount acceptance yet. [Current implementation audit](IMPLEMENTATION_AUDIT_2026-12-04.md).
 
 

@@ -477,7 +477,10 @@ pub fn warm_synthetic_ocr(exe: &Path, cancel: &AtomicBool) -> Result<Output> {
         cmd.args(["-D", &format!("{key}={}", directory.display())]);
     }
     cmd.arg(exe).arg("ocr-smoke");
-    run_command(
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    let mut retry = Command::new("/usr/bin/sandbox-exec");
+    retry.args(cmd.get_args());
+    match run_command(
         cmd,
         "Synthetic Vision OCR cache warmup",
         cancel,
@@ -485,7 +488,28 @@ pub fn warm_synthetic_ocr(exe: &Path, cancel: &AtomicBool) -> Result<Output> {
         |_| {},
         || Ok(()),
         None,
-    )
+    ) {
+        Ok(output) => Ok(output),
+        Err(error) => {
+            // Retry once in a fresh process after compiler initialization.
+            crate::safety::check_cancel(cancel)?;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            anyhow::ensure!(
+                !remaining.is_zero(),
+                "Synthetic Vision OCR warmup: {error:#}"
+            );
+            run_command(
+                retry,
+                "Synthetic Vision OCR cache warmup retry",
+                cancel,
+                remaining,
+                |_| {},
+                || Ok(()),
+                None,
+            )
+            .with_context(|| format!("Initial warmup failed: {error:#}"))
+        }
+    }
 }
 
 /// Encode only selected raw frames using one sandboxed FFmpeg process per

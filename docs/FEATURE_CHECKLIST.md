@@ -1,3 +1,5 @@
+> **Remaining features and acceptance:** [Current work order](REMAINING_WORK.md) · [Requirements matrix](REQUIREMENTS_TRACEABILITY.md).
+
 > **Current redesign:** [UI redesign handoff](UI_REDESIGN_HANDOFF.md) records the implemented playback/review/timeline redesign, OCR repairs, storage and thermal gates, and ordered acceptance work.
 
 <!-- current-pilot-status -->
@@ -29,7 +31,7 @@ Named Whisper presets, Apple Vision-only switch, PATH-first LM Studio discovery,
 
 ## Source map for Codex
 
-Use the [current work queue](DEVELOPMENT_CHECKPOINT.md#current-work-queue) for priority. Use the [requirements matrix](REQUIREMENTS_TRACEABILITY.md) for acceptance evidence.
+For the implemented desktop controls and workflows, see the [UI guide](UI_GUIDE.md). Use the [current work queue](DEVELOPMENT_CHECKPOINT.md#current-work-queue) for priority. Use the [requirements matrix](REQUIREMENTS_TRACEABILITY.md) for acceptance evidence.
 
 | When changing | Start in | Specification or evidence |
 | --- | --- | --- |
@@ -38,7 +40,7 @@ Use the [current work queue](DEVELOPMENT_CHECKPOINT.md#current-work-queue) for p
 | Video or still OCR, search and filters | `src/ocr.rs`, `src/still_ocr.rs`, `src/ocr_policy.rs`, `src/index.rs`, `native/diagnostics.swift` | [Video OCR](video-ocr.md), [OCR completion](OCR_COMPLETION.md) |
 | Journal, short form, food, calls, meetings or tags | `src/vision.rs`, `src/vlm.rs`, `src/classification.rs`, `src/review.rs`, `src/sound.rs` | [Pilot evidence](PILOT_VALIDATION.md); recheck categories and tags separately |
 | Whisper, transcripts, music markers | `src/whisper_worker.rs`, `src/wav.rs`, `src/subtitles.rs`, `src/sound.rs`, `native/whisper-worker.cpp` | [Development guide](DEVELOPMENT.md) |
-| Output estimates, storage identity, safety | `src/storage_plan.rs`, `src/storage_observation.rs`, `src/safety.rs` | [Storage planning](STORAGE_PLANNING.md); use disposable roots |
+| Output estimates, storage identity, safety and registered overflow folders | `src/storage_plan.rs`, `src/storage_observation.rs`, `src/storage_pool.rs`, `src/safety.rs` | [Storage planning](STORAGE_PLANNING.md); use disposable roots |
 | Thermal dispatch and subprocesses | `src/thermal.rs`, `src/process.rs`, `src/stream.rs` | [Thermal protection](THERMAL_PROTECTION.md); simulated and physical evidence differ |
 | PhotoPrism, WebDAV, discovery | `src/photoprism.rs`, `src/webdav.rs`, `src/dav_transport.rs`, `src/inventory.rs`, `src/library.rs` | [Development guide](DEVELOPMENT.md); read-only requests only |
 | Build, signing, Finder launch | `scripts/build-prod.sh`, `scripts/sign-release.sh`, `native/Info.plist` | [Development guide](DEVELOPMENT.md), [handoff](../CODEX_TEST_HANDOFF.md) |

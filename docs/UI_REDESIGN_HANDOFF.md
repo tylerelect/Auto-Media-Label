@@ -1,5 +1,7 @@
 # Media Label — UI redesign and implementation handoff
 
+**Current desktop layout:** [UI guide](UI_GUIDE.md). The starting-state defects and implementation priorities below are historical specifications. The checkpoint and traceability matrix record implementation and outstanding physical acceptance.
+
 Current handoff: 2026-12-19. Implementation evidence and remaining acceptance are in the [development checkpoint](DEVELOPMENT_CHECKPOINT.md#redesign-implementation--2026-12-19). Read [AGENTS.md](../AGENTS.md), [rust-clean-ui](rust-clean-ui.md), [development checkpoint](DEVELOPMENT_CHECKPOINT.md), [requirements traceability](REQUIREMENTS_TRACEABILITY.md), and [feature checklist](FEATURE_CHECKLIST.md) before editing.
 
 Work directly in the existing checkout. Preserve working settings, stages, immutable artifact formats, prior results, and the user's changes. PhotoPrism and all original source media remain strictly read-only. Do not start full-library inference, download models, upload media, overwrite existing outputs, or intentionally interrupt real storage. Keep all six Whisper settings categories and explanations. Reuse existing infrastructure and keep the smallest complete change.

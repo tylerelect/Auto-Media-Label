@@ -26,6 +26,7 @@ mod stage_plan;
 mod still_ocr;
 mod storage_observation;
 mod storage_plan;
+mod storage_pool;
 mod stream;
 mod subtitles;
 mod thermal;
@@ -60,6 +61,7 @@ struct Check {
 #[derive(Clone)]
 struct Row {
     media: Media,
+    output_root: PathBuf,
     compatible: [bool; 5],
     stage_paths: [Option<PathBuf>; 5],
     observed_stage_bytes: [Option<u64>; 5],
@@ -163,6 +165,7 @@ enum Msg {
         free: u64,
     },
     StorageBound(safety::OutputIdentity),
+    PoolCapacity(Vec<(String, Result<u64, String>)>),
     StorageProbe(String, String, storage_plan::Probe),
     Library(Vec<Row>),
     MediaRow(Box<Row>),
@@ -190,6 +193,7 @@ enum Msg {
         detail: String,
     },
     BatchFinished(String),
+    RetryState(Result<usize, String>),
     Done(bool),
 }
 enum ReviewAction {
@@ -246,6 +250,36 @@ enum Job {
 fn status(tx: &mpsc::Sender<Msg>, s: impl Into<String>) {
     let _ = tx.send(Msg::Status(s.into()));
 }
+
+fn report_retry_state(c: &Config, tx: &mpsc::Sender<Msg>) {
+    let result = (|| -> Result<usize> {
+        let (volumes, _) = storage_pool::connected(c);
+        let source = safety::hash_bytes(&serde_json::to_vec(&(&c.source, &c.username))?);
+        let media = index::load_pool_scan(volumes.iter().map(|v| v.root.as_path()), &source)?;
+        let (_, batch) = queue::resume_pool(&volumes, c, &media)?;
+        Ok(batch.items().len())
+    })();
+    let _ = tx.send(Msg::RetryState(
+        result.map_err(|error| format!("{error:#}")),
+    ));
+}
+fn report_pool(
+    tx: &mpsc::Sender<Msg>,
+    volumes: &[storage_pool::Volume],
+    unavailable: &[(String, String)],
+) {
+    let statuses = volumes
+        .iter()
+        .map(|v| (v.config.output.clone(), Ok(v.free)))
+        .chain(
+            unavailable
+                .iter()
+                .map(|(path, error)| (path.clone(), Err(error.clone()))),
+        )
+        .collect();
+    let _ = tx.send(Msg::PoolCapacity(statuses));
+}
+
 fn check(tx: &mpsc::Sender<Msg>, label: &str, result: Result<String>) -> bool {
     let (ok, detail) = match result {
         Ok(s) => (true, s),
@@ -320,7 +354,7 @@ fn whisper_preset(c: &mut Config, name: &str, save: bool) -> Result<()> {
 
 fn rows(
     c: &Config,
-    root: &Path,
+    volumes: &[storage_pool::Volume],
     media: &[Media],
     cancel: &AtomicBool,
     tx: &mpsc::Sender<Msg>,
@@ -335,10 +369,50 @@ fn rows(
                 i as f32 / media.len().max(1) as f32,
             ));
         }
-        result.push(media_row(c, root, m, &profiles, cancel)?);
+        result.push(best_media_row(c, volumes, m, &profiles, cancel)?);
     }
     Ok(result)
 }
+fn best_media_row(
+    c: &Config,
+    volumes: &[storage_pool::Volume],
+    m: &Media,
+    profiles: &reuse_preview::Profiles,
+    cancel: &AtomicBool,
+) -> Result<Row> {
+    let mut best: Option<Row> = None;
+    for volume in volumes {
+        crate::root(&volume.config)?;
+        let candidate = media_row(c, &volume.root, m, profiles, cancel)?;
+        let score = |row: &Row| {
+            let saved = row.stage_paths.iter().flatten().count();
+            let newest = row
+                .stage_paths
+                .iter()
+                .flatten()
+                .filter_map(|path| {
+                    fs::metadata(path.join("manifest.json"))
+                        .ok()?
+                        .modified()
+                        .ok()
+                })
+                .max();
+            (
+                row.saved_stages().iter().filter(|&&value| value).count(),
+                saved,
+                newest,
+            )
+        };
+        if best
+            .as_ref()
+            .is_none_or(|previous| score(&candidate) > score(previous))
+        {
+            best = Some(candidate);
+        }
+    }
+    best.context("No connected output folder")
+}
+
 fn media_row(
     c: &Config,
     root: &Path,
@@ -380,6 +454,7 @@ fn media_row(
         let approved = decision.as_ref().filter(|r| r.approved);
         return Ok(Row {
             media: m.clone(),
+            output_root: root.to_owned(),
             compatible,
             observed_stage_bytes: [
                 None,
@@ -508,6 +583,7 @@ fn media_row(
     safety::check_cancel(cancel)?;
     Ok(Row {
         media: m.clone(),
+        output_root: root.to_owned(),
         compatible,
         observed_stage_bytes: [
             audio.as_ref(),
@@ -659,11 +735,27 @@ fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
         tx,
         "Output and free space",
         (move || {
-            let r = root(c)?;
-            let _lock = safety::lock_configured_root(&r, c)?;
+            let (volumes, unavailable) = storage_pool::connected(c);
+            report_pool(tx, &volumes, &unavailable);
+            for (path, error) in unavailable {
+                status(tx, format!("Storage unavailable: {path} · {error}"));
+            }
+            for volume in &volumes {
+                status(
+                    tx,
+                    format!(
+                        "Storage: {} · {} available",
+                        volume.root.display(),
+                        library::source_size(u128::from(volume.free))
+                    ),
+                );
+            }
+            let destination = storage_pool::control(c, &volumes)?;
+            let r = destination.root;
+            let _lock = safety::lock_configured_root(&r, &destination.config)?;
             let free = safety::free(&r, c.min_free_gib, 0)?;
             let _ = tx.send(Msg::StorageCapacity {
-                output: c.output.clone(),
+                output: destination.config.output.clone(),
                 free,
             });
             let d = safety::new_run(&r, "diagnostics", "write-probes")?;
@@ -871,10 +963,17 @@ fn worker(
         }
         c.thermal_policy.validate()?;
         c.validate_ocr_intervals()?;
-        let root = root(&c)?;
+        let (volumes, unavailable) = storage_pool::connected(&c);
+        report_pool(&tx, &volumes, &unavailable);
+        for (path, error) in unavailable {
+            status(&tx, format!("Storage unavailable: {path} · {error}"));
+        }
+        ensure!(!volumes.is_empty(), "No verified output folders connected");
         let source_id = safety::hash_bytes(&serde_json::to_vec(&(&c.source, &c.username))?);
+        let load_scan =
+            || index::load_pool_scan(volumes.iter().map(|v| v.root.as_path()), &source_id);
         if matches!(job, Job::EstimateStorage) {
-            let media = index::load_scan(&root, &source_id)?;
+            let media = load_scan()?;
             let dav = Dav::connect(&c, &cancel)?;
             let (measured, total) = storage_plan::probe_selected(
                 &c,
@@ -898,14 +997,6 @@ fn worker(
             );
             return Ok(());
         }
-        let pinned_root = safety::pinned_directory(&root)?;
-        let _lock = safety::lock_configured_root(&root, &c)?;
-        safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
-        let free = safety::free(&root, 0, 0)?;
-        let _ = tx.send(Msg::StorageCapacity {
-            output: c.output.clone(),
-            free,
-        });
         let mut old = if matches!(job, Job::RecoverScan) {
             status(
                 &tx,
@@ -913,8 +1004,33 @@ fn worker(
             );
             vec![]
         } else {
-            index::load_scan(&root, &source_id)?
+            load_scan()?
         };
+        if matches!(job, Job::Load) {
+            if !c.discover_still_images {
+                old.retain(|m| !m.is_still());
+            }
+            let _ = tx.send(Msg::Library(rows(&c, &volumes, &old, &cancel, &tx)?));
+            return Ok(());
+        }
+        let mut resumed = None;
+        let control_volume = if matches!(job, Job::Resume) {
+            let (volume, batch) = queue::resume_pool(&volumes, &c, &old)?;
+            resumed = Some(batch);
+            volume
+        } else {
+            storage_pool::control(&c, &volumes)?
+        };
+        let root = control_volume.root.clone();
+        let control_config = &control_volume.config;
+        let pinned_root = safety::pinned_directory(&root)?;
+        let _lock = safety::lock_configured_root(&root, control_config)?;
+        safety::verify_root(&root, &pinned_root, control_config.output_require_smb)?;
+        let free = safety::free(&root, 0, 0)?;
+        let _ = tx.send(Msg::StorageCapacity {
+            output: control_config.output.clone(),
+            free,
+        });
         if !c.discover_still_images {
             old.retain(|m| !m.is_still());
         }
@@ -922,10 +1038,6 @@ fn worker(
             &tx,
             format!("Retained job history: {:?}", journal::report(&root)?),
         );
-        if matches!(job, Job::Load) {
-            let _ = tx.send(Msg::Library(rows(&c, &root, &old, &cancel, &tx)?));
-            return Ok(());
-        }
         let _ = tx.send(Msg::Progress("Connecting to WebDAV".into(), 0.));
         let dav = Dav::connect(&c, &cancel)?;
         dav.probe(&cancel)?;
@@ -941,7 +1053,7 @@ fn worker(
             let _ = tx.send(Msg::Progress(format!("Indexing {} media", fresh.len()), 0.));
             let (n, m, u, r) = index::changes(&old, &fresh)?;
             safety::check_cancel(&cancel)?;
-            safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
+            safety::verify_root(&root, &pinned_root, control_config.output_require_smb)?;
             index::save_scan(&root, &source_id, &fresh)?;
             status(
                 &tx,
@@ -951,11 +1063,20 @@ fn worker(
                     format!("Scan: {n} new, {m} changed/unverified, {u} unchanged, {r} externally removed (outputs retained)")
                 },
             );
-            let _ = tx.send(Msg::Library(rows(&c, &root, &fresh, &cancel, &tx)?));
+            let _ = tx.send(Msg::Library(rows(&c, &volumes, &fresh, &cancel, &tx)?));
             fresh
         } else {
             old
         };
+        if !c.overflow_outputs.is_empty()
+            && !media.is_empty()
+            && !matches!(job, Job::Scan | Job::RefreshScan | Job::RecoverScan)
+        {
+            let local = index::load_scan(&root, &source_id)?;
+            if index::changes(&local, &media)? != (0, 0, media.len(), 0) {
+                index::save_scan(&root, &source_id, &media)?;
+            }
+        }
         if matches!(job, Job::SyncPreview) {
             ensure!(
                 selected.len() == 1,
@@ -966,12 +1087,33 @@ fn worker(
                 .find(|m| selected.contains(&m.key))
                 .context("Media selection missing")?;
             ensure!(!m.is_still(), "Tag export preview is currently video-only");
-            let p = photoprism::preview(&c, &root, &dav, m, &cancel, |n| {
-                let _ = tx.send(Msg::Progress(
-                    format!("{} · Verifying remote identity", m.relative),
-                    n,
-                ));
-            })?;
+            let selected_root = best_media_row(
+                &c,
+                &volumes,
+                m,
+                &reuse_preview::Profiles::default(),
+                &cancel,
+            )?
+            .output_root;
+            let destination = volumes
+                .iter()
+                .find(|v| v.root == selected_root)
+                .context("Media output folder unavailable")?;
+            let _selected_lock = if selected_root != root {
+                Some(safety::lock_configured_root(
+                    &selected_root,
+                    &destination.config,
+                )?)
+            } else {
+                None
+            };
+            let p =
+                photoprism::preview(&destination.config, &selected_root, &dav, m, &cancel, |n| {
+                    let _ = tx.send(Msg::Progress(
+                        format!("{} · Verifying remote identity", m.relative),
+                        n,
+                    ));
+                })?;
             let preview = safety::read_json(&p)?;
             let _ = tx.send(Msg::SyncPreview(Box::new(preview)));
             status(&tx, format!("Read-only API preview saved: {}", p.display()));
@@ -984,9 +1126,35 @@ fn worker(
                 .find(|m| selected.contains(&m.key))
                 .context("Selection is stale; rescan and select again")?;
             ensure!(!m.is_still(), "Selected-frame benchmark requires video");
-            let path = vision::benchmark(&c, &root, m, &cancel, |n, label| {
-                let _ = tx.send(Msg::Progress(label.into(), n));
-            })?;
+            let selected_root = best_media_row(
+                &c,
+                &volumes,
+                m,
+                &reuse_preview::Profiles::default(),
+                &cancel,
+            )?
+            .output_root;
+            let destination = volumes
+                .iter()
+                .find(|v| v.root == selected_root)
+                .context("Media output folder unavailable")?;
+            let _selected_lock = if selected_root != root {
+                Some(safety::lock_configured_root(
+                    &selected_root,
+                    &destination.config,
+                )?)
+            } else {
+                None
+            };
+            let path = vision::benchmark(
+                &destination.config,
+                &selected_root,
+                m,
+                &cancel,
+                |n, label| {
+                    let _ = tx.send(Msg::Progress(label.into(), n));
+                },
+            )?;
             status(&tx, format!("Vision benchmark saved: {}", path.display()));
             return Ok(());
         }
@@ -1001,17 +1169,38 @@ fn worker(
                 .context("Benchmark selection no longer present")?;
             dav.verify(m, &cancel)?;
             ensure!(!m.is_still(), "Speech benchmark requires video");
-            let p = pipeline::benchmark(&c, &root, m, &cancel, |n, desc| {
-                let _ = tx.send(Msg::Progress(format!("{} · {desc}", m.relative), n));
-            })?;
+            let selected_root = best_media_row(
+                &c,
+                &volumes,
+                m,
+                &reuse_preview::Profiles::default(),
+                &cancel,
+            )?
+            .output_root;
+            let destination = volumes
+                .iter()
+                .find(|v| v.root == selected_root)
+                .context("Media output folder unavailable")?;
+            let _selected_lock = if selected_root != root {
+                Some(safety::lock_configured_root(
+                    &selected_root,
+                    &destination.config,
+                )?)
+            } else {
+                None
+            };
+            let p = pipeline::benchmark(
+                &destination.config,
+                &selected_root,
+                m,
+                &cancel,
+                |n, desc| {
+                    let _ = tx.send(Msg::Progress(format!("{} · {desc}", m.relative), n));
+                },
+            )?;
             status(&tx, format!("Benchmark saved: {}", p.display()));
             return Ok(());
         }
-        let resumed = if matches!(job, Job::Resume) {
-            Some(queue::Batch::resume(&root, &c, &media)?)
-        } else {
-            None
-        };
         let stages = match job {
             Job::Scan => {
                 let requested = stage_plan::automatic(&c);
@@ -1102,10 +1291,10 @@ fn worker(
         if stages.is_empty() {
             return Ok(());
         }
-        safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
+        safety::verify_root(&root, &pinned_root, control_config.output_require_smb)?;
         let free = safety::free(&root, c.min_free_gib, 0)?;
         let _ = tx.send(Msg::StorageCapacity {
-            output: c.output.clone(),
+            output: control_config.output.clone(),
             free,
         });
         if c.max_job_mib > 0 {
@@ -1138,6 +1327,9 @@ fn worker(
             }
         };
         let force = queue.force();
+        if !c.overflow_outputs.is_empty() && c.max_job_mib > 0 {
+            status(&tx, "A bounded job uses one output volume so its cumulative write allowance stays enforced.");
+        }
         let total = queue.items().len();
         // UI metadata is only a candidate. Bind it to the exact source revision;
         // never invent a duration for an unseen item or reuse a stale snapshot.
@@ -1210,7 +1402,9 @@ fn worker(
         let finished = AtomicUsize::new(0);
         let process_video = |i: usize,
                              m: &Media,
-                             mut prepared: Option<(pipeline::Saved, journal::Attempt)>|
+                             mut prepared: Option<(pipeline::Saved, journal::Attempt)>,
+                             excluded: &HashSet<PathBuf>,
+                             used_root: &mut Option<PathBuf>|
          -> Result<bool> {
             let item_stages: Vec<_> = stages
                 .iter()
@@ -1222,11 +1416,93 @@ fn worker(
                 "No applicable stage for queued media"
             );
             let stages = &item_stages;
+            let control_root = &root;
+            // One media item uses a single pinned output root for its entire stage chain.
+            // A pool is dispatched serially so concurrent files cannot claim the same headroom.
+            let (dest, spill_lock, prior) = if c.overflow_outputs.is_empty() || c.max_job_mib > 0 {
+                (control_volume.clone(), None, None)
+            } else {
+                let (mut candidates, unavailable) = storage_pool::connected(&c);
+                report_pool(&tx, &candidates, &unavailable);
+                let prior = best_media_row(
+                    &c,
+                    &candidates,
+                    m,
+                    &reuse_preview::Profiles::default(),
+                    &cancel,
+                )?;
+                candidates.sort_by_key(|v| v.root != prior.output_root);
+                let mut chosen = None;
+                for candidate in &candidates {
+                    if excluded.contains(&candidate.root) {
+                        continue;
+                    }
+                    if !storage_pool::can_fit(
+                        &c,
+                        candidate,
+                        m,
+                        stages,
+                        Some(&prior),
+                        force,
+                        control_root,
+                        &cancel,
+                    )? {
+                        continue;
+                    }
+                    let lease = if candidate.root == *control_root {
+                        None
+                    } else {
+                        match safety::lock_configured_root(&candidate.root, &candidate.config) {
+                            Ok(lease) => Some(lease),
+                            Err(error) => {
+                                status(
+                                    &tx,
+                                    format!(
+                                        "Storage skipped: {} · {error:#}",
+                                        candidate.root.display()
+                                    ),
+                                );
+                                continue;
+                            }
+                        }
+                    };
+                    chosen = Some((candidate.clone(), lease));
+                    break;
+                }
+                let (destination, lease) = chosen.context("No connected output folder fits this media above the reserve; connect another registered drive and resume")?;
+                let prior_volume = candidates
+                    .iter()
+                    .find(|v| v.root == prior.output_root)
+                    .cloned();
+                let carry = prior_volume
+                    .filter(|v| v.root != destination.root)
+                    .map(|v| (v, prior));
+                (destination, lease, carry)
+            };
+            let root = dest.root.clone();
+            *used_root = Some(root.clone());
+            let pinned_root = safety::pinned_directory(&root)?;
+            let file_config = &dest.config;
+            safety::verify_root(&root, &pinned_root, file_config.output_require_smb)?;
+            if let Some((source, previous)) = prior {
+                // A full forced run creates a fresh lineage. Otherwise carry its validated
+                // prerequisites and existing outputs so that partial work stays usable.
+                let full = RUNNABLE_STAGES
+                    .iter()
+                    .all(|(stage, _)| !stage.applies_to(m.kind) || stages.contains(stage));
+                if !force || !full {
+                    storage_pool::carry_forward(&source, &dest, &previous, &cancel)?;
+                }
+            }
+            if !c.overflow_outputs.is_empty() {
+                status(&tx, format!("{} · output {}", m.relative, root.display()));
+            }
+            let _spill_lock = spill_lock;
             safety::check_output_path(&root, None)?;
             let video_start = Instant::now();
             let mut retry_required = false;
             safety::check_cancel(&cancel)?;
-            safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
+            safety::verify_root(&root, &pinned_root, file_config.output_require_smb)?;
             let can_continue_without_audio = stages.contains(&Stage::Ocr)
                 || stages.contains(&Stage::Vision)
                 || (stages.contains(&Stage::Classification)
@@ -1248,7 +1524,7 @@ fn worker(
                     ),
                 );
                 if !can_continue_without_audio {
-                    safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
+                    safety::verify_root(&root, &pinned_root, file_config.output_require_smb)?;
                     queue.finish(m)?;
                     return Ok(false);
                 }
@@ -1256,7 +1532,7 @@ fn worker(
             }
             for (phase, s) in stages.iter().enumerate() {
                 safety::check_cancel(&cancel)?;
-                safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
+                safety::verify_root(&root, &pinned_root, file_config.output_require_smb)?;
                 if no_audio_for_file && matches!(s, Stage::Audio | Stage::Transcript) {
                     continue;
                 }
@@ -1310,14 +1586,14 @@ fn worker(
                     thermal::dispatch(&c.native_helper, &c.thermal_policy, &cancel, false, || {
                         progress(0., "Paused: thermal pressure or monitor unavailable");
                     })?;
-                    safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
+                    safety::verify_root(&root, &pinned_root, file_config.output_require_smb)?;
                     safety::free(&root, c.min_free_gib, 0)?;
                 }
                 let run_stage = || {
                     retry_transient(&cancel, || {
                         dav.verify(m, &cancel).and_then(|_| match s {
                             Stage::Audio => pipeline::audio(
-                                &c,
+                                file_config,
                                 &root,
                                 &dav,
                                 m,
@@ -1333,23 +1609,41 @@ fn worker(
                                     )
                                 },
                             ),
-                            Stage::Transcript => {
-                                pipeline::transcript(&c, &root, m, force, &cancel, progress)
-                            }
+                            Stage::Transcript => pipeline::transcript(
+                                file_config,
+                                &root,
+                                m,
+                                force,
+                                &cancel,
+                                progress,
+                            ),
                             Stage::Vision => {
-                                let saved =
-                                    vision::analyze(&c, &root, &dav, m, &cancel, force, progress)?;
+                                let saved = vision::analyze(
+                                    file_config,
+                                    &root,
+                                    &dav,
+                                    m,
+                                    &cancel,
+                                    force,
+                                    progress,
+                                )?;
                                 report_vision_fallback(&tx, m, &saved);
                                 Ok(saved)
                             }
                             Stage::Ocr => {
-                                ocr::analyze(&c, &root, &dav, m, &cancel, force, progress)
+                                ocr::analyze(file_config, &root, &dav, m, &cancel, force, progress)
                             }
                             Stage::Classification if m.is_still() => pipeline::classify_still(
-                                &c, &root, &dav, m, force, &cancel, progress,
+                                file_config,
+                                &root,
+                                &dav,
+                                m,
+                                force,
+                                &cancel,
+                                progress,
                             ),
                             Stage::Classification => {
-                                pipeline::classify(&c, &root, m, force, &cancel, progress)
+                                pipeline::classify(file_config, &root, m, force, &cancel, progress)
                             }
                         })
                     })
@@ -1370,7 +1664,11 @@ fn worker(
                                     || {},
                                 )?;
                             }
-                            safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
+                            safety::verify_root(
+                                &root,
+                                &pinned_root,
+                                file_config.output_require_smb,
+                            )?;
                             safety::free(&root, c.min_free_gib, 0)?;
                             run_stage()
                         }
@@ -1381,6 +1679,11 @@ fn worker(
                     Ok(a) => (true, format!("Validated {}", a.path.display())),
                     Err(e) => (false, format!("{e:#}")),
                 };
+                if !success && storage_pool::space_error(&detail) {
+                    // A low-space lease may reject even journal writes. Retain its
+                    // interrupted attempt and let the dispatcher choose another root.
+                    anyhow::bail!("{detail}");
+                }
                 let no_audio = !success && detail.contains("NO_AUDIO_STREAM");
                 let state = if success {
                     "validated"
@@ -1391,7 +1694,7 @@ fn worker(
                 } else {
                     "failed"
                 };
-                safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
+                safety::verify_root(&root, &pinned_root, file_config.output_require_smb)?;
                 attempt.finish_observed(state, &detail, &storage_totals)?;
                 if !success {
                     let _ = tx.send(Msg::FileOutcome {
@@ -1435,7 +1738,7 @@ fn worker(
                 progress(1., "Validated");
             }
             safety::check_cancel(&cancel)?;
-            safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
+            safety::verify_root(&root, &pinned_root, file_config.output_require_smb)?;
             if !retry_required {
                 queue.finish(m)?;
             }
@@ -1453,14 +1756,47 @@ fn worker(
         };
         let next = AtomicUsize::new(0);
         let errors = AtomicUsize::new(0);
-        let workers = if stages == [Stage::Audio] {
+        let workers = if stages == [Stage::Audio] && c.overflow_outputs.is_empty() {
             c.audio_workers
         } else {
             1
         };
         let run =
             |i: usize, media: &Media, prepared: Option<(pipeline::Saved, journal::Attempt)>| {
-                match process_video(i, media, prepared) {
+                let mut prepared = prepared;
+                let mut excluded = HashSet::new();
+                let result = loop {
+                    let mut used = None;
+                    let outcome = process_video(i, media, prepared.take(), &excluded, &mut used);
+                    if let Err(error) = &outcome {
+                        let detail = format!("{error:#}");
+                        if !c.overflow_outputs.is_empty()
+                            && c.max_job_mib == 0
+                            && !cancel.load(Ordering::Relaxed)
+                            && !_lock.faulted()
+                            && storage_pool::space_error(&detail)
+                        {
+                            if let Some(root) = used {
+                                if excluded.insert(root.clone()) {
+                                    status(
+                                        &tx,
+                                        format!(
+                                        "{} · storage low on {}; trying another registered folder",
+                                        media.relative,
+                                        root.display()
+                                    ),
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                        if storage_pool::space_error(&detail) {
+                            pause.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    break outcome;
+                };
+                match result {
                     Ok(false) => {
                         let _ = tx.send(Msg::FileOutcome {
                             index: i,
@@ -1493,6 +1829,7 @@ fn worker(
                 ));
             };
         if stages == [Stage::Transcript]
+            && c.overflow_outputs.is_empty()
             && total > 1
             && pipeline::whisper_batch_supported(&c, &cancel)?
         {
@@ -1504,7 +1841,7 @@ fn worker(
                 if pause.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
+                safety::verify_root(&root, &pinned_root, control_config.output_require_smb)?;
                 let start = group * pipeline::WHISPER_BATCH_LIMIT;
                 let started = Instant::now();
                 let verified: Vec<_> = videos
@@ -1539,7 +1876,7 @@ fn worker(
                             });
                         },
                     );
-                    safety::verify_root(&root, &pinned_root, c.output_require_smb)?;
+                    safety::verify_root(&root, &pinned_root, control_config.output_require_smb)?;
                     match outcomes {
                         Ok(results) => {
                             for (((position, video), result), attempt) in
@@ -1609,7 +1946,7 @@ fn worker(
         let final_free = safety::free(&root, 0, 0).ok();
         if let Some(free) = final_free {
             let _ = tx.send(Msg::StorageCapacity {
-                output: c.output.clone(),
+                output: control_config.output.clone(),
                 free,
             });
         }
@@ -1645,7 +1982,9 @@ fn worker(
         ensure!(!_lock.faulted(), "Job stopped on output safety fault; inspect retained partial artifacts before resuming");
         let errors = errors.load(Ordering::Relaxed);
         if pause.load(Ordering::Relaxed) && finished.load(Ordering::Relaxed) < total {
-            status(&tx, "Batch paused. Resume batch to continue.");
+            let summary = "Batch paused · retry or resume to continue".to_owned();
+            status(&tx, &summary);
+            let _ = tx.send(Msg::BatchFinished(summary));
             return Ok(());
         }
         if total > 0 {
@@ -1666,13 +2005,23 @@ fn worker(
     if let Err(e) = &res {
         status(&tx, format!("FAILED: {e:#}"));
     }
+    if matches!(
+        job,
+        Job::Load | Job::Stages(_) | Job::Resume | Job::Scan | Job::RefreshScan | Job::RecoverScan
+    ) {
+        report_retry_state(&c, &tx);
+    }
     let _ = tx.send(Msg::Done(res.is_ok()));
 }
 #[derive(Clone, Copy)]
 enum FolderTarget {
     MountedSource,
     Output,
+    Overflow(bool),
+    RebindOverflow(usize),
 }
+
+type PickedFolder = (String, Option<storage_pool::Destination>);
 
 #[derive(Clone, Copy, Default)]
 struct RowSummary {
@@ -1756,9 +2105,14 @@ struct ForecastKey {
 struct App {
     config: Config,
     config_path: String,
+    config_save_status: String,
     storage_capacity: Option<(String, u64, Instant)>,
     save_path: String,
-    folder_picker: Option<(FolderTarget, mpsc::Receiver<Result<Option<String>, String>>)>,
+    folder_picker: Option<(
+        FolderTarget,
+        mpsc::Receiver<Result<Option<PickedFolder>, String>>,
+    )>,
+    pool_capacity: Vec<(String, Result<u64, String>)>,
     location_status: String,
     folder_scope: Option<String>,
     options_open: bool,
@@ -1788,6 +2142,7 @@ struct App {
     selected_summary: std::cell::RefCell<Option<(u64, usize, HashSet<String>, RowSummary)>>,
     forecast_view: std::cell::RefCell<Option<(ForecastKey, storage_plan::Forecast)>>,
     selected: HashSet<String>,
+    inspected_key: Option<String>,
     logs: Vec<String>,
     rx: Option<mpsc::Receiver<Msg>>,
     cancel: Arc<AtomicBool>,
@@ -1796,6 +2151,7 @@ struct App {
     stage_progress: Option<f32>,
     scan_count: Option<usize>,
     batch_summary: Option<String>,
+    retry_state: Option<Result<usize, String>>,
     file_progress: Vec<FileProgress>,
     activity_selection: Option<usize>,
     force: bool,
@@ -1879,6 +2235,7 @@ impl App {
         Self {
             config,
             config_path: p.clone(),
+            config_save_status: String::new(),
             storage_capacity: None,
             save_path: Path::new(&p)
                 .parent()
@@ -1887,6 +2244,7 @@ impl App {
                 .to_string_lossy()
                 .into_owned(),
             folder_picker: None,
+            pool_capacity: Vec::new(),
             location_status: String::new(),
             folder_scope: None,
             options_open: false,
@@ -1916,6 +2274,7 @@ impl App {
             selected_summary: std::cell::RefCell::new(None),
             forecast_view: std::cell::RefCell::new(None),
             selected: HashSet::new(),
+            inspected_key: None,
             logs: vec![log],
             rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -1924,6 +2283,7 @@ impl App {
             stage_progress: None,
             scan_count: None,
             batch_summary: None,
+            retry_state: None,
             file_progress: Vec::new(),
             activity_selection: None,
             force: false,
@@ -1973,10 +2333,35 @@ impl App {
                 "Choose the separate output folder",
                 self.config.output.clone(),
             ),
+            FolderTarget::Overflow(_) => (
+                "Choose a separate overflow output folder",
+                "/Volumes".into(),
+            ),
+            FolderTarget::RebindOverflow(index) => (
+                "Confirm the intended overflow folder",
+                self.config.overflow_outputs[index].output.clone(),
+            ),
         };
         let (tx, rx) = mpsc::channel();
+        let mut config = self.config.clone();
         thread::spawn(move || {
-            let result = pick_folder(prompt, &initial).map_err(|error| format!("{error:#}"));
+            let result = (|| -> Result<Option<PickedFolder>> {
+                let Some(folder) = pick_folder(prompt, &initial)? else {
+                    return Ok(None);
+                };
+                let smb = match target {
+                    FolderTarget::Overflow(smb) => Some(smb),
+                    FolderTarget::RebindOverflow(index) => {
+                        Some(config.overflow_outputs.remove(index).require_smb)
+                    }
+                    _ => None,
+                };
+                let destination = smb
+                    .map(|smb| storage_pool::register(&config, folder.clone(), smb))
+                    .transpose()?;
+                Ok(Some((folder, destination)))
+            })()
+            .map_err(|error| format!("{error:#}"));
             let _ = tx.send(result);
         });
         self.folder_picker = Some((target, rx));
@@ -1995,6 +2380,7 @@ impl App {
                     self.config.output_identity = None;
                 }
             }
+            FolderTarget::Overflow(_) | FolderTarget::RebindOverflow(_) => return,
         }
         self.invalidate_after_config_edit(old);
         self.location_status =
@@ -2016,7 +2402,20 @@ impl App {
         };
         self.folder_picker = None;
         match result {
-            Ok(Some(folder)) => self.apply_folder(target, folder),
+            Ok(Some((folder, Some(destination)))) => {
+                let old = serde_json::to_vec(&self.config).ok();
+                match target {
+                    FolderTarget::Overflow(_) => self.config.overflow_outputs.push(destination),
+                    FolderTarget::RebindOverflow(index) => {
+                        self.config.overflow_outputs[index] = destination
+                    }
+                    _ => return,
+                }
+                self.invalidate_after_config_edit(old);
+                self.location_status =
+                    format!("Registered {folder}. Run diagnostics and save configuration.");
+            }
+            Ok(Some((folder, None))) => self.apply_folder(target, folder),
             Ok(None) => (),
             Err(error) => self.location_status = error,
         }
@@ -2105,6 +2504,7 @@ impl App {
                     Ok(Msg::StorageCapacity { output, free }) => {
                         capacity = Some((output, free, Instant::now()));
                     }
+                    Ok(Msg::PoolCapacity(statuses)) => self.pool_capacity = statuses,
                     Ok(Msg::StorageProbe(key, revision, probe)) => {
                         if let Some(row) = self
                             .rows
@@ -2263,6 +2663,7 @@ impl App {
                         }
                     }
                     Ok(Msg::BatchFinished(summary)) => self.batch_summary = Some(summary),
+                    Ok(Msg::RetryState(state)) => self.retry_state = Some(state),
                     Ok(Msg::Done(ok)) => {
                         done = Some(ok);
                         break;
@@ -2287,6 +2688,12 @@ impl App {
         }
         if done.is_some() {
             self.rx = None;
+            if done == Some(false)
+                && matches!(self.active_job, Job::Stages(_) | Job::Resume)
+                && self.batch_summary.is_none()
+            {
+                self.batch_summary = Some("Batch stopped · see processing logs".into());
+            }
             if matches!(self.active_job, Job::Diagnose) {
                 let passed = |name: &str| self.checks.iter().any(|c| c.label == name && c.ok);
                 self.ready = passed("Platform")
@@ -3000,6 +3407,7 @@ impl App {
                     for label in [
                         "Select",
                         "File",
+                        "Details",
                         "Source folder",
                         "Processing",
                         "WAV",
@@ -3054,12 +3462,26 @@ impl App {
                             playback = Some(r.media.clone());
                         }
                         if response.clicked() {
+                            self.inspected_key = Some(r.media.key.clone());
                             if ui.input(|input| input.modifiers.command) {
                                 selected = !selected;
                             } else {
                                 self.selected.clear();
                                 selected = true;
                             }
+                        }
+                        if ui
+                            .push_id((&r.media.key, "info"), |ui| {
+                                ui.selectable_label(
+                                    self.inspected_key.as_ref() == Some(&r.media.key),
+                                    "Info",
+                                )
+                                .on_hover_text("File properties")
+                                .clicked()
+                            })
+                            .inner
+                        {
+                            self.inspected_key = Some(r.media.key.clone());
                         }
                         if changed || selected != self.selected.contains(&r.media.key) {
                             if selected {
@@ -3129,12 +3551,32 @@ impl App {
     }
 }
 impl App {
+    fn config_for_media(&self, media: &Media) -> Config {
+        let root = self
+            .rows
+            .iter()
+            .find(|row| row.media.key == media.key && row.media.revision == media.revision)
+            .map(|row| &row.output_root);
+        storage_pool::configurations(&self.config)
+            .into_iter()
+            .find(|config| {
+                root.is_some_and(|root| {
+                    config
+                        .output_identity
+                        .as_ref()
+                        .map(|identity| &identity.canonical_path == root)
+                        .unwrap_or_else(|| Path::new(&config.output) == root)
+                })
+            })
+            .unwrap_or_else(|| self.config.clone())
+    }
+
     fn start_playback(&mut self, media: Media, at: Option<(u64, bool)>, preview: bool) {
         if self.rx.is_some() || self.folder_picker.is_some() {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let config = self.config.clone();
+        let config = self.config_for_media(&media);
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         self.active_job = Job::Load;
@@ -3178,7 +3620,7 @@ impl App {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let config = self.config.clone();
+        let config = self.config_for_media(&media);
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         self.review_status.clear();
@@ -3672,6 +4114,9 @@ impl App {
                 if !self.examples_open && ribbon::refresh(ui, !busy, "Run diagnostics").clicked() {
                     self.start(Job::Diagnose);
                 }
+                if !self.examples_open {
+                    self.show_retry_action(ui, busy);
+                }
                 if ui
                     .add_enabled(job_busy, egui::Button::new("Cancel active job"))
                     .clicked()
@@ -3741,6 +4186,9 @@ impl App {
                     ui.selectable_value(&mut self.stage_page, 3, "Text & timeline");
                 });
         }
+        if !self.examples_open && !self.ocr_open && !self.options_open && self.stage_page == 0 {
+            self.show_inspector_panel(ctx, busy);
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 if self.examples_open {
@@ -3802,6 +4250,8 @@ impl App {
         if previous != serde_json::to_vec(&self.config).ok() {
             self.ready = false;
             self.storage_capacity = None;
+            self.pool_capacity.clear();
+            self.retry_state = None;
             self.stage_ready = [false; 5];
             self.checks.clear();
             self.rows.clear();
@@ -3875,6 +4325,24 @@ impl App {
             .filter(|(output, _, _)| output == &self.config.output)
             .map(|(_, free, at)| (*free, at.elapsed().as_secs()));
         storage_plan::show(ui, forecast, &self.config, capacity);
+        if !self.config.overflow_outputs.is_empty() {
+            ui.separator();
+            ui.strong("Output pool");
+            for (path, state) in &self.pool_capacity {
+                match state {
+                    Ok(free) => {
+                        ui.label(format!(
+                            "{path} · {} free",
+                            library::source_size(u128::from(*free))
+                        ));
+                    }
+                    Err(_) => {
+                        ui.label(format!("{path} · unavailable"));
+                    }
+                }
+            }
+            ui.small("Each file needs space on one volume. The sum of free space is not a fit guarantee.");
+        }
     }
 
     fn estimate_storage_button(&mut self, ui: &mut egui::Ui, busy: bool) {
@@ -3904,8 +4372,6 @@ impl App {
             ui.label("Still images require mounted input or explicit caching.");
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label("Filename");
-            ui.text_edit_singleline(&mut self.search.text);
             if ui.button("Reset OCR options").clicked() {
                 self.ocr_tag.clear();
                 self.ocr_and_tags = false;
@@ -4487,78 +4953,129 @@ impl App {
         ui.separator();
     }
 
-    fn show_selected_locations(&mut self, ui: &mut egui::Ui) {
-        if self.selected.len() != 1 {
-            return;
-        }
-        let Some(row) = self
-            .rows
-            .iter()
-            .find(|r| self.selected.contains(&r.media.key))
-        else {
-            return;
-        };
-        egui::CollapsingHeader::new("Selected file · locations and results")
-            .default_open(true)
-            .id_salt(&row.media.key)
-            .show(ui, |ui| {
-                ui.strong(&row.media.relative);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Original URL");
-                    if ui.button("Copy original URL").clicked() {
-                        ui.ctx().copy_text(row.media.url.clone());
+    fn show_inspector_panel(&mut self, ctx: &egui::Context, busy: bool) {
+        egui::SidePanel::right("media-properties")
+            .default_width(310.)
+            .width_range(240. ..=480.)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if let Some(key) = self.inspected_key.clone() {
+                        self.show_media_inspector(ui, &key, busy);
+                    } else {
+                        ui.heading("File properties");
+                        ui.weak("Select a title or click Info.");
                     }
                 });
-                ui.label(&row.media.url);
-                if !self.config.mounted_source.is_empty()
-                    && Path::new(&self.config.mounted_source).is_absolute()
-                {
-                    let path = Path::new(&self.config.mounted_source).join(&row.media.relative);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Mounted original");
-                        if ui.button("Reveal original in Finder").clicked() {
-                            if let Err(error) = reveal_original(&path) {
-                                self.location_status = format!("Reveal original: {error:#}");
-                            }
-                        }
-                        if ui.button("Copy original path").clicked() {
-                            ui.ctx().copy_text(path.to_string_lossy().into_owned());
-                        }
-                    });
-                    ui.label(path.to_string_lossy());
+            });
+    }
+
+    fn show_media_inspector(&mut self, ui: &mut egui::Ui, key: &str, busy: bool) {
+        ui.horizontal(|ui| {
+            ui.heading("File properties");
+            if ui
+                .button("Close")
+                .on_hover_text("Clear file properties")
+                .clicked()
+            {
+                self.inspected_key = None;
+            }
+        });
+        ui.separator();
+        let Some(row) = self.rows.iter().find(|r| r.media.key == key).cloned() else {
+            ui.label("File no longer listed");
+            return;
+        };
+        ui.strong(&row.media.relative);
+        if !row.output_root.as_os_str().is_empty() {
+            ui.label(format!("Output: {}", row.output_root.display()));
+        }
+        ui.label(format!("Processing: {}", row.processing().label()));
+        if let Some(bytes) = row.media.bytes {
+            ui.label(format!("Size: {}", library::source_size(u128::from(bytes))));
+        }
+        if let Some(seconds) = row.duration {
+            ui.label(format!("Duration: {seconds:.1} s"));
+        }
+        if let Some(category) = &row.category {
+            ui.label(format!("Category: {category}"));
+        }
+        if !row.tag_names.is_empty() {
+            ui.label(format!("Tags: {}", row.tag_names.join(", ")));
+        }
+        if !row.media.is_still() {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(!busy, egui::Button::new("Play")).clicked() {
+                    self.start_playback(row.media.clone(), None, false);
                 }
-                ui.strong("Saved outputs");
-                for (index, label) in [
-                    "WAV",
-                    "Transcript",
-                    "Selected frames",
-                    "OCR",
-                    "Classification",
-                ]
-                .into_iter()
-                .enumerate()
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Preview 10 s"))
+                    .clicked()
                 {
-                    ui.push_id(index, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(label);
-                            ui.strong(row.stage_status(index));
-                            if let Some(path) = &row.stage_paths[index] {
-                                if ui.button(format!("Open {label} folder")).clicked() {
-                                    if let Err(error) = open_output(path) {
-                                        self.location_status = format!("Open output: {error:#}");
-                                    }
-                                }
-                                if ui.button(format!("Copy {label} path")).clicked() {
-                                    ui.ctx().copy_text(path.to_string_lossy().into_owned());
-                                }
-                            }
-                        });
-                        if let Some(path) = &row.stage_paths[index] {
-                            ui.label(path.to_string_lossy());
-                        }
-                    });
+                    self.start_playback(row.media.clone(), None, true);
                 }
             });
+        }
+        ui.separator();
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Original URL");
+                if ui.button("Copy original URL").clicked() {
+                    ui.ctx().copy_text(row.media.url.clone());
+                }
+            });
+            ui.label(&row.media.url);
+            if !self.config.mounted_source.is_empty()
+                && Path::new(&self.config.mounted_source).is_absolute()
+            {
+                let path = Path::new(&self.config.mounted_source).join(&row.media.relative);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Mounted original");
+                    if ui.button("Reveal original in Finder").clicked() {
+                        if let Err(error) = reveal_original(&path) {
+                            self.location_status = format!("Reveal original: {error:#}");
+                        }
+                    }
+                    if ui.button("Copy original path").clicked() {
+                        ui.ctx().copy_text(path.to_string_lossy().into_owned());
+                    }
+                });
+                ui.label(path.to_string_lossy());
+            }
+            ui.strong("Saved outputs");
+            for (index, label) in [
+                "WAV",
+                "Transcript",
+                "Selected frames",
+                "OCR",
+                "Classification",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ui.push_id(index, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(label);
+                        ui.strong(row.stage_status(index));
+                        if let Some(path) = &row.stage_paths[index] {
+                            if ui.button(format!("Open {label} folder")).clicked() {
+                                if let Err(error) = open_output(path) {
+                                    self.location_status = format!("Open output: {error:#}");
+                                }
+                            }
+                            if ui.button(format!("Copy {label} path")).clicked() {
+                                ui.ctx().copy_text(path.to_string_lossy().into_owned());
+                            }
+                        }
+                    });
+                    if let Some(path) = &row.stage_paths[index] {
+                        ui.label(path.to_string_lossy());
+                    }
+                });
+            }
+        }
+        if !self.location_status.is_empty() {
+            ui.label(&self.location_status);
+        }
     }
 
     fn show_library(&mut self, ui: &mut egui::Ui, busy: bool) {
@@ -4582,7 +5099,6 @@ impl App {
                     Job::Scan,
                 ),
                 ("Recover scan", Job::RecoverScan),
-                ("Resume batch", Job::Resume),
                 ("Benchmark Whisper", Job::Benchmark),
                 ("Benchmark vision", Job::VisionBenchmark),
             ] {
@@ -4627,31 +5143,6 @@ impl App {
         if ui.button("Search video text / speech").clicked() {
             self.stage_page = 3;
         }
-        let selected_video = (self.selected.len() == 1)
-            .then(|| {
-                self.rows
-                    .iter()
-                    .find(|r| self.selected.contains(&r.media.key) && !r.media.is_still())
-                    .map(|r| r.media.clone())
-            })
-            .flatten();
-        if let Some(media) = selected_video {
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Play selected"))
-                    .clicked()
-                {
-                    self.start_playback(media.clone(), None, false);
-                }
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Preview 10 s"))
-                    .clicked()
-                {
-                    self.start_playback(media, None, true);
-                }
-            });
-        }
-        self.show_selected_locations(ui);
         self.show_library_page(ui, busy);
     }
 
@@ -4694,6 +5185,54 @@ impl App {
             self.config.sound,
         );
         self.show_storage_forecast(ui, &plan, self.force, true);
+    }
+
+    fn show_retry_action(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let remaining = self
+            .retry_state
+            .as_ref()
+            .and_then(|state| state.as_ref().ok())
+            .copied();
+        let enabled = !busy && self.ready && remaining.is_some_and(|count| count > 0);
+        let label = match remaining {
+            Some(count) if count > 0 => format!("Retry / resume batch ({count})"),
+            _ => "Retry / resume batch".into(),
+        };
+        let reason = if busy {
+            "Wait for the active job to finish.".into()
+        } else if !self.ready {
+            "Run diagnostics after reconnecting storage or changing settings.".into()
+        } else {
+            match &self.retry_state {
+                Some(Err(error)) => error.clone(),
+                _ => "No unfinished batch is available. Run diagnostics to refresh saved batches."
+                    .into(),
+            }
+        };
+        if ui.add_enabled(
+            enabled,
+            egui::Button::new(egui::RichText::new(label).strong())
+                .fill(if enabled {
+                    ui.visuals().selection.bg_fill
+                } else {
+                    ui.visuals().widgets.inactive.bg_fill
+                })
+                .min_size(egui::vec2(160., 32.)),
+        )
+        .on_hover_text("Retry failed and unfinished media from the saved batch, with its original stages and settings.")
+        .on_disabled_hover_text(reason)
+        .clicked() {
+            self.start(Job::Resume);
+        }
+        if !busy && !self.ready && self.batch_summary.is_some() {
+            ui.label("Reconnect storage and run diagnostics to retry.");
+        } else if !busy && self.ready {
+            if let Some(Err(error)) = &self.retry_state {
+                ui.collapsing("Saved batches unavailable", |ui| {
+                    ui.add(egui::Label::new(error).selectable(true));
+                });
+            }
+        }
     }
 
     fn show_activity(&mut self, ui: &mut egui::Ui) {
@@ -4775,6 +5314,38 @@ impl App {
                             ui.label(format!("Last available space: {} ({} s ago)", library::source_size(u128::from(*free)), at.elapsed().as_secs()));
                         }
                     }
+                    ui.separator();
+                    ui.heading("Overflow output folders");
+                    ui.label("Use registered folders in order when a media item cannot fit above the reserve. Connect network shares in Finder before adding them.");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Add drive folder…").clicked() { pick = Some(FolderTarget::Overflow(false)); }
+                        if ui.button("Add SMB folder…").clicked() { pick = Some(FolderTarget::Overflow(true)); }
+                    });
+                    let mut move_entry = None;
+                    let mut remove_entry = None;
+                    let count = self.config.overflow_outputs.len();
+                    for (i, entry) in self.config.overflow_outputs.iter().enumerate() {
+                        ui.push_id(("overflow", i), |ui| {
+                            ui.label(format!("{} · {}", i + 1, entry.output));
+                            if let Some((_, status)) = self.pool_capacity.iter().find(|(path, _)| path == &entry.output) {
+                                match status {
+                                    Ok(free) => { ui.label(format!("Available: {}", library::source_size(u128::from(*free)))); }
+                                    Err(error) => { ui.label(format!("Unavailable: {error}")); }
+                                }
+                            } else { ui.weak("Run diagnostics for available space"); }
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Rebind…").clicked() { pick = Some(FolderTarget::RebindOverflow(i)); }
+                                if ui.add_enabled(i > 0, egui::Button::new("Move up")).clicked() { move_entry = Some((i, i - 1)); }
+                                if ui.add_enabled(i + 1 < count, egui::Button::new("Move down")).clicked() { move_entry = Some((i, i + 1)); }
+                                if ui.button("Remove from pool").on_hover_text("Files remain on the drive; add the folder again to access them.").clicked() { remove_entry = Some(i); }
+                            });
+                        });
+                    }
+                    if let Some((a, b)) = move_entry { self.config.overflow_outputs.swap(a, b); }
+                    if let Some(i) = remove_entry { self.config.overflow_outputs.remove(i); }
+                    if count > 0 && self.config.max_job_mib > 0 {
+                        ui.label("A configured maximum job allowance limits each batch to one volume.");
+                    }
                 },
                 5 => vision_settings_ui(ui, &mut self.config),
                 6 => ocr_fields(ui, &mut self.config),
@@ -4807,10 +5378,14 @@ impl App {
                     .and_then(|text| {
                         safety::write_new(Path::new(&self.save_path), text.as_bytes())
                     });
-                self.logs.push(match result {
-                    Ok(()) => format!("Saved {}", self.save_path),
+                self.config_save_status = match result {
+                    Ok(()) => format!("Saved {}. Launch with this file to use it.", self.save_path),
                     Err(error) => format!("Save failed: {error:#}"),
-                });
+                };
+                self.logs.push(self.config_save_status.clone());
+            }
+            if !self.config_save_status.is_empty() {
+                ui.add(egui::Label::new(&self.config_save_status).selectable(true));
             }
         });
 
@@ -4987,7 +5562,7 @@ fn storage_fields(ui: &mut egui::Ui, c: &mut Config) -> bool {
     if c.output_require_smb {
         ui.label("Connect the SMB share in Finder; enter its existing folder under /Volumes. Disconnected shares block jobs.");
     }
-    ui.label("All exports, caches, logs and indexes use this root. Create the chosen folder before running Diagnostics.");
+    ui.label("Primary output folder. Create the chosen folder before running Diagnostics.");
     number(
         ui,
         "Minimum free GiB",
@@ -5363,6 +5938,7 @@ mod ui_tests {
         let mut app = App::empty(config, "config.toml".into(), "Fixture".into());
         app.folder_scope = Some("Camera Roll/2025".into());
         let row = Row {
+            output_root: PathBuf::new(),
             media: Media {
                 kind: webdav::MediaKind::Video,
                 url: "https://example.invalid/originals/Camera%20Roll/2025/clip.mp4".into(),
@@ -5417,6 +5993,7 @@ mod ui_tests {
             ..Default::default()
         };
         let render = |ctx: &egui::Context, app: &mut App| {
+            app.show_inspector_panel(ctx, false);
             egui::CentralPanel::default().show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| app.show_library(ui, false));
             });
@@ -5461,6 +6038,7 @@ mod ui_tests {
             |ctx| render(ctx, &mut app),
         );
         assert_eq!(app.selected, HashSet::from(["fixture".to_owned()]));
+        assert_eq!(app.inspected_key.as_deref(), Some("fixture"));
         let frame = ctx.run(input(), |ctx| render(ctx, &mut app));
         let tree = frame.platform_output.accesskit_update.unwrap();
         for label in [
@@ -5476,11 +6054,57 @@ mod ui_tests {
                 "Missing {label}"
             );
         }
+        app.selected.clear();
+        app.inspected_key = None;
+        let frame = ctx.run(input(), |ctx| render(ctx, &mut app));
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        let id = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Info") && node.supports_action(Action::Click))
+            .unwrap()
+            .0;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target: id,
+                    data: None,
+                })],
+                ..input()
+            },
+            |ctx| render(ctx, &mut app),
+        );
+        assert_eq!(app.inspected_key.as_deref(), Some("fixture"));
+        assert!(app.selected.is_empty());
+        app.selected.insert("other".into());
+        let frame = ctx.run(input(), |ctx| render(ctx, &mut app));
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        let close = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Close") && node.supports_action(Action::Click))
+            .expect("Inspector close must be accessible")
+            .0;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target: close,
+                    data: None,
+                })],
+                ..input()
+            },
+            |ctx| render(ctx, &mut app),
+        );
+        assert!(app.inspected_key.is_none());
+        assert_eq!(app.selected, HashSet::from(["other".to_owned()]));
     }
 
     fn synthetic_library_row(i: usize) -> Row {
         let key = format!("synthetic-{i}");
         Row {
+            output_root: PathBuf::new(),
             media: Media {
                 kind: webdav::MediaKind::Video,
                 url: format!("http://127.0.0.1/{key}.mp4"),
@@ -5674,6 +6298,7 @@ mod ui_tests {
                 reliable: false,
             };
             app.rows.push(Row {
+                output_root: PathBuf::new(),
                 media,
                 compatible: [false; 5],
                 observed_stage_bytes: [None; 5],
@@ -5748,6 +6373,89 @@ mod ui_tests {
             };
             assert_eq!(selected_stages(checked), expected);
         }
+    }
+
+    #[test]
+    fn retry_action_is_visible_on_processing_screen_and_dispatches_resume() {
+        use egui::accesskit::{Action, ActionRequest};
+        let mut app = App::empty(Config::default(), "config.toml".into(), "Fixture".into());
+        app.ready = true;
+        app.stage_page = 1;
+        app.retry_state = Some(Ok(3));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440., 900.),
+            )),
+            ..Default::default()
+        };
+        let frame = ctx.run(input(), |ctx| app.render(ctx));
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        let target = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label() == Some("Retry / resume batch (3)")
+                    && node.supports_action(Action::Click)
+            })
+            .expect("Retry action must be accessible on Processing & logs")
+            .0;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target,
+                    data: None,
+                })],
+                ..input()
+            },
+            |ctx| app.render(ctx),
+        );
+        assert!(matches!(app.active_job, Job::Resume));
+    }
+
+    #[test]
+    fn retry_discovery_error_can_be_opened_without_starting_a_job() {
+        use egui::accesskit::{Action, ActionRequest};
+        let mut app = App::empty(Config::default(), "config.toml".into(), "Fixture".into());
+        app.ready = true;
+        app.retry_state = Some(Err("Storage unavailable".into()));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let render = |ctx: &egui::Context, app: &mut App| {
+            egui::CentralPanel::default().show(ctx, |ui| app.show_retry_action(ui, false));
+        };
+        let frame = ctx.run(Default::default(), |ctx| render(ctx, &mut app));
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        let target = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label() == Some("Saved batches unavailable")
+                    && node.supports_action(Action::Click)
+            })
+            .expect("Saved-batch error must be expandable")
+            .0;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target,
+                    data: None,
+                })],
+                ..Default::default()
+            },
+            |ctx| render(ctx, &mut app),
+        );
+        let frame = ctx.run(Default::default(), |ctx| render(ctx, &mut app));
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        assert!(tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some("Storage unavailable")));
+        assert!(!matches!(app.active_job, Job::Resume));
     }
 
     #[test]
@@ -5944,6 +6652,11 @@ impl App {
                 None
             };
         let config = self.config.clone();
+        let mut routes: std::collections::HashMap<_, _> = self
+            .rows
+            .iter()
+            .map(|r| (r.media.key.clone(), r.output_root.clone()))
+            .collect();
         let scope = self.evidence_scope;
         let query = self.evidence_query.clone();
         let key = self.evidence_key.clone();
@@ -5967,17 +6680,36 @@ impl App {
         self.evidence.clear();
         thread::spawn(move || {
             let result = (|| -> Result<()> {
-                let root = root(&config)?;
-                let _lock = safety::lock_configured_root(&root, &config)?;
+                let (volumes, _) = storage_pool::connected(&config);
+                let control = storage_pool::control(&config, &volumes)?;
+                let root = control.root;
+                let _lock = safety::lock_configured_root(&root, &control.config)?;
                 let source =
                     safety::hash_bytes(&serde_json::to_vec(&(&config.source, &config.username))?);
-                let mut media = index::load_scan(&root, &source)?;
+                let mut media =
+                    index::load_pool_scan(volumes.iter().map(|v| v.root.as_path()), &source)?;
                 if !config.discover_still_images {
                     media.retain(|m| !m.is_still());
                 }
-                let (evidence, total) = index::search_evidence(
+                for m in &media {
+                    if !routes
+                        .get(&m.key)
+                        .is_some_and(|path| volumes.iter().any(|v| &v.root == path))
+                    {
+                        let row = best_media_row(
+                            &config,
+                            &volumes,
+                            m,
+                            &reuse_preview::Profiles::default(),
+                            &cancel,
+                        )?;
+                        routes.insert(m.key.clone(), row.output_root);
+                    }
+                }
+                let (evidence, total) = index::search_evidence_pooled(
                     &root,
                     &media,
+                    Some(&routes),
                     filtered_keys.as_ref(),
                     scope,
                     &query,

@@ -1,3 +1,5 @@
+> **Current work order:** [Remaining work](REMAINING_WORK.md). The dated material below records earlier baselines and specifications.
+
 > **2026-12-19 work order:** Follow the [UI redesign handoff](UI_REDESIGN_HANDOFF.md) and [current checkpoint](DEVELOPMENT_CHECKPOINT.md). The existing acceptance gates below remain applicable.
 
 <!-- current-pilot-status -->

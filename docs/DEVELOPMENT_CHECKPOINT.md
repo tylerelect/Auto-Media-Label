@@ -1,5 +1,51 @@
 # Development checkpoint — macOS continuation
 
+## Unit test updates — 2026-12-21
+
+Added size-boundary and unknown-size coverage, inspector Close selection preservation, and accessible retry error expansion. The suite ran before the request to stop running tests: 136 passed, 0 failed, 24 ignored. No further tests were run. User-run commands: [Terminal verification](TERMINAL_VERIFICATION.md).
+
+## Current desktop interface documentation
+
+The [UI guide](UI_GUIDE.md) describes the current four ribbon tabs, five Stages workspaces, right properties inspector, shared filters, all eight Options pages, automatic overflow storage and retry workflow. Source review only; interactive acceptance remains open.
+
+## Remaining feature pass — 2026-12-21
+
+- Configuration serialization and exclusive save round trip passed. Options now shows the save result and explains how to use the new file. Isolated LaunchServices launch of the signed production bundle passed with an empty configuration. Interactive settings, Keychain prompts and mounted SMB acceptance remain open.
+- Corrected the WAV artifact cap boundary when payload alone equals the cap. Seven storage planner/pool tests passed. Queue control remains pinned during a batch; moving control across volumes requires durable ownership and lock transfer. Physical rollover and forecast calibration remain open.
+- Added one bounded fresh-process retry for synthetic OCR warmup within 45 seconds. Native synthetic recognition still returned `unknownError` on this host, and a direct synthetic variant hung until interrupted. Cold Vision remains blocked. Six thermal tests passed; physical temperature and backend transitions remain open.
+- WebDAV source review found no additional confirmed defect; two focused tests passed. The classification scorer rejects IDs and groups with surrounding whitespace; six scorer tests passed. Independent held-out labels, live TLS/NAS throughput and reconnection remain open.
+- A bounded synthetic FFmpeg/vision pilot passed with cached and direct input. The full Rust suite passed 134 tests, 0 failed, 24 ignored. Production ARM64 build, strict signature verification, formatting and diff checks passed. The bundle is in `target/prod`; it was not installed over the existing app. No full-library job ran.
+
+## Inspector and retry polish — 2026-12-21
+
+The library marks the file shown in the right inspector with its Info control. Close clears the inspector without changing processing selection. The retry action uses an action fill rather than a toggle state; saved-batch discovery errors are available in an expandable, selectable message. Interactive layout and keyboard acceptance remain open.
+
+## Playback, filters and overview review — 2026-12-21
+
+Playback checks passed for the player unit test and a headless FFplay integration covering remote seek/preview, cache and mounted playback, and cancellation. Timestamp navigation accepts observed video samples and estimated audio offsets; legacy timestamps remain unseekable. Interactive playback remains open.
+
+Removed the duplicate OCR filename input; shared media search supplies it. Overview uses cached row counts and labels forecasts separately. Interactive filter and chart acceptance remains open. `cargo test --locked --all-targets --quiet`: 132 passed, 0 failed, 24 ignored. Formatting and diff checks passed. Strict Clippy with `-D warnings` failed on existing lint findings across the project; no blanket suppression added.
+
+## Warning-free production build
+
+Test-only Rust helpers now compile only in tests. The persistent Whisper worker targets the highest minimum macOS version declared by its linked local libraries, preserving the main application deployment target. On this host the worker targets 27.2 and the main executable targets 12.0. The signed production build emitted zero warnings; 132 tests passed, 0 failed, 24 ignored. Older macOS installations still require compatible local Whisper libraries.
+
+## Visible retry and resume — 2026-12-21
+
+The global status toolbar now includes a prominent Retry / resume batch control, with the outstanding file count from the newest resumable queue on connected storage. It refreshes after library loading and batch completion, and is disabled while processing or when prerequisites are unavailable. A paused batch retains a visible status. The action uses the saved batch's stages, settings and completion markers. The locked Rust suite passed 132 tests, with 24 ignored; the new accessibility test dispatches Resume from Processing & logs.
+
+## Registered storage pool — 2026-12-21
+
+Added ordered local/external and SMB overflow folders in Options > Storage, verified mount identities, per-media storage selection, space-error retry and paused queue recovery. Pool-aware discovery, saved-result inspection, preview, review, benchmarking and text indexing route through the connected output folders. Validated partial results can be carried forward without replacing existing artifacts. The queue control root is pinned, and cumulative capped jobs remain on one volume.
+
+Verification: `cargo test --locked --all-targets --quiet` passed 131 tests, 0 failed and 24 ignored, including two new disposable local directory pool tests. Actual NAS and removable-drive rollover, including SMB exclusive publication support, still require a representative mounted-volume pilot. The visible Samsung volume had approximately 5.8 GiB free and the mounted NAS approximately 1.9 TiB available at the time of the read-only capacity check.
+
+## Library properties inspector — 2026-12-20
+
+Media Library now keeps a resizable properties inspector on the right. Clicking a title or Info opens its details without moving the list. Info leaves processing selection unchanged. Playback, preview, source links and saved output actions remain available in the inspector.
+
+The accessibility test covers title and Info actions. The locked Rust suite passed 129 tests; 24 were ignored. Production macOS bundle built and signed. Interactive layout acceptance remains open.
+
 <!-- current-pilot-status -->
 > **Current status (2026-12-19):** Two previously failing MP4s now have validated one-second OCR artifacts after the native container-type fix and a warmed Vision runtime. Cold Vision compiler reliability, physical storage/thermal transitions, independent classifier accuracy, and installed redesign acceptance remain open. Earlier dated results describe their original test scope. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
 
@@ -96,15 +142,7 @@ The current source compiled for a focused local oMLX recheck using saved, valida
 
 ## Current work queue
 
-Follow the [UI redesign handoff](UI_REDESIGN_HANDOFF.md) for the complete implementation order and acceptance criteria.
-
-| Priority | Next work | Source / evidence |
-| --- | --- | --- |
-| 1 | Verify scoped generated-image warmup on an untouched cold Vision runtime. Actual text recognition readiness now gates both OCR routes. Both MP4s validate on this warmed host. | `native/diagnostics.swift`, `src/ocr.rs`; [pilot](PILOT_VALIDATION.md). |
-| 2 | Validate bounded forecasts against representative actual writes, allocation and scratch. Disposable disk-image capacity, detach and rebind passed. Exercise physical disposable SSD/SMB and representative scratch peaks. | S-05/08–15; `src/storage_plan.rs`, `src/storage_observation.rs`, `src/safety.rs`. |
-| 3 | Verify the built redesign interactively, including local/cache playback, remote cancellation, keyboard controls, settings persistence and scaled views. | UI-09–15; [redesign handoff](UI_REDESIGN_HANDOFF.md). |
-| 4 | Collect native physical thermal telemetry and measured cooling under representative safe pressure. Actual backend changes under simulated Serious/recovery already passed. | T-02–07; `src/thermal.rs`, `src/process.rs`, `src/pipeline.rs`, `src/vlm.rs`. |
-| 5 | Obtain an independent held-out grouped classification corpus, evaluate categories/tags and confidence/long-transcript cases, then run a bounded authorized representative pilot with matched storage and timings. | TAG-05/06, WH-01, DAV-02, APP-02, PILOT-01; `scripts/score-media-form.py`. |
+See [Remaining work](REMAINING_WORK.md) for the current priority order, files, acceptance criteria and blockers. P0: storage rollover, cold OCR and forecast safety. P1: installed UI, thermal, network and classification acceptance. P2: OCR edge cases and a representative pilot. No full-library run until safety gates pass.
 
 
 For a focused code change, run the relevant named tests first. For classifier changes, start with `cargo test --locked vision::`, `cargo test --locked vlm::` and `cargo test --locked classification::`. Local model checks require the configured local server and approved evidence. For integration milestones run `cargo fmt --all -- --check`, `cargo check --locked --all-targets`, `cargo clippy --locked --all-targets` and `cargo test --locked --all-targets`. Record exact results here and in the matrix. Preserve existing work and update this queue after each phase.

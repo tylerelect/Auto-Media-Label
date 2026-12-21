@@ -342,8 +342,9 @@ pub fn forecast(
                     Some(d) => {
                         let bytes = (d * 32_000.).ceil() as u128;
                         f.wav_payload_bytes += bytes;
+                        // Even an exactly full payload needs a WAV header.
                         if c.max_artifact_mib > 0
-                            && bytes > u128::from(c.max_artifact_mib) * (1u128 << 20)
+                            && bytes >= u128::from(c.max_artifact_mib) * (1u128 << 20)
                         {
                             f.wav_cap_conflicts += 1;
                         }
@@ -678,6 +679,30 @@ mod tests {
             }],
         );
         assert_eq!(f.items, 0);
+    }
+    #[test]
+    fn wav_payload_at_artifact_cap_leaves_no_room_for_header() {
+        let c = Config {
+            max_artifact_mib: 1,
+            ..Config::default()
+        };
+        let f = forecast(
+            &c,
+            &[Stage::Audio],
+            false,
+            [Input {
+                kind: crate::webdav::MediaKind::Video,
+                source_bytes: Some(100),
+                duration_seconds: Some(1_048_576. / 32_000.),
+                audio_duration_seconds: None,
+                bounded_probe: false,
+                known_silent: false,
+                interval_ms: None,
+                saved: [false; 5],
+                observed_stage_bytes: [None; 5],
+            }],
+        );
+        assert_eq!(f.wav_cap_conflicts, 1);
     }
     #[test]
     fn per_video_ceiling_and_unknown() {

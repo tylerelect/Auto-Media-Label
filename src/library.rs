@@ -357,6 +357,38 @@ mod tests {
         .filter()
         .is_err());
     }
+
+    #[test]
+    fn size_range_includes_both_boundaries_and_excludes_unknown() {
+        let filter = Search {
+            min_mib: "1 GB".into(),
+            max_mib: "1 GiB".into(),
+            ..Search::default()
+        }
+        .filter()
+        .unwrap();
+        let mut media = Media {
+            kind: crate::webdav::MediaKind::Video,
+            relative: "clip.mp4".into(),
+            bytes: None,
+            url: String::new(),
+            etag: String::new(),
+            modified: String::new(),
+            key: String::new(),
+            revision: String::new(),
+            reliable: false,
+        };
+        for (bytes, expected) in [
+            (None, false),
+            (Some(999_999_999), false),
+            (Some(1_000_000_000), true),
+            (Some(1_073_741_824), true),
+            (Some(1_073_741_825), false),
+        ] {
+            media.bytes = bytes;
+            assert_eq!(filter.matches(&media, None, false, false), expected);
+        }
+    }
     #[test]
     fn totals_known_source_bytes_without_treating_missing_sizes_as_zero_files() {
         let mut first = Media {

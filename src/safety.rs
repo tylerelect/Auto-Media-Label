@@ -434,6 +434,55 @@ pub struct GuardedFile {
     written: u64,
 }
 impl GuardedFile {
+    /// Publish a current-attempt scratch file without replacing an existing
+    /// artifact. Both names must belong to the same pinned directory.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn publish_new(self, destination: &Path) -> Result<()> {
+        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+        ensure!(
+            self.path.parent() == destination.parent(),
+            "Publication crosses a directory"
+        );
+        self.sync_all()?;
+        let (parent, old) = artifact_parent(&self.path)?;
+        let (_, new) = artifact_parent(destination)?;
+        check_directory_identity(self.path.parent().context("Missing parent")?, &parent)?;
+        check_output_path(&self.path, Some(&self.file))?;
+        check_output_path(destination, Some(&parent))?;
+        let opened = self.file.metadata()?;
+        let named = open_artifact(&self.path)?.metadata()?;
+        ensure!(
+            opened.dev() == named.dev() && opened.ino() == named.ino(),
+            "Scratch identity changed"
+        );
+        #[cfg(target_os = "macos")]
+        let result = unsafe {
+            libc::renameatx_np(
+                parent.as_raw_fd(),
+                old.as_ptr(),
+                parent.as_raw_fd(),
+                new.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        };
+        #[cfg(target_os = "linux")]
+        let result = unsafe {
+            libc::renameat2(
+                parent.as_raw_fd(),
+                old.as_ptr(),
+                parent.as_raw_fd(),
+                new.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("Publish immutable spill artifact");
+        }
+        check_output_path(destination, Some(&self.file))?;
+        Ok(())
+    }
+
     /// Remove only a newly created current-attempt scratch file. Never call for saved outputs.
     pub(crate) fn remove_scratch(self) -> Result<()> {
         use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
@@ -822,9 +871,11 @@ impl Drop for RootLock {
         }
     }
 }
+#[cfg(test)]
 pub fn lock_root(root: &Path) -> Result<RootLock> {
     lock_root_with_limits(root, 0, 0, false)
 }
+#[cfg(test)]
 pub fn lock_root_with_limits(
     root: &Path,
     min_free_gib: u64,
@@ -833,6 +884,7 @@ pub fn lock_root_with_limits(
 ) -> Result<RootLock> {
     lock_root_with_budget(root, min_free_gib, max_artifact_mib, 0, smb)
 }
+#[cfg(test)]
 pub fn lock_root_with_budget(
     root: &Path,
     min_free_gib: u64,

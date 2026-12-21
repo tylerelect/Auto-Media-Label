@@ -49,6 +49,7 @@ impl Attempt {
             storage,
         })
     }
+    #[cfg(test)]
     pub fn finish(self, state: &str, detail: &str) -> Result<()> {
         self.finish_inner(state, detail, None)
     }

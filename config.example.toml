@@ -11,6 +11,9 @@ discover_still_images = false
 output = ""
 # Set true for a Finder-mounted NAS share (e.g. /Volumes/MediaExports/Media Label).
 output_require_smb = false
+# Register overflow folders in Options > Storage. Their verified directory
+# identities are saved with the configuration; do not invent identities here.
+# overflow_outputs = []
 ffmpeg = "ffmpeg"
 ffprobe = "ffprobe"
 # whisper defaults to $HOME/whisper.cpp/build/bin/whisper-cli.
