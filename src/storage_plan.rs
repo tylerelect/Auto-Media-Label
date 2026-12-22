@@ -175,6 +175,8 @@ pub struct Forecast {
     pub cache_unknown: usize,
     pub wav_payload_bytes: u128,
     pub wav_unknown: usize,
+    pub enhanced_payload_bytes: u128,
+    pub enhanced_unknown: usize,
     /// Original PCM rate, channels and sample width are not known from duration alone.
     pub source_audio_unknown: usize,
     pub ocr_slots: u128,
@@ -308,7 +310,7 @@ pub fn forecast(
                     observed.record(bytes);
                 }
             }
-            let mut files = if i.kind == crate::webdav::MediaKind::StillImage {
+            let files = if i.kind == crate::webdav::MediaKind::StillImage {
                 if stage == Stage::Classification {
                     2
                 } else {
@@ -318,7 +320,6 @@ pub fn forecast(
                 counts[index][usize::from(!i.known_silent)]
             };
             if stage == Stage::Audio && c.keep_source_audio && !i.known_silent {
-                files += 1;
                 f.source_audio_unknown += 1;
             }
             f.potential_stage_files += files;
@@ -334,6 +335,24 @@ pub fn forecast(
                 && c.whisper_verification.enabled
                 && c.whisper_verification.auto_retry
             {
+                if c.whisper_verification.enhanced_audio {
+                    match i
+                        .audio_duration_seconds
+                        .or(i.duration_seconds)
+                        .filter(|d| d.is_finite() && *d > 0. && *d <= 31_536_000.)
+                    {
+                        Some(d) => {
+                            let bytes = (d * 32_000.).ceil() as u128 + 104;
+                            f.enhanced_payload_bytes += bytes;
+                            if c.max_artifact_mib > 0
+                                && bytes >= u128::from(c.max_artifact_mib) * (1u128 << 20)
+                            {
+                                f.wav_cap_conflicts += 1;
+                            }
+                        }
+                        None => f.enhanced_unknown += 1,
+                    }
+                }
                 // Each flagged window can retain TXT, SRT and an engine log;
                 // retries of the encompassing stage may create another run.
                 let candidates = crate::transcript_verification::MAX_RETRY_WINDOWS as u128
@@ -447,6 +466,13 @@ pub fn show(ui: &mut eframe::egui::Ui, f: &Forecast, c: &Config, capacity: Optio
     }
     if f.wav_payload_bytes > 0 || f.wav_unknown > 0 {
         ui.label(format!("Estimated WAV payload {} ({} unknown durations; excludes headers; saved durations may differ from decoded audio)", source_size(f.wav_payload_bytes), f.wav_unknown));
+    }
+    if f.enhanced_payload_bytes > 0 || f.enhanced_unknown > 0 {
+        ui.label(format!(
+            "Optional enhanced WAVs: {} estimated ({} unknown durations)",
+            source_size(f.enhanced_payload_bytes),
+            f.enhanced_unknown
+        ));
     }
     if f.source_audio_unknown > 0 {
         ui.label(format!("{} source fidelity PCM outputs: size unknown until source format is verified; each is subject to the artifact cap.", f.source_audio_unknown));
@@ -700,6 +726,30 @@ mod tests {
         c.max_job_mib = 128;
         assert_eq!(allowance_remaining(&c, (1 << 30) + (128 << 20)), Some(0));
         assert_eq!(allowance_remaining(&c, 1 << 30), Some(-(128 << 20)));
+    }
+    #[test]
+    fn enhanced_retry_audio_is_opt_in_and_forecast_separately() {
+        let mut c = Config::default();
+        let input = Input {
+            kind: crate::webdav::MediaKind::Video,
+            source_bytes: Some(100),
+            duration_seconds: Some(6.),
+            audio_duration_seconds: Some(2.),
+            bounded_probe: false,
+            known_silent: false,
+            interval_ms: None,
+            saved: [false; 5],
+            observed_stage_bytes: [None; 5],
+        };
+        assert_eq!(
+            forecast(&c, &[Stage::Transcript], true, [input]).enhanced_payload_bytes,
+            0
+        );
+        c.whisper_verification.enhanced_audio = true;
+        assert_eq!(
+            forecast(&c, &[Stage::Transcript], true, [input]).enhanced_payload_bytes,
+            64_104
+        );
     }
     #[test]
     fn separate_audio_and_video_durations_and_override() {

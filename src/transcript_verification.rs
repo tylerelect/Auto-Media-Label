@@ -12,11 +12,18 @@ pub struct Settings {
     pub detect_repetition: bool,
     pub detect_gaps: bool,
     pub detect_timing: bool,
+    pub detect_low_confidence: bool,
+    pub token_probability_threshold: f32,
     pub max_attempts: u32,
     pub chunk_seconds: u32,
     pub overlap_seconds: u32,
     pub max_word_rate: u32,
     pub alternate_vad: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enhanced_audio: bool,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -26,16 +33,24 @@ impl Default for Settings {
             detect_repetition: true,
             detect_gaps: true,
             detect_timing: true,
+            detect_low_confidence: true,
+            token_probability_threshold: 0.35,
             max_attempts: 3,
             chunk_seconds: 15,
             overlap_seconds: 3,
             max_word_rate: 8,
             alternate_vad: true,
+            enhanced_audio: false,
         }
     }
 }
 impl Settings {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.token_probability_threshold.is_finite()
+                && (0.0..=1.0).contains(&self.token_probability_threshold),
+            "Invalid token probability threshold"
+        );
         ensure!(
             [1, 2, 3, 5].contains(&self.max_attempts),
             "Verification attempts must be 1, 2, 3 or 5"
@@ -124,6 +139,8 @@ pub struct Attempt {
     pub srt: Option<String>,
     pub log: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub enhanced_audio: bool,
 }
 impl Report {
     pub fn requires_review(&self) -> bool {
@@ -175,6 +192,127 @@ fn flag(ranges: &mut Vec<FlaggedRange>, start_ms: u64, end_ms: u64, reason: &str
             reasons: vec![reason.into()],
         });
     }
+}
+
+/// Consume actual Whisper full JSON probabilities. Missing values remain unknown.
+pub fn apply_token_evidence(
+    report: &mut Report,
+    json: &serde_json::Value,
+    duration: f64,
+    settings: &Settings,
+) {
+    let Some(segments) = json["transcription"].as_array() else {
+        return;
+    };
+    for segment in segments {
+        let Some(tokens) = segment["tokens"].as_array() else {
+            continue;
+        };
+        for token in tokens {
+            let Some(p) = token["p"].as_f64().filter(|p| (0.0..=1.0).contains(p)) else {
+                continue;
+            };
+            let text = token["text"].as_str().unwrap_or_default();
+            if !text.chars().any(char::is_alphanumeric)
+                || text.starts_with("[_")
+                || text.starts_with("<|")
+            {
+                continue;
+            }
+            report.confidence_available = true;
+            if !settings.enabled
+                || !settings.detect_low_confidence
+                || p >= f64::from(settings.token_probability_threshold)
+            {
+                continue;
+            }
+            let offsets = if token["offsets"].is_object() {
+                &token["offsets"]
+            } else {
+                &segment["offsets"]
+            };
+            let (Some(start), Some(end)) = (offsets["from"].as_u64(), offsets["to"].as_u64())
+            else {
+                continue;
+            };
+            let end = end.min((duration.max(0.) * 1000.) as u64);
+            flag(&mut report.ranges, start, end, "low token probability");
+        }
+    }
+    merge_ranges(&mut report.ranges);
+}
+
+fn merge_ranges(ranges: &mut Vec<FlaggedRange>) {
+    ranges.sort_by_key(|r| (r.start_ms, r.end_ms));
+    let mut merged: Vec<FlaggedRange> = Vec::new();
+    for range in ranges.drain(..) {
+        if let Some(last) = merged
+            .last_mut()
+            .filter(|last| range.start_ms <= last.end_ms)
+        {
+            last.end_ms = last.end_ms.max(range.end_ms);
+            for reason in range.reasons {
+                if !last.reasons.contains(&reason) {
+                    last.reasons.push(reason);
+                }
+            }
+        } else {
+            merged.push(range);
+        }
+    }
+    *ranges = merged;
+}
+
+/// Replace only complete cues inside the decoded window. Boundary cues stay
+/// intact; overlapping candidate cues are omitted rather than duplicating text.
+pub fn select_candidate(
+    current: &str,
+    candidate: &str,
+    duration: f64,
+    start: u64,
+    end: u64,
+) -> Result<(String, String)> {
+    ensure!(start < end, "Invalid candidate range");
+    let original = crate::subtitles::cues(current, duration)?;
+    let alternative = crate::subtitles::cues(candidate, duration)?;
+    let mut kept = Vec::new();
+    for cue in original {
+        if cue.start < start || cue.end > end {
+            kept.push(cue);
+        }
+    }
+    let mut added = 0;
+    for cue in alternative {
+        if cue.start >= start
+            && cue.end <= end
+            && !kept
+                .iter()
+                .any(|old| old.start < cue.end && cue.start < old.end)
+        {
+            kept.push(cue);
+            added += 1;
+        }
+    }
+    ensure!(
+        added > 0,
+        "No candidate cues fit the range without overlapping boundary cues"
+    );
+    kept.sort_by_key(|cue| (cue.start, cue.end));
+    let mut txt = String::new();
+    let mut srt = String::new();
+    for (index, cue) in kept.iter().enumerate() {
+        txt.push_str(&cue.text);
+        txt.push('\n');
+        srt.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            index + 1,
+            crate::subtitles::render_time(cue.start),
+            crate::subtitles::render_time(cue.end),
+            cue.text
+        ));
+    }
+    crate::subtitles::validate(&txt, &srt, duration)?;
+    Ok((txt, srt))
 }
 pub fn inspect(
     srt: &str,
@@ -261,29 +399,41 @@ pub fn inspect(
             }
         }
     }
-    report.ranges.sort_by_key(|r| (r.start_ms, r.end_ms));
-    let mut merged: Vec<FlaggedRange> = Vec::new();
-    for range in report.ranges {
-        if let Some(last) = merged
-            .last_mut()
-            .filter(|last| range.start_ms <= last.end_ms)
-        {
-            last.end_ms = last.end_ms.max(range.end_ms);
-            for reason in range.reasons {
-                if !last.reasons.contains(&reason) {
-                    last.reasons.push(reason);
-                }
-            }
-        } else {
-            merged.push(range);
-        }
-    }
-    report.ranges = merged;
+    merge_ranges(&mut report.ranges);
     Ok(report)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn token_evidence_distinguishes_missing_and_low_probability() {
+        let settings = Settings::default();
+        let mut report = inspect("", 10., &[], &settings).unwrap();
+        apply_token_evidence(
+            &mut report,
+            &serde_json::json!({"transcription": []}),
+            10.,
+            &settings,
+        );
+        assert!(!report.confidence_available);
+        let evidence = serde_json::json!({"transcription": [{"offsets": {"from": 1000, "to": 2000}, "tokens": [{"text": " word", "p": 0.2}]}]});
+        apply_token_evidence(&mut report, &evidence, 10., &settings);
+        assert!(report.confidence_available);
+        assert_eq!(
+            (report.ranges[0].start_ms, report.ranges[0].end_ms),
+            (1000, 2000)
+        );
+    }
+    #[test]
+    fn selection_preserves_boundary_cues_and_replaces_only_complete_cues() {
+        let original = "1\n00:00:00,000 --> 00:00:03,000\nBefore\n\n2\n00:00:03,000 --> 00:00:05,000\nOld\n\n3\n00:00:05,000 --> 00:00:08,000\nAfter\n";
+        let candidate =
+            "1\n00:00:02,000 --> 00:00:04,000\nOverlap\n\n2\n00:00:04,000 --> 00:00:05,000\nNew\n";
+        let (txt, srt) = select_candidate(original, candidate, 8., 2000, 5000).unwrap();
+        assert_eq!(txt, "Before\nNew\nAfter\n");
+        assert_eq!(crate::subtitles::validate(&txt, &srt, 8.).unwrap(), 3);
+        assert!(select_candidate(original, candidate, 8., 6000, 7000).is_err());
+    }
     #[test]
     fn flags_repeated_long_segments_and_bounds_windows() {
         let text = "1\n00:00:00,000 --> 00:00:30,000\nI live in the city\n\n2\n00:00:30,000 --> 00:01:00,000\nI live in the city\n";

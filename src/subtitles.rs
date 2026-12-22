@@ -84,7 +84,7 @@ pub fn validate(txt: &str, srt: &str, seconds: f64) -> Result<usize> {
     Ok(cues.len())
 }
 
-fn render_time(ms: u64) -> String {
+pub(crate) fn render_time(ms: u64) -> String {
     format!(
         "{:02}:{:02}:{:02},{:03}",
         ms / 3_600_000,

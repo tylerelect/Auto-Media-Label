@@ -506,11 +506,28 @@ impl GuardedFile {
     }
     pub fn sync_all(&self) -> Result<()> {
         check_output_path(&self.path, Some(&self.file))?;
-        if let Err(error) = self.file.sync_all() {
+        if let Err(error) = sync_output_file(&self.file) {
             latch_output_fault(&self.path);
             return Err(error.into());
         }
         check_output_path(&self.path, Some(&self.file))
+    }
+}
+
+// SMB may reject macOS F_FULLFSYNC while supporting fsync. Preserve the
+// normal full sync when available and propagate all other failures.
+fn sync_output_file(file: &File) -> std::io::Result<()> {
+    match file.sync_all() {
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(libc::ENOTSUP) => {
+            use std::os::fd::AsRawFd;
+            if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+        result => result,
     }
 }
 impl Write for GuardedFile {

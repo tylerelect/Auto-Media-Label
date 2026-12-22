@@ -105,9 +105,13 @@ pub struct ClassificationReview {
     pub analyzed_seconds: Option<f64>,
     pub duration: f64,
     pub original_srt: Option<String>,
+    pub editable_srt: Option<String>,
     pub raw_srt: Option<String>,
     pub verification_json: Option<String>,
     pub transcript_versions: Vec<TranscriptVersion>,
+    pub transcript_id: Option<String>,
+    pub alternatives: Vec<TranscriptAlternative>,
+    pub comparison_audio: Option<(PathBuf, PathBuf)>,
     pub annotated_srt: Option<String>,
     pub transcript_folder: Option<PathBuf>,
     pub history: Vec<Review>,
@@ -117,10 +121,190 @@ pub struct ClassificationReview {
     pub image_ocr_id: Option<String>,
 }
 
+pub struct TranscriptAlternative {
+    pub attempt: usize,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub srt: String,
+}
+
 pub struct TranscriptVersion {
     pub id: String,
     pub folder: PathBuf,
     pub valid: bool,
+}
+
+/// Publish a new transcript version from an explicitly selected decoded range.
+/// The original run and all retry evidence remain immutable.
+pub(crate) fn accept_transcript_range_locked(
+    root: &Path,
+    m: &Media,
+    expected_id: &str,
+    attempt: usize,
+    config: &crate::config::Config,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let audio = pipeline::latest(root, m, Stage::Audio, None, None, cancel)?
+        .context("No validated audio")?;
+    let current = pipeline::latest(
+        root,
+        m,
+        Stage::Transcript,
+        Some(&audio.artifact.id),
+        None,
+        cancel,
+    )?
+    .context("No validated transcript")?;
+    ensure!(
+        current.artifact.id == expected_id,
+        "Transcript changed. Reload review."
+    );
+    let report: crate::transcript_verification::Report =
+        safety::read_json(&current.path.join("verification.json"))?;
+    let receipt = report
+        .attempts
+        .get(attempt)
+        .context("Unknown retry attempt")?;
+    let name = receipt
+        .srt
+        .as_ref()
+        .context("Retry has no validated subtitles")?;
+    ensure!(
+        current.artifact.files.contains_key(name),
+        "Retry subtitles not in manifest"
+    );
+    let read = |name: &str| -> Result<String> {
+        Ok(std::io::read_to_string(safety::open_artifact(
+            &current.path.join(name),
+        )?)?)
+    };
+    let (txt, srt) = crate::transcript_verification::select_candidate(
+        &read("transcript.srt")?,
+        &read(name)?,
+        current.artifact.duration,
+        receipt.start_ms,
+        receipt.end_ms,
+    )?;
+    let style = serde_json::from_value(current.artifact.detail["punctuation_style"].clone())
+        .unwrap_or_default();
+    let (txt, srt) =
+        crate::transcript_format::format(&txt, &srt, current.artifact.duration, style)?;
+    let selection = serde_json::json!({
+        "attempt": attempt, "candidate": name, "start_ms": receipt.start_ms,
+        "end_ms": receipt.end_ms, "boundary_policy": "preserve crossing cues"
+    });
+    publish_transcript_edit(
+        root,
+        m,
+        current,
+        audio,
+        (&txt, &srt),
+        selection,
+        config,
+        cancel,
+    )
+}
+
+pub(crate) fn save_transcript_edit_locked(
+    root: &Path,
+    m: &Media,
+    expected_id: &str,
+    srt: &str,
+    config: &crate::config::Config,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let audio = pipeline::latest(root, m, Stage::Audio, None, None, cancel)?
+        .context("No validated audio")?;
+    let current = pipeline::latest(
+        root,
+        m,
+        Stage::Transcript,
+        Some(&audio.artifact.id),
+        None,
+        cancel,
+    )?
+    .context("No validated transcript")?;
+    ensure!(
+        current.artifact.id == expected_id,
+        "Transcript changed. Reload review."
+    );
+    let cues = crate::subtitles::cues(srt, current.artifact.duration)?;
+    let mut txt = String::new();
+    for cue in cues {
+        txt.push_str(&cue.text);
+        txt.push('\n');
+    }
+    crate::subtitles::validate(&txt, srt, current.artifact.duration)?;
+    publish_transcript_edit(
+        root,
+        m,
+        current,
+        audio,
+        (&txt, srt),
+        serde_json::json!({"method": "manual edit"}),
+        config,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_transcript_edit(
+    root: &Path,
+    m: &Media,
+    current: Saved,
+    audio: Saved,
+    (txt, srt): (&str, &str),
+    mut selection: serde_json::Value,
+    config: &crate::config::Config,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    use std::io::Write;
+    safety::free(root, config.min_free_gib, 0)?;
+    let output = safety::new_media_run(root, "transcripts", m)?;
+    let mut names = Vec::new();
+    let mut buffer = [0u8; 65536];
+    for name in current.artifact.files.keys() {
+        if matches!(
+            name.as_str(),
+            "transcript.txt" | "transcript.srt" | "manual-selection.json"
+        ) {
+            continue;
+        }
+        let mut input = safety::open_artifact(&current.path.join(name))?;
+        let mut dest = safety::create_new(&output.join(name))?;
+        loop {
+            safety::check_cancel(cancel)?;
+            safety::free(root, config.min_free_gib, 0)?;
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            dest.write_all(&buffer[..count])?;
+        }
+        dest.flush()?;
+        names.push(name.as_str());
+    }
+    safety::write_new(&output.join("transcript.txt"), txt.as_bytes())?;
+    safety::write_new(&output.join("transcript.srt"), srt.as_bytes())?;
+    selection["previous_transcript_id"] = serde_json::json!(current.artifact.id);
+    safety::json_new(&output.join("manual-selection.json"), &selection)?;
+    names.extend(["transcript.txt", "transcript.srt", "manual-selection.json"]);
+    let mut detail = current.artifact.detail.clone();
+    detail["manual_selection"] = serde_json::json!(true);
+    detail["verification_requires_review"] = serde_json::json!(true);
+    pipeline::commit(
+        root,
+        output,
+        m,
+        Stage::Transcript,
+        current.artifact.fingerprint,
+        audio.artifact.id,
+        current.artifact.duration,
+        &names,
+        detail,
+        cancel,
+    )?;
+    Ok(())
 }
 
 pub struct FoodOcr {
@@ -283,7 +467,48 @@ pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Classifica
             .transpose()
     };
     let raw_srt = transcript_file("raw.srt")?;
+    let editable_srt = if let Some(item) = &transcript {
+        let file = safety::open_artifact(&item.path.join("transcript.srt"))?;
+        if file.metadata()?.len() <= 2 * 1024 * 1024 {
+            Some(std::io::read_to_string(file)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let verification_json = transcript_file("verification.json")?;
+    let comparison_audio = match (&audio, &transcript) {
+        (Some(audio), Some(transcript))
+            if transcript
+                .artifact
+                .files
+                .contains_key("verification-enhanced.wav") =>
+        {
+            Some((
+                audio.path.join("audio.wav"),
+                transcript.path.join("verification-enhanced.wav"),
+            ))
+        }
+        _ => None,
+    };
+    let mut alternatives = Vec::new();
+    if let (Some(item), Some(_)) = (&transcript, &verification_json) {
+        let report: crate::transcript_verification::Report =
+            safety::read_json(&item.path.join("verification.json"))?;
+        for (attempt, receipt) in report.attempts.iter().enumerate() {
+            if let Some(name) = &receipt.srt {
+                if item.artifact.files.contains_key(name) {
+                    alternatives.push(TranscriptAlternative {
+                        attempt,
+                        start_ms: receipt.start_ms,
+                        end_ms: receipt.end_ms,
+                        srt: preview(&item.path.join(name))?,
+                    });
+                }
+            }
+        }
+    }
     let mut transcript_versions = Vec::new();
     for version in pipeline::artifacts(root, m, Stage::Transcript)?
         .into_iter()
@@ -320,10 +545,14 @@ pub fn inspect(root: &Path, m: &Media, cancel: &AtomicBool) -> Result<Classifica
         analyzed_seconds: summary["coverage"]["analyzed_seconds"].as_f64(),
         duration: saved.artifact.duration,
         original_srt,
+        editable_srt,
         primary_stage,
         raw_srt,
         verification_json,
         transcript_versions,
+        transcript_id: transcript.as_ref().map(|item| item.artifact.id.clone()),
+        alternatives,
+        comparison_audio,
         annotated_srt,
         transcript_folder: transcript.as_ref().map(|item| item.path.clone()),
         history: history(root, m)?,

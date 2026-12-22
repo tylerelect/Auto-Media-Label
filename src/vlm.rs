@@ -97,8 +97,42 @@ fn authenticated(
     }
 }
 
-fn omlx_key() -> String {
-    std::env::var("OMLX_API_KEY").unwrap_or_default()
+fn omlx_key(base_url: &str) -> String {
+    if let Ok(key) = std::env::var("OMLX_API_KEY") {
+        if !key.is_empty() {
+            return key;
+        }
+    }
+    // Finder launches do not inherit a shell's environment. Use the local
+    // oMLX account's settings only for its matching loopback endpoint.
+    let Some(home) = std::env::var_os("HOME") else {
+        return String::new();
+    };
+    let path = Path::new(&home).join(".omlx/settings.json");
+    let Ok(file) = safety::open_artifact(&path) else {
+        return String::new();
+    };
+    let Ok(settings) = serde_json::from_reader::<_, Value>(file.take(1024 * 1024)) else {
+        return String::new();
+    };
+    local_settings_key(base_url, &settings).unwrap_or_default()
+}
+
+fn local_settings_key(base_url: &str, settings: &Value) -> Option<String> {
+    let url = reqwest::Url::parse(base_url).ok()?;
+    let host = settings["server"]["host"].as_str()?;
+    let port = settings["server"]["port"].as_u64()?;
+    if url.scheme() != "http"
+        || !matches!(host, "127.0.0.1" | "localhost" | "::1")
+        || !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+        || u64::from(url.port_or_known_default()?) != port
+    {
+        return None;
+    }
+    settings["auth"]["api_key"]
+        .as_str()
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
 }
 
 fn model_ids(models: &Value) -> Vec<&Value> {
@@ -158,14 +192,17 @@ fn choose_model(models: &[&Value], requested: &str) -> Option<String> {
 fn external_model(config: &VisionModel, cancel: &AtomicBool) -> Result<(String, String)> {
     safety::check_cancel(cancel)?;
     let (client, base_url) = external_client(&config.base_url)?;
-    let response = authenticated(client.get(format!("{base_url}/models")), &omlx_key())
-        .timeout(Duration::from_secs(5))
-        .send()
-        .context("oMLX unavailable; start oMLX and check the local port")?;
+    let response = authenticated(
+        client.get(format!("{base_url}/models")),
+        &omlx_key(&base_url),
+    )
+    .timeout(Duration::from_secs(5))
+    .send()
+    .context("oMLX unavailable; start oMLX and check the local port")?;
     let status = response.status();
     ensure!(
         !matches!(status.as_u16(), 401 | 403),
-        "oMLX authentication failed; check OMLX_API_KEY"
+        "oMLX authentication failed; check local oMLX settings or OMLX_API_KEY"
     );
     ensure!(status.is_success(), "oMLX returned HTTP {status}");
     let mut body = Vec::new();
@@ -424,7 +461,7 @@ impl Server {
                 model_id: Some(model.model_id.clone()),
                 client,
                 url,
-                key: omlx_key(),
+                key: omlx_key(&model.base_url),
                 peak_bytes: 0,
                 app_and_server_peak_bytes: 0,
                 startup_ms: 0,
@@ -1512,6 +1549,18 @@ pub fn benchmark(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omlx_local_key_only_matches_configured_loopback_port() {
+        let settings =
+            json!({"server":{"host":"127.0.0.1","port":8000},"auth":{"api_key":"fixture-key"}});
+        assert_eq!(
+            local_settings_key("http://127.0.0.1:8000/v1", &settings).as_deref(),
+            Some("fixture-key")
+        );
+        assert!(local_settings_key("http://127.0.0.1:8001/v1", &settings).is_none());
+        assert!(local_settings_key("http://example.com:8000/v1", &settings).is_none());
+    }
 
     #[test]
     fn omlx_restricts_and_normalizes_urls() {

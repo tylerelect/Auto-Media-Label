@@ -2,49 +2,6 @@
 
 use eframe::egui;
 
-const MENUS: [(&str, &str, &[u8]); 8] = [
-    (
-        "System Diagnostics",
-        "Diagnostics",
-        include_bytes!("../assets/lucide/activity.png"),
-    ),
-    (
-        "Whisper Configuration",
-        "Whisper",
-        include_bytes!("../assets/lucide/audio-lines.png"),
-    ),
-    (
-        "Application Settings",
-        "Settings",
-        include_bytes!("../assets/lucide/sliders-vertical.png"),
-    ),
-    (
-        "PhotoPrism Integration",
-        "PhotoPrism",
-        include_bytes!("../assets/lucide/network.png"),
-    ),
-    (
-        "Storage",
-        "Storage",
-        include_bytes!("../assets/lucide/layers.png"),
-    ),
-    (
-        "Qwen",
-        "Qwen",
-        include_bytes!("../assets/lucide/scan-eye.png"),
-    ),
-    (
-        "OCR",
-        "OCR",
-        include_bytes!("../assets/lucide/captions.png"),
-    ),
-    (
-        "Thermal & GPU",
-        "Thermal & GPU",
-        include_bytes!("../assets/lucide/activity.png"),
-    ),
-];
-
 use crate::ui::icons::texture;
 
 pub fn appearance_toggle(ui: &mut egui::Ui) {
@@ -62,17 +19,6 @@ pub fn appearance_toggle(ui: &mut egui::Ui) {
             ui.selectable_value(&mut preference, egui::ThemePreference::Dark, "Dark");
         });
     ui.ctx().set_theme(preference);
-}
-
-pub fn stages_tab(ui: &mut egui::Ui, selected: bool) -> egui::Response {
-    let icon = texture(
-        ui,
-        "Media Library",
-        include_bytes!("../assets/lucide/layout-grid.png"),
-    );
-    let image =
-        egui::Image::new((icon.id(), egui::Vec2::splat(16.))).tint(ui.visuals().text_color());
-    ui.add(egui::Button::image_and_text(image, "Stages").selected(selected))
 }
 
 pub fn stage_checkbox(
@@ -190,51 +136,6 @@ pub fn stage_checkbox_saved(
         format!("Saved or not applicable for all targets. {detail}")
     } else {
         detail.to_owned()
-    });
-}
-
-pub fn navigation(ui: &mut egui::Ui, current: &mut usize) {
-    ui.horizontal_wrapped(|ui| {
-        for index in [2, 4, 1, 5, 6, 7, 3, 0] {
-            let (name, caption, bytes) = &MENUS[index];
-            let icon = texture(ui, name, bytes);
-            let selected = *current == index;
-            let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(92.0, 58.0), egui::Sense::click());
-            response.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, *name)
-            });
-            let visuals = ui.style().interact_selectable(&response, selected);
-            if selected || response.hovered() || response.highlighted() || response.has_focus() {
-                ui.painter().rect(
-                    rect,
-                    visuals.corner_radius,
-                    visuals.weak_bg_fill,
-                    visuals.bg_stroke,
-                    egui::StrokeKind::Inside,
-                );
-            }
-            let tint = visuals.text_color();
-            ui.painter().image(
-                icon.id(),
-                egui::Rect::from_center_size(
-                    egui::pos2(rect.center().x, rect.top() + 19.0),
-                    egui::Vec2::splat(24.0),
-                ),
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                tint,
-            );
-            ui.painter().text(
-                egui::pos2(rect.center().x, rect.top() + 43.0),
-                egui::Align2::CENTER_CENTER,
-                *caption,
-                egui::TextStyle::Button.resolve(ui.style()),
-                tint,
-            );
-            if response.on_hover_text(*name).clicked() {
-                *current = index;
-            }
-        }
     });
 }
 

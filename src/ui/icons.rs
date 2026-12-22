@@ -73,5 +73,5 @@ pub fn command_image(ui: &egui::Ui, command: Command) -> egui::Image<'static> {
         ),
     };
     let icon = texture(ui, name, bytes);
-    egui::Image::new((icon.id(), egui::Vec2::splat(16.))).tint(ui.visuals().text_color())
+    egui::Image::new((icon.id(), egui::Vec2::splat(20.))).tint(ui.visuals().text_color())
 }

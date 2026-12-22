@@ -173,9 +173,7 @@ paths: `/opt/homebrew/bin/ffmpeg`, `/opt/homebrew/bin/ffprobe`). Do not use lite
 and `fixture = "fixtures/silence.wav"` to resolve the packaged resources on launch.
 If an older config has absolute paths into a previous checkout, review them.
 
-The Options UI saves a **new** configuration file, never overwrites the old one.
-To make that file the Finder default, quit the app, back up the old config, and
-move the newly saved file into the exact `config.toml` location yourself.
+The Settings **Save configuration** action updates the active configuration and preserves the previous file as a separate backup. **Export configuration copy** creates a separate file for an alternate launch. The oMLX API key is read from the matching local oMLX settings or the OMLX_API_KEY environment variable; it is not written to Media Label TOML.
 
 ### Output folders, storage rollover and resuming existing processing
 

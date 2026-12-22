@@ -1,5 +1,41 @@
 # Development checkpoint — macOS continuation
 
+## Applications verification — 2026-12-22
+
+Media Label 0.4.4 passed 154 standard Rust tests and 10 separately selected integration tests. All six Python scripts passed. The installed bundle matched production and passed strict signature verification and the native OCR smoke check. The active 50-field configuration matched the saved export and both volume identities matched. Samsung had only about 0.6 GiB above reserve. See [verification](IMPLEMENTATION_VERIFICATION.md) for limits and rollback.
+
+## OCR, oMLX and active configuration repair — 2026-12-22
+
+Vision revision 3 accurate recognition succeeded with automatic language detection disabled, including strict-sandbox execution. The rebuilt helper passed synthetic warmup and strict recognition. The profile now records recognition languages; automatic language detection is disabled. oMLX authentication reads the existing local server key only for its matching loopback endpoint, with environment override; authenticated model discovery returned HTTP 200 and synthetic Qwen blank-frame inference passed. Credentials remain outside Media Label TOML. Finder was loading a seven-field config while the latest user-saved 50-field config contained both verified output folders. Activated that configuration with a backup at target/installed-backups/config-activate.5fn0tdb1. Save now updates the active configuration with an immutable backup; Export copy preserves the separate-file workflow. Standard suite: 154 passed, 24 ignored. Separately, strict native OCR warmup/recognition, variable-dimension video and mixed still OCR integration, and actual local Qwen blank-frame inference all passed.
+
+## Default player and output repair — 2026-12-22
+
+LaunchServices received generic cached filenames ending in .video or .image. Explicit default-player playback now creates a verified copy with the original filename in the local Media Label playback cache, reuses it by revision and digest, and reports launch errors. It can prepare remote playback independently of the processing output. The original processing cache is retained. Diagnostics exposes the precise output binding error and an explicit rebind action. The active Samsung configuration was repaired from device 16777280 to 16777244 after validating the intended mounted folder, directory inode, and saved scan; the preceding configuration is backed up in target/installed-backups/storage-rebind.pf240tbr. Other configuration values were preserved. Standard suite: 152 passed, 24 ignored. Interactive default-app launch remains to be confirmed.
+
+## Read-only library access and settings correction — 2026-12-22
+
+The Samsung output directory contains a discovery snapshot with 6,388 media records. The stored macOS device ID was 16777280 and the current mounted device ID was 16777244, with the same directory inode. The existing output binding correctly rejects the mismatch. Available space was 5.6 GiB against the default 5 GiB reserve. Rebinding remains explicit.
+
+Library refresh and startup loading can now list originals through read-only WebDAV when outputs are unavailable. Metadata-only rows expose the unavailable saved status, and processing is disabled until a verified output and saved discovery snapshot are available. Diagnostics and storage errors are visible in the library; binding triggers diagnostics and library loading. Settings uses its own header and navigation with aligned text fields. Standard suite: 151 passed, 24 ignored. The separately requested live read-only WebDAV diagnostic failed with No route to host (os error 65). Production rebuild and strict signature verification succeeded; previous app backed up at target/installed-backups/library.NuNmmB.
+
+## v5 layout correction — 2026-12-22
+
+The installed screenshot showed the new command ribbon layered above the old Stages/Options navigation and a large processing header. The revised layout uses the command ribbon at the top, library and inspector in the center, and stage controls, status, and expandable queue/logs at the bottom. The settings sidebar is the sole settings page navigation. Source/output and maintenance actions are accessible on demand. Default egui fonts remain the documented fallback; type sizes and control spacing are centralized.
+
+Standard regression suite: 151 passed, 0 failed, 24 ignored. UI tests include light/dark rendering at 820×600 and 1440×900. Interactive macOS screenshot acceptance and remaining v5 feature parity gates are open.
+
+## Installed build and verification — 2026-12-21
+
+`cargo test --locked --all-targets --quiet`: 151 passed, 0 failed, 24 ignored. The initial sandboxed run could not access loopback or `sandbox-exec`; the authorized rerun passed. Fixed a test import and duplicate source audio forecast count. `python3 tests/test_score_transcripts.py`: 2 passed. Formatting check passed.
+
+Production build succeeded and was copied to `/Applications/Media Label.app`. Strict deep signature verification passed. Previous bundle: `target/installed-backups/install.WNVf81/Media Label.app`. The build used CLI fallback because the local Whisper source revision is unsupported. Ignored native and hardware tests were not run.
+
+## v5 continuation — 2026-12-21
+
+Added optional Whisper full JSON evidence and configurable low token probability flags. Production build succeeded with CLI fallback; local worker source pin did not match. Worker compilation and runtime acceptance remain open. No tests or media jobs run.
+
+Added saved transcript verification, range retry and acceptance, subtitle editing with immutable versions, duration weighted progress, saved searches, favorites, recent searches, library gallery and column controls. Added bundled AVKit preview with seek and session position recall. Production bundle built and signed; configured Whisper CLI fallback reported. No tests or live media jobs run in this pass. See [implementation and acceptance](IMPLEMENTATION_VERIFICATION.md) and [manual commands](TERMINAL_VERIFICATION.md). Native interaction, remaining v5 acceptance and hardware gates are open.
+
 ## Unit test updates — 2026-12-21
 
 Added size-boundary and unknown-size coverage, inspector Close selection preservation, and accessible retry error expansion. The suite ran before the request to stop running tests: 136 passed, 0 failed, 24 ignored. No further tests were run. User-run commands: [Terminal verification](TERMINAL_VERIFICATION.md).

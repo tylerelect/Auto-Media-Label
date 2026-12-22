@@ -1,5 +1,5 @@
 //! Synthetic integration tests use the same stage entry points as the GUI worker.
-use crate::{config::Config, pipeline, safety, stream::Bridge, webdav::Dav};
+use crate::{config::Config, index, pipeline, safety, stream::Bridge, webdav::Dav};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -2900,6 +2900,25 @@ fn real_approved_mp4_ocr_only() -> anyhow::Result<()> {
     }
     ensure!(count == 2, "Both approved clips required");
     println!("Output: {}", root.display());
+    Ok(())
+}
+
+#[test]
+#[ignore = "opens a synthetic MP4 in the macOS default player"]
+fn real_default_player_cached_mp4() -> anyhow::Result<()> {
+    let source = std::env::var("ORGANIZER_PLAYER_FIXTURE")?;
+    let server = Server::serve(fs::read(source)?, "", "clip.mp4".into());
+    let dav = server.dav();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let media = dav.scan(&cancel, |_| {})?.remove(0);
+    let root = output();
+    let config = Config::default();
+    let (cached, hash) =
+        crate::webdav::cached_input(&config, &root, &dav, &media, &cancel, |_| {})?;
+    server.requests.lock().unwrap().clear();
+    crate::player::open_default(&config, Some(&root), &media, &cancel, |_| {})?;
+    assert!(server.requests.lock().unwrap().is_empty());
+    assert_eq!(safety::hash_artifact(&cached, &cancel)?, hash);
     Ok(())
 }
 

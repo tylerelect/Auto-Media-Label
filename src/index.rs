@@ -121,7 +121,7 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Scope {
     All,
     Ocr,
@@ -130,9 +130,10 @@ pub enum Scope {
     Filename,
     Tags,
     Visuals,
+    Annotations,
 }
 impl Scope {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::All,
         Self::Ocr,
         Self::Speech,
@@ -140,6 +141,7 @@ impl Scope {
         Self::Filename,
         Self::Tags,
         Self::Visuals,
+        Self::Annotations,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -150,6 +152,7 @@ impl Scope {
             Self::Filename => "Filename",
             Self::Tags => "Tags",
             Self::Visuals => "Visuals — frame analysis",
+            Self::Annotations => "Annotations",
         }
     }
     fn key(self) -> &'static str {
@@ -161,6 +164,7 @@ impl Scope {
             Self::Filename => "filename",
             Self::Tags => "tag",
             Self::Visuals => "visual",
+            Self::Annotations => "annotation",
         }
     }
 }
@@ -189,6 +193,7 @@ impl Evidence {
             "tag" => Scope::Tags.label(),
             "source_tag" => "PhotoPrism labels — saved preview",
             "visual" => Scope::Visuals.label(),
+            "annotation" => Scope::Annotations.label(),
             _ => Scope::Filename.label(),
         }
     }
@@ -211,6 +216,7 @@ struct Inputs<'a> {
     vision: Option<Saved>,
     review: Option<crate::review::Review>,
     source_tags: Vec<String>,
+    annotations: Vec<crate::annotations::Annotation>,
 }
 
 /// WAV has no original container clock. Estimate its origin from the first
@@ -235,6 +241,7 @@ fn audio_origin_ms(meta: &serde_json::Value) -> Option<u64> {
 fn inputs<'a>(root: &Path, m: &'a Media, cancel: &AtomicBool) -> Result<Inputs<'a>> {
     let ocr = pipeline::latest(root, m, Stage::Ocr, None, None, cancel)?;
     let source_tags = crate::photoprism::saved_labels(root, m, cancel)?;
+    let annotations = crate::annotations::list(root, m)?;
     if m.is_still() {
         let still_classification =
             pipeline::latest(root, m, Stage::Classification, None, None, cancel)?;
@@ -259,6 +266,7 @@ fn inputs<'a>(root: &Path, m: &'a Media, cancel: &AtomicBool) -> Result<Inputs<'
             vision: None,
             review: still_review,
             source_tags,
+            annotations,
         });
     }
     let legacy_ocr = if ocr.is_none() {
@@ -304,6 +312,7 @@ fn inputs<'a>(root: &Path, m: &'a Media, cancel: &AtomicBool) -> Result<Inputs<'
         vision,
         review,
         source_tags,
+        annotations,
     })
 }
 /// Rebuild or reopen a derived index keyed by the current validated evidence lineage.
@@ -342,6 +351,7 @@ fn content_db(
                 &i.media.relative,
                 &i.review,
                 &i.source_tags,
+                &i.annotations,
                 artifacts
                     .into_iter()
                     .map(|v| v.as_ref().map(|s| (&s.artifact.id, &s.artifact.files)))
@@ -465,7 +475,7 @@ fn content_db(
                         Some(n) => (n, "audio_estimated"),
                         None => (0, "audio_relative"),
                     },
-                    "ocr" | "ocr_alt" | "visual" => (0, "video_sample"),
+                    "ocr" | "ocr_alt" | "visual" | "annotation" => (0, "video_sample"),
                     "ocr_image" | "ocr_image_alt" => (0, "image"),
                     "tag" if i.media.is_still() => (0, "image"),
                     "ocr_legacy" => (0, "legacy_sample"),
@@ -490,6 +500,9 @@ fn content_db(
                 Ok(())
             };
             add("filename", 0, 0, None, &i.media.relative)?;
+            for note in &i.annotations {
+                add("annotation", note.time_ms, note.time_ms, None, &note.text)?;
+            }
             for label in &i.source_tags {
                 add("source_tag", 0, 0, None, label)?;
             }
@@ -692,7 +705,7 @@ pub fn search_evidence_pooled(
     let key = key.unwrap_or("");
     let scope = scope.key();
     let anchor = anchor.unwrap_or(0);
-    let filter="WHERE (?1='' OR source=?1 OR (?1='tag' AND source='source_tag') OR (?1='ocr' AND source IN ('ocr_alt','ocr_legacy','ocr_image','ocr_image_alt'))) AND instr(folded,?2)>0 AND (?3='' OR (key=?3 AND source!='filename')) AND (end>=?4 OR requested_end>=?4 OR time_basis='audio_relative') AND (source NOT IN ('ocr_alt','ocr_image_alt') OR ?2!='') AND ((source IN ('ocr','ocr_alt','ocr_legacy','ocr_image','ocr_image_alt') AND ?5) OR (source='speech' AND ?6) OR (source='sound' AND ?7) OR source IN ('filename','tag','visual','source_tag'))";
+    let filter="WHERE (?1='' OR source=?1 OR (?1='tag' AND source='source_tag') OR (?1='ocr' AND source IN ('ocr_alt','ocr_legacy','ocr_image','ocr_image_alt'))) AND instr(folded,?2)>0 AND (?3='' OR (key=?3 AND source!='filename')) AND (end>=?4 OR requested_end>=?4 OR time_basis='audio_relative') AND (source NOT IN ('ocr_alt','ocr_image_alt') OR ?2!='') AND ((source IN ('ocr','ocr_alt','ocr_legacy','ocr_image','ocr_image_alt') AND ?5) OR (source='speech' AND ?6) OR (source='sound' AND ?7) OR source IN ('filename','tag','visual','source_tag','annotation'))";
     let filter = format!(
         "{filter}{}",
         if allowed.is_some() {

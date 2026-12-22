@@ -949,7 +949,7 @@ fn verify_decoder_capacity(c: &Config, fingerprint: &str, cancel: &AtomicBool) -
             crate::whisper_worker::executable(&safety::executable_hash(&c.whisper, cancel)?)
         {
             let mut session = crate::whisper_worker::Session::default();
-            let (_, _, log, _) = session
+            let (_, _, _, log, _) = session
                 .transcribe(
                     crate::whisper_worker::Profile {
                         exe: &exe,
@@ -1100,6 +1100,10 @@ pub fn transcripts(
     let (mut args_out, fingerprint, version) = whisper_profile(c, cancel)?;
     verify_decoder_capacity(c, &fingerprint, cancel)?;
     let worker_args = args_out.clone();
+    let (_, help) = whisper_options(c, cancel)?;
+    let full_json = help
+        .split_whitespace()
+        .any(|flag| flag.trim_end_matches(',') == "--output-json-full");
     let worker = if c.whisper_settings.processors == 1 {
         crate::whisper_worker::executable(&safety::executable_hash(&c.whisper, cancel)?)
     } else {
@@ -1135,7 +1139,13 @@ pub fn transcripts(
         args_out.extend(args(&["--output-txt", "--output-srt", "--print-progress"]));
         let allowed: Vec<_> = pending
             .iter()
-            .flat_map(|item| [item.output.join("raw.txt"), item.output.join("raw.srt")])
+            .flat_map(|item| {
+                let mut paths = vec![item.output.join("raw.txt"), item.output.join("raw.srt")];
+                if full_json {
+                    paths.push(item.output.join("raw.json"));
+                }
+                paths
+            })
             .collect();
         let markers: Vec<_> = pending
             .iter()
@@ -1183,7 +1193,7 @@ pub fn transcripts(
                     progress(item.index, 0., "Thermal pressure: CPU fallback");
                 }
                 progress(item.index, 0., "Transcribing");
-                let (txt, srt, log, reused) = session.transcribe(
+                let (txt, srt, evidence, log, reused) = session.transcribe(
                     crate::whisper_worker::Profile {
                         exe: &exe,
                         args: &thermal_args,
@@ -1215,6 +1225,7 @@ pub fn transcripts(
                 );
                 safety::write_new(&item.output.join("raw.txt"), &txt)?;
                 safety::write_new(&item.output.join("raw.srt"), &srt)?;
+                safety::write_new(&item.output.join("raw.json"), &evidence)?;
                 safety::write_new(&item.output.join("whisper.log"), log.as_bytes())?;
                 retained[item.index] = reused;
                 observed.push(index);
@@ -1229,6 +1240,9 @@ pub fn transcripts(
             }
         } else {
             crate::whisper_worker::release()?;
+            if full_json {
+                args_out.push("--output-json-full".into());
+            }
             let cpu_fallback = crate::thermal::dispatch(
                 &c.native_helper,
                 &c.thermal_policy,
@@ -1356,6 +1370,18 @@ pub fn transcripts(
                 report.speech_evidence_available = speech_evidence.is_some();
                 let mut names = crate::inventory::SPEECH.to_vec();
                 names.extend(["raw.txt", "raw.srt", "verification.json"]);
+                if using_worker || full_json {
+                    let evidence: serde_json::Value = serde_json::from_reader(
+                        safety::open_artifact(&item.output.join("raw.json"))?,
+                    )?;
+                    crate::transcript_verification::apply_token_evidence(
+                        &mut report,
+                        &evidence,
+                        item.audio.artifact.duration,
+                        &c.whisper_verification,
+                    );
+                    names.push("raw.json");
+                }
                 let retry_files = verify_ranges(c, root, &item, &mut report, cancel, |label| {
                     progress(item.index, 0.99, label)
                 })?;
@@ -1520,6 +1546,82 @@ fn verify_ranges(
             cancel,
         )?;
     }
+    let enhanced = if c.whisper_verification.enhanced_audio {
+        let path = item.output.join("verification-enhanced.wav");
+        let argv = args(&[
+            "-nostdin",
+            "-n",
+            "-v",
+            "error",
+            "-xerror",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            &item.wav,
+            "-map",
+            "0:a:0",
+            "-af",
+            "highpass=f=80,lowpass=f=7000,volume=0.9",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            "-rf64",
+            "auto",
+            "-f",
+            "wav",
+            &string(&path)?,
+        ]);
+        progress("Preparing optional enhanced audio");
+        let output = MediaSandbox {
+            outputs: &[&path],
+            ..Default::default()
+        }
+        .run_guarded(
+            &c.ffmpeg,
+            &argv,
+            cancel,
+            Duration::from_secs(86400),
+            |_| {},
+            || {
+                crate::thermal::check_active(&c.native_helper, &c.thermal_policy, cancel, false)?;
+                safety::free(root, c.min_free_gib, 0).map(|_| ())
+            },
+        )?;
+        ensure!(
+            output.stderr.trim().is_empty(),
+            "Enhanced audio: {}",
+            output.stderr
+        );
+        validate_wav(c, &path, Some(item.audio.artifact.duration), cancel, || {
+            crate::thermal::check_active(&c.native_helper, &c.thermal_policy, cancel, false)?;
+            safety::free(root, c.min_free_gib, 0).map(|_| ())
+        })?;
+        ensure!(
+            crate::wav::samples(&path)? == crate::wav::samples(Path::new(&item.wav))?,
+            "Enhanced audio changed the sample count"
+        );
+        safety::json_new(
+            &item.output.join("verification-enhanced.json"),
+            &json!({
+                "arguments": argv,
+                "source_audio_id": item.audio.artifact.id,
+                "source_sha256": item.audio.artifact.files.get("audio.wav"),
+                "enhanced_sha256": safety::hash_artifact(&path, cancel)?,
+                "filter": "highpass=f=80,lowpass=f=7000,volume=0.9",
+                "sample_rate": 16000, "channels": 1
+            }),
+        )?;
+        files.extend([
+            "verification-enhanced.wav".into(),
+            "verification-enhanced.json".into(),
+        ]);
+        Some(string(&path)?)
+    } else {
+        None
+    };
     for (index, (start, end)) in windows.into_iter().enumerate() {
         if end > i32::MAX as u64 {
             continue;
@@ -1552,9 +1654,15 @@ fn verify_ranges(
             let txt_path = item.output.join(&txt);
             let srt_path = item.output.join(&srt);
             let mut argv = profile.args()?;
+            let use_enhanced = enhanced.is_some()
+                && (attempt % 2 == 1 || c.whisper_verification.max_attempts == 1);
             argv.extend(args(&[
                 "--file",
-                &item.wav,
+                if use_enhanced {
+                    enhanced.as_deref().unwrap()
+                } else {
+                    &item.wav
+                },
                 "--offset-t",
                 &start.to_string(),
                 "--duration",
@@ -1574,6 +1682,7 @@ fn verify_ranges(
                 srt: None,
                 log: None,
                 error: None,
+                enhanced_audio: use_enhanced,
             };
             let result = MediaSandbox {
                 outputs: &[&txt_path, &srt_path],
@@ -1652,6 +1761,142 @@ fn verify_ranges(
         }
     }
     Ok(files)
+}
+
+/// Verify an existing transcript using its validated WAV. A requested range
+/// restricts decoding to that interval; no primary transcription is rerun.
+pub(crate) fn verify_transcript(
+    c: &Config,
+    root: &Path,
+    m: &Media,
+    expected_id: &str,
+    range: Option<(u64, u64)>,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(&str),
+) -> Result<Saved> {
+    let audio = latest(root, m, Stage::Audio, None, None, cancel)?.context("No validated WAV")?;
+    let current = latest(
+        root,
+        m,
+        Stage::Transcript,
+        Some(&audio.artifact.id),
+        None,
+        cancel,
+    )?
+    .context("No validated transcript")?;
+    ensure!(
+        current.artifact.id == expected_id,
+        "Transcript changed. Reload review."
+    );
+    ensure!(
+        current.artifact.files.contains_key("raw.srt"),
+        "This legacy transcript has no raw subtitles; transcribe it first."
+    );
+    let duration = audio.artifact.duration;
+    let duration_ms = (duration * 1000.).round() as u64;
+    if let Some((start, end)) = range {
+        ensure!(
+            start < end && end <= duration_ms,
+            "Invalid verification range"
+        );
+    }
+    safety::free(root, c.min_free_gib, 0)?;
+    let output = safety::new_media_run(root, "transcripts", m)?;
+    let mut names = Vec::new();
+    for name in [
+        "transcript.txt",
+        "transcript.srt",
+        "raw.txt",
+        "raw.srt",
+        "raw.json",
+        "whisper.log",
+        "manual-selection.json",
+    ] {
+        if !current.artifact.files.contains_key(name) {
+            continue;
+        }
+        safety::check_cancel(cancel)?;
+        safety::free(root, c.min_free_gib, 0)?;
+        let mut input = safety::open_artifact(&current.path.join(name))?;
+        let mut dest = safety::create_new(&output.join(name))?;
+        std::io::copy(&mut input, &mut dest)?;
+        names.push(name.to_owned());
+    }
+    let item = TranscriptInput {
+        index: 0,
+        media: m,
+        wav: string(&audio.path.join("audio.wav"))?,
+        audio,
+        output,
+    };
+    let raw = std::io::read_to_string(safety::open_artifact(&item.output.join("raw.srt"))?)?;
+    let speech = if c.whisper_verification.detect_gaps {
+        match saved_speech_evidence(root, &item, cancel)? {
+            Some(evidence) => Some(evidence),
+            None => fresh_speech_evidence(c, root, &item, cancel)?,
+        }
+    } else {
+        None
+    };
+    let mut settings = c.clone();
+    settings.whisper_verification.enabled = true;
+    settings.whisper_verification.auto_retry = true;
+    let mut report = crate::transcript_verification::inspect(
+        &raw,
+        duration,
+        speech.as_deref().unwrap_or_default(),
+        &settings.whisper_verification,
+    )?;
+    report.speech_evidence_available = speech.is_some();
+    if current.artifact.files.contains_key("raw.json") {
+        let evidence: serde_json::Value =
+            serde_json::from_reader(safety::open_artifact(&item.output.join("raw.json"))?)?;
+        crate::transcript_verification::apply_token_evidence(
+            &mut report,
+            &evidence,
+            duration,
+            &settings.whisper_verification,
+        );
+    }
+    if let Some((start_ms, end_ms)) = range {
+        report.ranges = vec![crate::transcript_verification::FlaggedRange {
+            start_ms,
+            end_ms,
+            reasons: vec!["User requested range".into()],
+        }];
+    }
+    let extra = verify_ranges(&settings, root, &item, &mut report, cancel, &mut progress)?;
+    ensure!(
+        range.is_none() || !report.attempts.is_empty(),
+        "Whisper cannot retry this range; check offset support and range limits"
+    );
+    names.extend(extra);
+    safety::json_new(&item.output.join("verification.json"), &report)?;
+    names.push("verification.json".into());
+    safety::json_new(
+        &item.output.join("verification-source.json"),
+        &json!({
+            "previous_transcript_id": current.artifact.id, "requested_range": range
+        }),
+    )?;
+    names.push("verification-source.json".into());
+    let mut detail = current.artifact.detail.clone();
+    detail["verification_requires_review"] = json!(report.requires_review());
+    detail["verification_ranges"] = json!(report.ranges.len());
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    validate_saved(root, &item.audio, cancel)?;
+    commit(
+        root,
+        item.output,
+        m,
+        Stage::Transcript,
+        current.artifact.fingerprint,
+        item.audio.artifact.id,
+        duration,
+        &names,
+        detail,
+        cancel,
+    )
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

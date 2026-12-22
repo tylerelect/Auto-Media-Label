@@ -179,7 +179,8 @@ pub fn ribbon(
                     eframe::egui::Button::image_and_text(
                         super::icons::command_image(ui, item.command),
                         item.label,
-                    ),
+                    )
+                    .min_size(eframe::egui::vec2(0., 32.)),
                 )
                 .clicked()
             {

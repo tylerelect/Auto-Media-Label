@@ -1,5 +1,7 @@
 > **Current priority order:** [Remaining work](REMAINING_WORK.md). This matrix retains individual requirement evidence and acceptance status.
 
+v5 continuation: [implementation and acceptance](IMPLEMENTATION_VERIFICATION.md). Earlier rows retain their original verification scope.
+
 <!-- current-pilot-status -->
 > **Current status (2026-12-19):** Two previously failing MP4s now have validated one-second OCR artifacts after the native container-type fix and a warmed Vision runtime. Cold Vision compiler reliability, physical storage/thermal transitions, independent classifier accuracy, and installed redesign acceptance remain open. Earlier dated results describe their original test scope. [Pilot output](PILOT_VALIDATION.md) · [Next work](DEVELOPMENT_CHECKPOINT.md).
 

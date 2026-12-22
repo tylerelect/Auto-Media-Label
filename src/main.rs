@@ -1,5 +1,6 @@
 //! Application state, desktop UI, diagnostics, and worker orchestration. Blocking network and media operations belong on workers; stage results are committed independently.
 
+mod annotations;
 mod classification;
 mod config;
 mod dav_transport;
@@ -10,6 +11,7 @@ mod integration_tests;
 mod inventory;
 mod journal;
 mod library;
+mod native_preview;
 mod ocr;
 mod ocr_policy;
 mod photoprism;
@@ -21,6 +23,7 @@ mod reuse_preview;
 mod review;
 mod ribbon;
 mod safety;
+mod search_preferences;
 mod sound;
 mod stage_plan;
 mod still_ocr;
@@ -87,6 +90,31 @@ struct Row {
     no_audio: bool,
 }
 impl Row {
+    fn discovered(media: Media) -> Self {
+        Self {
+            date: library::filename_date(&media.relative),
+            media,
+            output_root: PathBuf::new(),
+            compatible: [false; 5],
+            stage_paths: Default::default(),
+            observed_stage_bytes: [None; 5],
+            audio: false,
+            transcript: false,
+            tags: false,
+            category: None,
+            vision_frames: None,
+            ocr_samples: None,
+            legacy_ocr_samples: None,
+            tag_names: Vec::new(),
+            review: false,
+            approval: None,
+            duration: None,
+            audio_duration: None,
+            video_duration: None,
+            storage_probe: None,
+            no_audio: false,
+        }
+    }
     // A legacy OCR export remains searchable, but does not satisfy the new
     // independent OCR stage. A verified silent video has no WAV/speech work.
     fn saved_stages(&self) -> [bool; 5] {
@@ -178,6 +206,10 @@ enum Msg {
     PlaybackStatus(String),
     Evidence(Vec<index::Evidence>, usize),
     EvidenceError(String),
+    SearchPreferences(Result<search_preferences::Preferences, String>),
+    Thumbnail(String, String, Vec<u8>),
+    NativePreview(String, String, PathBuf, Option<u64>, serde_json::Value),
+    AnnotationSaved,
     SyncPreview(Box<serde_json::Value>),
     Status(String),
     Progress(String, f32),
@@ -202,6 +234,18 @@ enum Msg {
 }
 enum ReviewAction {
     Load,
+    SaveTranscriptEdit {
+        id: String,
+        srt: String,
+    },
+    VerifyTranscript {
+        id: String,
+        range: Option<(u64, u64)>,
+    },
+    AcceptTranscriptRange {
+        id: String,
+        attempt: usize,
+    },
     Approve {
         id: String,
         ocr_id: Option<String>,
@@ -745,7 +789,7 @@ fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
         (move || {
             let (volumes, unavailable) = storage_pool::connected(c);
             report_pool(tx, &volumes, &unavailable);
-            for (path, error) in unavailable {
+            for (path, error) in &unavailable {
                 status(tx, format!("Storage unavailable: {path} · {error}"));
             }
             for volume in &volumes {
@@ -756,6 +800,16 @@ fn diagnose(c: &Config, tx: &mpsc::Sender<Msg>, cancel: &AtomicBool) -> bool {
                         volume.root.display(),
                         library::source_size(u128::from(volume.free))
                     ),
+                );
+            }
+            if volumes.is_empty() {
+                anyhow::bail!(
+                    "No verified output folder. {}",
+                    unavailable
+                        .iter()
+                        .map(|(path, error)| format!("{path}: {error}"))
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 );
             }
             let destination = storage_pool::control(c, &volumes)?;
@@ -899,14 +953,22 @@ fn report_vision_fallback(tx: &mpsc::Sender<Msg>, media: &Media, saved: &pipelin
     }
 }
 
-fn update_batch_progress(positions: &Mutex<(Vec<f32>, f32)>, index: usize, progress: f32) -> f32 {
+struct BatchPositions {
+    fractions: Vec<f32>,
+    weights: Vec<f64>,
+    total_weight: f64,
+    completed_weight: f64,
+}
+
+fn update_batch_progress(positions: &Mutex<BatchPositions>, index: usize, progress: f32) -> f32 {
     let mut state = positions
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let progress = progress.max(state.0[index]);
-    state.1 += progress - state.0[index];
-    state.0[index] = progress;
-    (state.1 / state.0.len() as f32).clamp(0., 1.)
+    let progress = progress.max(state.fractions[index]);
+    let delta = f64::from(progress - state.fractions[index]) * state.weights[index];
+    state.completed_weight += delta;
+    state.fractions[index] = progress;
+    (state.completed_weight / state.total_weight).clamp(0., 1.) as f32
 }
 
 fn retry_transient<T>(cancel: &AtomicBool, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
@@ -1003,6 +1065,24 @@ fn worker(
         report_pool(&tx, &volumes, &unavailable);
         for (path, error) in unavailable {
             status(&tx, format!("Storage unavailable: {path} · {error}"));
+        }
+        if (volumes.is_empty()
+            || (matches!(job, Job::RefreshScan)
+                && storage_pool::control(&c, &volumes)
+                    .and_then(|volume| safety::free(&volume.root, c.min_free_gib, 0))
+                    .is_err()))
+            && matches!(job, Job::Load | Job::RefreshScan)
+        {
+            status(&tx, "Output unavailable. Listing originals read-only; saved result status is unavailable.");
+            let dav = Dav::connect(&c, &cancel)?;
+            let _ = tx.send(Msg::ScanCount(0));
+            let media = dav.scan_media(c.discover_still_images, &cancel, |count| {
+                let _ = tx.send(Msg::ScanCount(count));
+            })?;
+            let _ = tx.send(Msg::Library(
+                media.into_iter().map(Row::discovered).collect(),
+            ));
+            return Ok(());
         }
         ensure!(!volumes.is_empty(), "No verified output folders connected");
         let source_id = safety::hash_bytes(&serde_json::to_vec(&(&c.source, &c.username))?);
@@ -1418,7 +1498,30 @@ fn worker(
             (1..=4).contains(&c.audio_workers),
             "Audio workers must be 1–4"
         );
-        let positions = Mutex::new((vec![0.; total], 0.));
+        let durations: Option<Vec<f64>> = planned
+            .iter()
+            .map(|(_, _, input)| input.duration_seconds)
+            .collect();
+        let duration_weighted = durations.is_some();
+        let weights = durations.unwrap_or_else(|| vec![1.; total]);
+        let total_weight = weights.iter().sum::<f64>().max(1.);
+        if duration_weighted {
+            status(
+                &tx,
+                format!("Batch: {total} media · {total_weight:.1} s total media duration"),
+            );
+        } else {
+            status(
+                &tx,
+                format!("Batch: {total} media · total duration unavailable"),
+            );
+        }
+        let positions = Mutex::new(BatchPositions {
+            fractions: vec![0.; total],
+            weights,
+            total_weight,
+            completed_weight: 0.,
+        });
         let finished = AtomicUsize::new(0);
         let process_video = |i: usize,
                              m: &Media,
@@ -1609,11 +1712,16 @@ fn worker(
                     let within_file = (phase as f32 + n.clamp(0., 1.)) / stages.len() as f32;
                     let overall = update_batch_progress(&positions, i, within_file);
                     let completed = finished.load(Ordering::Relaxed);
-                    let eta = if completed == 0 {
+                    let elapsed_batch = batch_start.elapsed().as_secs_f64();
+                    let eta = if !duration_weighted
+                        || completed == 0
+                        || overall < 0.01
+                        || elapsed_batch < 5.
+                    {
                         String::new()
                     } else {
-                        let rate = batch_start.elapsed().as_secs_f64() / completed as f64;
-                        let seconds = (rate * total.saturating_sub(completed) as f64).ceil() as u64;
+                        let seconds = (elapsed_batch * f64::from(1. - overall) / f64::from(overall))
+                            .ceil() as u64;
                         format!(" · ~{seconds} s left")
                     };
                     let elapsed = video_start.elapsed().as_secs();
@@ -2251,11 +2359,23 @@ struct App {
     stages_selected: [bool; 5],
     search: library::Search,
     library_page: usize,
+    library_columns: [bool; 13],
+    library_widths: [f32; 3],
+    thumbnails: std::collections::HashMap<(String, String), egui::TextureHandle>,
+    native_parent: *mut std::ffi::c_void,
+    native_preview: Option<native_preview::Preview>,
+    preview_key: Option<(String, String)>,
+    preview_title: String,
+    preview_meta: Option<serde_json::Value>,
+    preview_positions: std::collections::HashMap<(String, String), u64>,
     processing_filter: library::Processing,
     review_media: Option<Media>,
     review_data: Option<review::ClassificationReview>,
     sync_preview: Option<Box<serde_json::Value>>,
     transcript_query: String,
+    transcript_edit: Option<(String, String)>,
+    transcript_retry_start: f64,
+    transcript_retry_end: f64,
     show_annotated: bool,
     review_labels: String,
     review_note: String,
@@ -2275,8 +2395,42 @@ struct App {
     evidence: Vec<index::Evidence>,
     evidence_status: String,
     evidence_loaded: bool,
+    search_preferences: search_preferences::Preferences,
+    search_preferences_loaded: bool,
+    saved_search_name: String,
+    favorites_only: bool,
+    annotation_seconds: f64,
+    annotation_text: String,
+    annotation_refresh: bool,
 }
 impl App {
+    fn save_annotation(&mut self, media: Media, duration: f64, ms: u64, text: String) {
+        if self.rx.is_some() || self.folder_picker.is_some() {
+            return;
+        }
+        let config = self.config_for_media(&media);
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.active_job = Job::Load;
+        self.progress = ("Saving annotation".into(), 0.);
+        self.stage_progress = None;
+        self.scan_count = None;
+        thread::spawn(move || {
+            let result = (|| -> Result<()> {
+                let root = root(&config)?;
+                let _lock = safety::lock_configured_root(&root, &config)?;
+                safety::free(&root, config.min_free_gib, 0)?;
+                annotations::save(&root, &media, ms, duration, &text)?;
+                let _ = tx.send(Msg::AnnotationSaved);
+                Ok(())
+            })();
+            if let Err(error) = &result {
+                let _ = tx.send(Msg::EvidenceError(format!("{error:#}")));
+            }
+            let _ = tx.send(Msg::Done(result.is_ok()));
+        });
+    }
+
     fn new() -> Self {
         let resources = bundle_resources(std::env::current_exe().ok().as_deref());
         let p = std::env::args().nth(1).unwrap_or_else(|| {
@@ -2321,6 +2475,14 @@ impl App {
     }
 
     fn empty(config: Config, p: String, log: String) -> Self {
+        let library_columns = config.library_columns;
+        let library_widths = config.library_widths.map(|width| {
+            if width.is_finite() {
+                width.clamp(80., 400.)
+            } else {
+                190.
+            }
+        });
         Self {
             config,
             config_path: p.clone(),
@@ -2391,11 +2553,23 @@ impl App {
             stages_selected: [true, true, false, false, true],
             search: library::Search::default(),
             library_page: 0,
+            library_columns,
+            library_widths,
+            thumbnails: Default::default(),
+            native_parent: std::ptr::null_mut(),
+            native_preview: None,
+            preview_key: None,
+            preview_title: String::new(),
+            preview_meta: None,
+            preview_positions: Default::default(),
             processing_filter: library::Processing::All,
             review_media: None,
             review_data: None,
             sync_preview: None,
             transcript_query: String::new(),
+            transcript_edit: None,
+            transcript_retry_start: 0.,
+            transcript_retry_end: 15.,
             show_annotated: false,
             review_labels: String::new(),
             review_note: String::new(),
@@ -2415,6 +2589,13 @@ impl App {
             evidence: vec![],
             evidence_status: String::new(),
             evidence_loaded: false,
+            search_preferences: Default::default(),
+            search_preferences_loaded: false,
+            saved_search_name: String::new(),
+            favorites_only: false,
+            annotation_seconds: 0.,
+            annotation_text: String::new(),
+            annotation_refresh: false,
         }
     }
     fn choose_folder(&mut self, target: FolderTarget) {
@@ -2531,6 +2712,16 @@ impl App {
             }
         }
         if matches!(j, Job::Stages(_))
+            && self
+                .rows
+                .iter()
+                .any(|row| row.output_root.as_os_str().is_empty())
+        {
+            self.logs
+                .push("Bind output and refresh the library before processing.".into());
+            return;
+        }
+        if matches!(j, Job::Stages(_))
             && (self.rows.is_empty()
                 || ((self.selected.is_empty() || self.selected.len() == self.rows.len())
                     && !self.confirm_library))
@@ -2565,7 +2756,7 @@ impl App {
         }
         if !matches!(
             j,
-            Job::Diagnose | Job::CheckWhisper | Job::Load | Job::BindStorage
+            Job::Diagnose | Job::CheckWhisper | Job::Load | Job::BindStorage | Job::RefreshScan
         ) && !self.ready
         {
             self.logs
@@ -2615,7 +2806,7 @@ impl App {
         });
         self.rx = Some(rx);
     }
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
         let mut done = None;
         let mut bound = None;
         let mut capacity = None;
@@ -2623,6 +2814,72 @@ impl App {
             loop {
                 match rx.try_recv() {
                     Ok(Msg::Check(c)) => self.checks.push(c),
+                    Ok(Msg::Thumbnail(key, revision, pixels)) => {
+                        if pixels.len() == 160 * 90 * 3 {
+                            if self.thumbnails.len() >= 96 {
+                                self.thumbnails.clear();
+                            }
+                            let image = egui::ColorImage::from_rgb([160, 90], &pixels);
+                            let texture = ctx.load_texture(
+                                "media thumbnail",
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            self.thumbnails.insert((key, revision), texture);
+                        }
+                    }
+                    Ok(Msg::AnnotationSaved) => {
+                        self.annotation_text.clear();
+                        self.annotation_refresh = true;
+                    }
+                    Ok(Msg::NativePreview(key, revision, path, seek, meta)) => {
+                        if self.preview_key.as_ref() != Some(&(key.clone(), revision.clone())) {
+                            if let (Some(preview), Some(old_key)) =
+                                (&self.native_preview, self.preview_key.take())
+                            {
+                                let ms = preview.position();
+                                if self.preview_positions.len() >= 96 {
+                                    self.preview_positions.clear();
+                                }
+                                if ms > 0 {
+                                    self.preview_positions.insert(old_key, ms);
+                                }
+                            }
+                            self.native_preview = None;
+                            self.preview_meta = None;
+                            match native_preview::Preview::new(self.native_parent, &path) {
+                                Ok(preview) => {
+                                    if seek.is_none() {
+                                        if let Some(ms) = self
+                                            .preview_positions
+                                            .get(&(key.clone(), revision.clone()))
+                                        {
+                                            preview.seek(*ms);
+                                        }
+                                    }
+                                    self.native_preview = Some(preview);
+                                    self.preview_meta = Some(meta);
+                                    self.preview_key = Some((key.clone(), revision));
+                                    self.preview_title = self
+                                        .rows
+                                        .iter()
+                                        .find(|r| r.media.key == key)
+                                        .map(|r| r.media.relative.clone())
+                                        .unwrap_or(key);
+                                }
+                                Err(error) => {
+                                    self.preview_key = None;
+                                    self.playback_status = format!("{error:#}");
+                                }
+                            }
+                        }
+                        if let (Some(preview), Some(ms)) = (&self.native_preview, seek) {
+                            preview.seek(ms);
+                        }
+                        if let Some(preview) = &self.native_preview {
+                            preview.play();
+                        }
+                    }
                     Ok(Msg::StorageCapacity { output, free }) => {
                         capacity = Some((output, free, Instant::now()));
                     }
@@ -2684,6 +2941,13 @@ impl App {
                     }
                     Ok(Msg::ReviewLoaded(loaded)) => {
                         let (media, review) = *loaded;
+                        if self
+                            .transcript_edit
+                            .as_ref()
+                            .is_some_and(|(id, _)| Some(id) != review.transcript_id.as_ref())
+                        {
+                            self.transcript_edit = None;
+                        }
                         let current = review.history.iter().find(|record| {
                             review::matches_source(
                                 record,
@@ -2724,6 +2988,13 @@ impl App {
                     Ok(Msg::EvidenceError(message)) => {
                         self.evidence_status = message;
                         self.evidence_loaded = false;
+                    }
+                    Ok(Msg::SearchPreferences(result)) => {
+                        self.search_preferences_loaded = true;
+                        match result {
+                            Ok(prefs) => self.search_preferences = prefs,
+                            Err(error) => self.evidence_status = error,
+                        }
                     }
                     Ok(Msg::SyncPreview(preview)) => self.sync_preview = Some(preview),
                     Ok(Msg::Status(s)) => {
@@ -2852,9 +3123,19 @@ impl App {
                         && passed("FFprobe")
                         && passed("Frame analysis configuration"),
                 ];
-                if passed("Platform") && passed("Output and free space") {
+                if !self.cancel.load(Ordering::Relaxed)
+                    && (passed("WebDAV") || passed("Output and free space"))
+                {
                     self.start(Job::Load);
                 }
+            } else if matches!(self.active_job, Job::BindStorage) && done == Some(true) {
+                self.start(Job::Diagnose);
+            } else if matches!(self.active_job, Job::Load)
+                && done == Some(true)
+                && self.ready
+                && self.rows.is_empty()
+            {
+                self.start(Job::RefreshScan);
             } else if matches!(self.active_job, Job::CheckWhisper) {
                 self.stage_ready[1] =
                     self.ready && done == Some(true) && !self.cancel.load(Ordering::Relaxed);
@@ -2862,10 +3143,38 @@ impl App {
         }
     }
 }
+/// Save the explicitly applied settings to the active configuration. Keep an
+/// immutable backup of any existing configuration before replacing its name.
+fn save_active_configuration(path: &Path, config: &Config) -> Result<()> {
+    let contents = toml::to_string_pretty(config)?;
+    if !path.exists() {
+        return safety::write_new(path, contents.as_bytes());
+    }
+    ensure!(
+        !fs::symlink_metadata(path)?.file_type().is_symlink(),
+        "Configuration must not be a symlink"
+    );
+    let path = path.canonicalize()?;
+    let parent = path.parent().context("Missing configuration directory")?;
+    let previous = fs::read(&path)?;
+    let backup = parent.join(format!("config-backup-{}.toml", safety::id()));
+    safety::write_new(&backup, &previous)?;
+    let staged = parent.join(format!(".config-save-{}.toml", safety::id()));
+    safety::write_new(&staged, contents.as_bytes())?;
+    ensure!(
+        fs::read(&path)? == previous,
+        "Configuration changed on disk; reload before saving"
+    );
+    fs::rename(&staged, &path)?;
+    Ok(())
+}
+
 fn field(ui: &mut egui::Ui, name: &str, value: &mut String, help: &str) {
     ui.horizontal(|ui| {
-        ui.label(name);
-        ui.text_edit_singleline(value).on_hover_text(help);
+        ui.add_sized([150., 24.], egui::Label::new(name).wrap());
+        let width = ui.available_width().min(440.);
+        ui.add(egui::TextEdit::singleline(value).desired_width(width))
+            .on_hover_text(help);
     });
     ui.small(help);
 }
@@ -3210,7 +3519,12 @@ fn whisper_ui(ui: &mut egui::Ui, c: &mut Config, tab: &mut usize) {
             toggle(ui, "Repeated phrases", &mut verification.detect_repetition, "Flag repeated patterns for review.");
             toggle(ui, "Speech gaps", &mut verification.detect_gaps, "Use available timed speech evidence to flag potential omissions.");
             toggle(ui, "Timing anomalies", &mut verification.detect_timing, "Flag implausible word rates and timestamp issues.");
+            toggle(ui, "Low token probability", &mut verification.detect_low_confidence, "Flag low probability tokens when Whisper supplies evidence. Probability is not recognition accuracy.");
+            ui.add_enabled_ui(verification.detect_low_confidence, |ui| {
+                ui.add(egui::Slider::new(&mut verification.token_probability_threshold, 0.0..=1.0).text("Token probability threshold"));
+            });
             toggle(ui, "Alternate VAD", &mut verification.alternate_vad, "Permit alternate speech gating on recovery candidates.");
+            toggle(ui, "Enhanced audio candidates", &mut verification.enhanced_audio, "Try a separately saved, gently filtered WAV on recovery attempts. The original WAV remains available.");
             egui::ComboBox::from_label("Maximum attempts").selected_text(verification.max_attempts.to_string()).show_ui(ui, |ui| {
                 for value in [1, 2, 3, 5] { ui.selectable_value(&mut verification.max_attempts, value, value.to_string()); }
             });
@@ -3502,7 +3816,7 @@ impl App {
     }
 
     fn show_library_page(&mut self, ui: &mut egui::Ui, busy: bool) {
-        const PAGE_SIZE: usize = 50;
+        let page_size: usize = if self.config.library_gallery { 12 } else { 50 };
         if self.shared_media_filters(ui, true) {
             self.library_page = 0;
         }
@@ -3565,14 +3879,32 @@ impl App {
             library::source_size(batch.source_bytes),
             batch.unknown_sizes
         ));
-        ui.label("Sizes use WebDAV listing metadata. Generated output size is unknown until processing completes.");
+        ui.small("Source sizes from WebDAV metadata.")
+            .on_hover_text("Generated output size is unknown until processing completes.");
         if filtered.is_empty() {
-            ui.label("No matching media");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.config.library_gallery, false, "List");
+                ui.selectable_value(&mut self.config.library_gallery, true, "Gallery");
+            });
+            ui.add_space(16.);
+            if self.rows.is_empty() {
+                ui.heading("Library is empty");
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Refresh library"))
+                    .clicked()
+                {
+                    self.start(Job::RefreshScan);
+                }
+            } else {
+                ui.label("No matching media");
+            }
             return;
         }
-        let page_count = filtered.len().div_ceil(PAGE_SIZE);
+        let page_count = filtered.len().div_ceil(page_size);
         self.library_page = self.library_page.min(page_count - 1);
         ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.config.library_gallery, false, "List");
+            ui.selectable_value(&mut self.config.library_gallery, true, "Gallery");
             if ui
                 .add_enabled(self.library_page > 0, egui::Button::new("Previous"))
                 .clicked()
@@ -3595,40 +3927,143 @@ impl App {
                 self.library_page += 1;
             }
         });
+        if self.config.library_gallery {
+            let page: Vec<Media> = filtered
+                .iter()
+                .skip(self.library_page * page_size)
+                .take(page_size)
+                .map(|&i| self.rows[i].media.clone())
+                .collect();
+            if ui
+                .add_enabled(!busy, egui::Button::new("Load page thumbnails"))
+                .clicked()
+            {
+                self.start_thumbnails(page.clone());
+            }
+            ui.horizontal_wrapped(|ui| {
+                for media in page {
+                    ui.push_id(&media.key, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(160.);
+                            let key = (media.key.clone(), media.revision.clone());
+                            let response = if let Some(texture) = self.thumbnails.get(&key) {
+                                ui.add(egui::Image::new(texture).sense(egui::Sense::click()))
+                            } else {
+                                ui.add_sized([160., 90.], egui::Button::new("No thumbnail"))
+                            };
+                            let name = Path::new(&media.relative)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(&media.relative);
+                            let title = ui.add(
+                                egui::Label::new(name)
+                                    .sense(egui::Sense::click())
+                                    .truncate(),
+                            );
+                            if response.clicked() || title.clicked() {
+                                self.inspected_key = Some(media.key.clone());
+                            }
+                            let mut selected = self.selected.contains(&media.key);
+                            if ui.checkbox(&mut selected, "Select").changed() {
+                                if selected {
+                                    self.selected.insert(media.key.clone());
+                                } else {
+                                    self.selected.remove(&media.key);
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+            return;
+        }
         let saved_counts = summary.saved;
         ui.label(format!("Saved results in matches · WAV {} · Speech {} · Frames {} · OCR {} · Classification {}",
             saved_counts[0], saved_counts[1], saved_counts[2], saved_counts[3], saved_counts[4]));
         ui.small("Done = compatible · Saved = validated, reuse rechecked on Run · Legacy = earlier OCR · N/A = not applicable");
+        ui.collapsing("Columns", |ui| {
+            for (visible, label) in self.library_columns.iter_mut().zip([
+                "Source folder",
+                "Processing",
+                "WAV",
+                "Speech",
+                "Frames",
+                "OCR",
+                "Classify",
+                "Review",
+                "Category",
+                "Tags",
+                "Filename date",
+                "Size",
+                "Duration",
+            ]) {
+                ui.checkbox(visible, label);
+            }
+            for (width, label) in
+                self.library_widths
+                    .iter_mut()
+                    .zip(["File width", "Folder width", "Tags width"])
+            {
+                ui.add(egui::Slider::new(width, 80. ..=400.).text(label));
+            }
+            if ui.button("Reset columns").clicked() {
+                self.library_columns = [true; 13];
+                self.library_widths = [190., 145., 180.];
+            }
+            self.config.library_columns = self.library_columns;
+            self.config.library_widths = self.library_widths;
+        });
         let mut playback = None;
         egui::ScrollArea::horizontal()
             .id_salt("library-columns")
             .show(ui, |ui| {
                 egui::Grid::new("library").striped(true).show(ui, |ui| {
-                    for label in [
-                        "Select",
-                        "File",
-                        "Details",
-                        "Source folder",
-                        "Processing",
-                        "WAV",
-                        "Speech",
-                        "Frames",
-                        "OCR",
-                        "Classify",
-                        "Review",
-                        "Category",
-                        "Tags",
-                        "Filename date",
-                        "Size",
-                        "Duration",
-                    ] {
-                        ui.strong(label);
+                    ui.strong("Select");
+                    if ui.button("File").clicked() {
+                        self.search.sort = library::Sort::Path;
+                    }
+                    ui.strong("Details");
+                    for (index, (visible, label)) in self
+                        .library_columns
+                        .iter()
+                        .zip([
+                            "Source folder",
+                            "Processing",
+                            "WAV",
+                            "Speech",
+                            "Frames",
+                            "OCR",
+                            "Classify",
+                            "Review",
+                            "Category",
+                            "Tags",
+                            "Filename date",
+                            "Size",
+                            "Duration",
+                        ])
+                        .enumerate()
+                    {
+                        if !*visible {
+                            continue;
+                        }
+                        if index == 10 || index == 11 {
+                            if ui.button(label).clicked() {
+                                self.search.sort = match (index, self.search.sort) {
+                                    (10, library::Sort::Newest) => library::Sort::Oldest,
+                                    (10, _) => library::Sort::Newest,
+                                    (11, library::Sort::Largest) => library::Sort::Smallest,
+                                    _ => library::Sort::Largest,
+                                };
+                            }
+                        } else {
+                            ui.strong(label);
+                        }
                     }
                     ui.end_row();
                     for r in filtered
                         .iter()
-                        .skip(self.library_page * PAGE_SIZE)
-                        .take(PAGE_SIZE)
+                        .skip(self.library_page * page_size)
+                        .take(page_size)
                         .map(|&i| &self.rows[i])
                     {
                         let mut selected = self.selected.contains(&r.media.key);
@@ -3652,7 +4087,7 @@ impl App {
                         let response = ui
                             .push_id((&r.media.key, "file"), |ui| {
                                 ui.add_sized(
-                                    [190., 22.],
+                                    [self.library_widths[0], 22.],
                                     egui::Button::new(filename).selected(selected).truncate(),
                                 )
                                 .on_hover_text(&r.media.relative)
@@ -3690,10 +4125,20 @@ impl App {
                                 self.selected.remove(&r.media.key);
                             }
                         }
-                        ui.add_sized([145., 22.], egui::Label::new(folder).truncate())
+                        if self.library_columns[0] {
+                            ui.add_sized(
+                                [self.library_widths[1], 22.],
+                                egui::Label::new(folder).truncate(),
+                            )
                             .on_hover_text(folder);
-                        ui.label(r.processing().label());
+                        }
+                        if self.library_columns[1] {
+                            ui.label(r.processing().label());
+                        }
                         for index in 0..5 {
+                            if !self.library_columns[index + 2] {
+                                continue;
+                            }
                             let status = r.stage_status(index);
                             let detail = match index {
                                 2 => r.vision_frames.map(|count| format!(" ({count})")),
@@ -3715,32 +4160,47 @@ impl App {
                                 response.on_hover_text(path.to_string_lossy());
                             }
                         }
-                        ui.label(match r.approval {
-                            Some(true) => "Approved",
-                            Some(false) => "Rejected",
-                            None if r.tags => "Suggested",
-                            None => "Pending",
-                        });
-                        ui.label(r.category.as_deref().unwrap_or("Pending"));
+                        if self.library_columns[7] {
+                            ui.label(match r.approval {
+                                Some(true) => "Approved",
+                                Some(false) => "Rejected",
+                                None if r.tags => "Suggested",
+                                None => "Pending",
+                            });
+                        }
+                        if self.library_columns[8] {
+                            ui.label(r.category.as_deref().unwrap_or("Pending"));
+                        }
                         let tags = r.tag_names.join(", ");
-                        ui.add_sized([180., 22.], egui::Label::new(&tags).truncate())
+                        if self.library_columns[9] {
+                            ui.add_sized(
+                                [self.library_widths[2], 22.],
+                                egui::Label::new(&tags).truncate(),
+                            )
                             .on_hover_text(tags);
-                        ui.label(
-                            r.date
-                                .map(|date| date.to_string())
-                                .unwrap_or_else(|| "—".into()),
-                        );
-                        ui.label(
-                            r.media
-                                .bytes
-                                .map(|bytes| library::source_size(u128::from(bytes)))
-                                .unwrap_or_else(|| "—".into()),
-                        );
-                        ui.label(
-                            r.duration
-                                .map(|seconds| format!("{seconds:.1} s"))
-                                .unwrap_or_else(|| "—".into()),
-                        );
+                        }
+                        if self.library_columns[10] {
+                            ui.label(
+                                r.date
+                                    .map(|date| date.to_string())
+                                    .unwrap_or_else(|| "—".into()),
+                            );
+                        }
+                        if self.library_columns[11] {
+                            ui.label(
+                                r.media
+                                    .bytes
+                                    .map(|bytes| library::source_size(u128::from(bytes)))
+                                    .unwrap_or_else(|| "—".into()),
+                            );
+                        }
+                        if self.library_columns[12] {
+                            ui.label(
+                                r.duration
+                                    .map(|seconds| format!("{seconds:.1} s"))
+                                    .unwrap_or_else(|| "—".into()),
+                            );
+                        }
                         ui.end_row();
                     }
                 });
@@ -3781,6 +4241,10 @@ impl App {
         if self.rx.is_some() || self.folder_picker.is_some() {
             return;
         }
+        if self.config.integrated_preview && !preview && !default_player && !media.is_still() {
+            self.start_native_preview(media, at);
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let config = self.config_for_media(&media);
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -3800,32 +4264,29 @@ impl App {
         self.stage_progress = None;
         self.scan_count = None;
         thread::spawn(move || {
-            let result = Dav::connect(&config, &cancel).and_then(|dav| {
-                if default_player {
-                    return player::open_default(
+            let result = if default_player {
+                player::open_default(
+                    &config,
+                    root(&config).ok().as_deref(),
+                    &media,
+                    &cancel,
+                    |fraction| {
+                        let _ = tx.send(Msg::Progress("Preparing playback copy".into(), fraction));
+                    },
+                )
+            } else {
+                Dav::connect(&config, &cancel).and_then(|dav| {
+                    player::play(
                         &config,
                         root(&config).ok().as_deref(),
                         &dav,
                         &media,
+                        at,
+                        preview,
                         &cancel,
-                        |fraction| {
-                            let _ = tx.send(Msg::Progress(
-                                "Preparing verified original".into(),
-                                fraction,
-                            ));
-                        },
-                    );
-                }
-                player::play(
-                    &config,
-                    root(&config).ok().as_deref(),
-                    &dav,
-                    &media,
-                    at,
-                    preview,
-                    &cancel,
-                )
-            });
+                    )
+                })
+            };
             let message = match &result {
                 Ok(()) if default_player => "Opened in default media player".into(),
                 Ok(()) => "Playback closed".into(),
@@ -3835,6 +4296,92 @@ impl App {
             let _ = tx.send(Msg::PlaybackStatus(message));
             let _ = tx.send(Msg::Done(result.is_ok()));
         });
+    }
+
+    fn start_native_preview(&mut self, media: Media, at: Option<(u64, bool)>) {
+        if self
+            .preview_key
+            .as_ref()
+            .is_some_and(|(key, revision)| key == &media.key && revision == &media.revision)
+        {
+            if let (Some(preview), Some(meta)) = (&self.native_preview, &self.preview_meta) {
+                if let Some((ms, relative)) = at {
+                    match player::seek_seconds(meta, ms, relative) {
+                        Ok(seconds) => preview.seek((seconds * 1000.).round() as u64),
+                        Err(error) => {
+                            self.playback_status = format!("{error:#}");
+                            return;
+                        }
+                    }
+                }
+                preview.play();
+                return;
+            }
+        }
+        let config = self.config_for_media(&media);
+        let (tx, rx) = mpsc::channel();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        self.rx = Some(rx);
+        self.active_job = Job::Load;
+        self.progress = (
+            "Preparing verified preview; remote media may be cached".into(),
+            0.,
+        );
+        self.stage_progress = None;
+        self.scan_count = None;
+        thread::spawn(move || {
+            let result = (|| -> Result<()> {
+                let dav = Dav::connect(&config, &cancel)?;
+                let path = player::prepare_local(
+                    &config,
+                    root(&config).ok().as_deref(),
+                    &dav,
+                    &media,
+                    &cancel,
+                    |fraction| {
+                        let _ = tx.send(Msg::Progress(
+                            "Caching original for preview".into(),
+                            fraction,
+                        ));
+                    },
+                )?;
+                let input = path.to_str().context("Non UTF8 preview path")?;
+                let meta = pipeline::probe_input(&config, input, None, &cancel)?;
+                let seek = if let Some((ms, relative)) = at {
+                    Some((player::seek_seconds(&meta, ms, relative)? * 1000.).round() as u64)
+                } else {
+                    None
+                };
+                safety::check_cancel(&cancel)?;
+                let _ = tx.send(Msg::NativePreview(
+                    media.key,
+                    media.revision,
+                    path,
+                    seek,
+                    meta,
+                ));
+                Ok(())
+            })();
+            if let Err(error) = &result {
+                let _ = tx.send(Msg::PlaybackStatus(format!("{error:#}")));
+            }
+            let _ = tx.send(Msg::Done(result.is_ok()));
+        });
+    }
+
+    fn close_native_preview(&mut self) {
+        if let (Some(preview), Some(key)) = (&self.native_preview, self.preview_key.take()) {
+            let ms = preview.position();
+            if self.preview_positions.len() >= 96 {
+                self.preview_positions.clear();
+            }
+            if ms > 0 {
+                self.preview_positions.insert(key, ms);
+            }
+        }
+        self.native_preview = None;
+        self.preview_meta = None;
     }
 
     fn start_review(&mut self, media: Media, action: ReviewAction) {
@@ -3848,7 +4395,11 @@ impl App {
         self.review_status.clear();
         if matches!(
             action,
-            ReviewAction::Approve { .. } | ReviewAction::Reject { .. }
+            ReviewAction::SaveTranscriptEdit { .. }
+                | ReviewAction::VerifyTranscript { .. }
+                | ReviewAction::Approve { .. }
+                | ReviewAction::Reject { .. }
+                | ReviewAction::AcceptTranscriptRange { .. }
         ) {
             self.sync_preview = None;
         }
@@ -3867,6 +4418,40 @@ impl App {
                 };
                 let (message, reload) = match action {
                     ReviewAction::Load => (String::new(), true),
+                    ReviewAction::SaveTranscriptEdit { id, srt } => {
+                        review::save_transcript_edit_locked(
+                            &root, &media, &id, &srt, &config, &cancel,
+                        )?;
+                        (
+                            "Edited transcript saved. Refresh dependent classification and index."
+                                .into(),
+                            true,
+                        )
+                    }
+                    ReviewAction::VerifyTranscript { id, range } => {
+                        pipeline::verify_transcript(
+                            &config,
+                            &root,
+                            &media,
+                            &id,
+                            range,
+                            &cancel,
+                            |label| {
+                                let _ = tx.send(Msg::Progress(label.into(), 0.));
+                            },
+                        )?;
+                        ("Verification version saved".into(), true)
+                    }
+                    ReviewAction::AcceptTranscriptRange { id, attempt } => {
+                        review::accept_transcript_range_locked(
+                            &root, &media, &id, attempt, &config, &cancel,
+                        )?;
+                        (
+                            "Transcript version saved. Refresh dependent classification and index."
+                                .into(),
+                            true,
+                        )
+                    }
                     ReviewAction::Approve {
                         id,
                         ocr_id,
@@ -4083,6 +4668,54 @@ impl App {
                     if ui.button("Copy displayed transcript").clicked() {
                         ui.ctx().copy_text(matches.to_string());
                     }
+                    if let (Some(id), Some(srt)) = (&data.transcript_id, &data.editable_srt) {
+                        if let Some((edit_id, text)) = self
+                            .transcript_edit
+                            .as_mut()
+                            .filter(|(edit_id, _)| edit_id == id)
+                        {
+                            let _ = edit_id;
+                            egui::ScrollArea::vertical()
+                                .id_salt("edit-transcript")
+                                .max_height(250.)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(text)
+                                            .font(egui::TextStyle::Monospace)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                });
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !busy && text.len() <= 2 * 1024 * 1024,
+                                        egui::Button::new("Save edited version"),
+                                    )
+                                    .clicked()
+                                {
+                                    requested = Some(ReviewAction::SaveTranscriptEdit {
+                                        id: id.clone(),
+                                        srt: text.clone(),
+                                    });
+                                }
+                            });
+                        } else if ui
+                            .add_enabled(!busy, egui::Button::new("Edit subtitles"))
+                            .clicked()
+                        {
+                            self.transcript_edit = Some((id.clone(), srt.clone()));
+                        }
+                        if self
+                            .transcript_edit
+                            .as_ref()
+                            .is_some_and(|(edit_id, _)| edit_id == id)
+                            && ui
+                                .add_enabled(!busy, egui::Button::new("Discard edit"))
+                                .clicked()
+                        {
+                            self.transcript_edit = None;
+                        }
+                    }
                     let mut view = matches.as_ref();
                     egui::ScrollArea::vertical()
                         .id_salt("review-transcript")
@@ -4103,7 +4736,106 @@ impl App {
             }
             if let Some(report) = &data.verification_json {
                 ui.collapsing("Transcript verification", |ui| {
-                    ui.add(egui::Label::new(report).selectable(true));
+                    if let Some((original, enhanced)) = &data.comparison_audio {
+                        ui.horizontal(|ui| {
+                            for (label, path) in [
+                                ("Listen to original WAV", original),
+                                ("Listen to enhanced WAV", enhanced),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    if let Err(error) = open_media_file(path) {
+                                        self.review_status = format!("{error:#}");
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    if let Some(id) = &data.transcript_id {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Verify saved transcript"))
+                            .clicked()
+                        {
+                            requested = Some(ReviewAction::VerifyTranscript {
+                                id: id.clone(),
+                                range: None,
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Range (seconds)");
+                            ui.add(
+                                egui::DragValue::new(&mut self.transcript_retry_start)
+                                    .range(0.0..=data.duration)
+                                    .speed(0.1),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut self.transcript_retry_end)
+                                    .range(0.0..=data.duration)
+                                    .speed(0.1),
+                            );
+                            let start = (self.transcript_retry_start * 1000.).round() as u64;
+                            let end = (self.transcript_retry_end * 1000.).round() as u64;
+                            if ui
+                                .add_enabled(!busy && start < end, egui::Button::new("Retry range"))
+                                .clicked()
+                            {
+                                requested = Some(ReviewAction::VerifyTranscript {
+                                    id: id.clone(),
+                                    range: Some((start, end)),
+                                });
+                            }
+                        });
+                    }
+                    for alternative in &data.alternatives {
+                        ui.push_id(alternative.attempt, |ui| {
+                            ui.collapsing(
+                                format!(
+                                    "Retry {} · {:.3}–{:.3} s",
+                                    alternative.attempt + 1,
+                                    alternative.start_ms as f64 / 1000.,
+                                    alternative.end_ms as f64 / 1000.
+                                ),
+                                |ui| {
+                                    ui.columns(2, |columns| {
+                                        columns[0].label("Current transcript");
+                                        if let Some(current) = &data.original_srt {
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("current-range")
+                                                .max_height(160.)
+                                                .show(&mut columns[0], |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(current).selectable(true),
+                                                    );
+                                                });
+                                        }
+                                        columns[1].label("Decoded alternative");
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("candidate-range")
+                                            .max_height(160.)
+                                            .show(&mut columns[1], |ui| {
+                                                ui.add(
+                                                    egui::Label::new(&alternative.srt)
+                                                        .selectable(true),
+                                                );
+                                            });
+                                    });
+                                    if ui
+                                        .add_enabled(!busy, egui::Button::new("Accept alternative"))
+                                        .clicked()
+                                    {
+                                        if let Some(id) = &data.transcript_id {
+                                            requested = Some(ReviewAction::AcceptTranscriptRange {
+                                                id: id.clone(),
+                                                attempt: alternative.attempt,
+                                            });
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    }
+                    ui.collapsing("Verification report", |ui| {
+                        ui.add(egui::Label::new(report).selectable(true));
+                    });
                 });
             }
             ui.collapsing("Transcript versions", |ui| {
@@ -4238,7 +4970,7 @@ impl App {
         }
     }
 
-    fn show_diagnostics(&self, ui: &mut egui::Ui, running: bool) {
+    fn show_diagnostics(&mut self, ui: &mut egui::Ui, running: bool) {
         ui.heading("Diagnostics");
         if running {
             ui.label("Checking dependencies…");
@@ -4253,6 +4985,34 @@ impl App {
                 state(self.stage_ready[4]),
                 state(self.stage_ready[5])
             ));
+        }
+        if self
+            .checks
+            .iter()
+            .any(|check| check.label == "Output and free space" && !check.ok)
+        {
+            ui.label(format!("Output: {}", self.config.output));
+            if ui
+                .add_enabled(
+                    !running && self.rx.is_none(),
+                    egui::Button::new("Rebind intended output folder"),
+                )
+                .clicked()
+            {
+                self.start(Job::BindStorage);
+            }
+        }
+        if self.config.output_identity.is_some() && !running && self.rx.is_none() {
+            if ui.button("Save configuration").clicked() {
+                self.config_save_status =
+                    match save_active_configuration(Path::new(&self.config_path), &self.config) {
+                        Ok(()) => "Saved active configuration. Previous settings backed up.".into(),
+                        Err(error) => format!("Save failed: {error:#}"),
+                    };
+            }
+            if !self.config_save_status.is_empty() {
+                ui.label(&self.config_save_status);
+            }
         }
         for check in &self.checks {
             ui.group(|ui| {
@@ -4271,7 +5031,16 @@ impl App {
     }
 }
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = frame.window_handle() {
+                if let RawWindowHandle::AppKit(handle) = handle.as_raw() {
+                    self.native_parent = handle.ns_view.as_ptr();
+                }
+            }
+        }
         self.render(ctx);
     }
 }
@@ -4289,6 +5058,10 @@ impl App {
         self.rx.is_none()
             && self.folder_picker.is_none()
             && self.ready
+            && self
+                .rows
+                .iter()
+                .all(|row| !row.output_root.as_os_str().is_empty())
             && (!(self.selected.is_empty() || self.selected.len() == self.rows.len())
                 || self.confirm_library)
             && self.rows.iter().any(|row| {
@@ -4328,7 +5101,7 @@ impl App {
             }
             Cancel => self.rx.is_some(),
             RunDiagnostics | ChooseSource | ChooseOutput | RefreshResults => !busy,
-            RefreshLibrary => !busy && self.ready,
+            RefreshLibrary => !busy,
             _ => true,
         }
     }
@@ -4386,7 +5159,7 @@ impl App {
         }
     }
     fn render(&mut self, ctx: &egui::Context) {
-        self.poll();
+        self.poll(ctx);
         self.poll_folder_picker();
         #[cfg(target_os = "macos")]
         for command in ui::native_menu::poll(ctx, |command| self.command_enabled(command)) {
@@ -4532,83 +5305,80 @@ impl App {
             self.cancel_target = None;
         }
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            if self.options_open {
+                ui.horizontal(|ui| {
+                    if ui.button("Back to library").clicked() {
+                        self.dispatch_command(ui::commands::Command::Library);
+                    }
+                    ui.heading("Settings");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ribbon::appearance_toggle(ui);
+                    });
+                });
+                return;
+            }
             let ribbon_id = egui::Id::new("command-ribbon-tab");
             let mut tab = ctx.data(|data| data.get_temp::<usize>(ribbon_id).unwrap_or(0));
             ui.horizontal_wrapped(|ui| {
                 for (index, (label, _)) in ui::commands::RIBBON_TABS.iter().enumerate() {
-                    ui.selectable_value(&mut tab, index, *label);
+                    let button =
+                        ui.selectable_label(tab == index, egui::RichText::new(*label).strong());
+                    if button.clicked() {
+                        tab = index;
+                    }
+                    if tab == index {
+                        ui.painter().line_segment(
+                            [button.rect.left_bottom(), button.rect.right_bottom()],
+                            egui::Stroke::new(2_f32, ui.visuals().selection.bg_fill),
+                        );
+                    }
+                }
+                ui.separator();
+                if ui.button("Command search").on_hover_text("Cmd+K").clicked() {
+                    self.command_palette = true;
+                }
+                if ui.button("Settings…").clicked() {
+                    self.dispatch_command(ui::commands::Command::Settings);
+                }
+                if ui.button("Examples").clicked() {
+                    self.dispatch_command(ui::commands::Command::Examples);
+                }
+                if self.options_open || self.examples_open || self.ocr_open {
+                    if ui.button("Back to library").clicked() {
+                        self.dispatch_command(ui::commands::Command::Library);
+                    }
                 }
             });
             ctx.data_mut(|data| data.insert_temp(ribbon_id, tab));
+            ui.separator();
             if let Some((label, _)) = ui::commands::RIBBON_TABS.get(tab) {
-                if let Some(command) = ui::commands::ribbon(ui, label, |command| self.command_enabled(command)) {
+                if let Some(command) =
+                    ui::commands::ribbon(ui, label, |command| self.command_enabled(command))
+                {
                     self.dispatch_command(command);
                 }
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Command search").on_hover_text("Cmd+K").clicked() { self.command_palette = true; }
-                if ribbon::stages_tab(ui, !self.options_open && !self.examples_open && !self.ocr_open).clicked() {
-                    self.options_open = false;
-                    self.examples_open = false;
-                    self.ocr_open = false;
-                    self.example_verification.reset();
-                }
-                if ui
-                    .selectable_label(self.examples_open, "Examples")
-                    .clicked()
-                {
-                    if !self.examples_open {
-                        // Preview edits must not change future job plans or force a run.
-                        self.example_stages = self.stages_selected;
-                        self.example_include_wav = self.config.include_required_wav;
-                        self.example_force = self.force;
-                    }
-                    self.options_open = false;
-                    self.examples_open = true;
-                    self.ocr_open = false;
-                }
-                if ui.selectable_label(self.ocr_open, "Video/Image OCR").clicked() {
-                    self.ocr_open = true;
-                    self.options_open = false;
-                    self.examples_open = false;
-                    self.example_verification.reset();
-                }
-                if ui.selectable_label(self.options_open, "Options").clicked() {
-                    self.options_open = true;
-                    self.examples_open = false;
-                    self.ocr_open = false;
-                    self.example_verification.reset();
-                }
-            });
-            ui.separator();
+        });
+        egui::TopBottomPanel::bottom("processing-status").show(ctx, |ui| {
             if self.options_open {
-                ui.horizontal_wrapped(|ui| {
-                    ribbon::navigation(ui, &mut self.tab);
-                    ui.separator();
-                    ribbon::appearance_toggle(ui);
-                });
+                // Settings has its own navigation and appearance control.
             } else if self.examples_open {
                 ui.horizontal_wrapped(|ui| {
                     for n in [0, 1, 2, 4, 3] {
                         let (stage, label) = RUNNABLE_STAGES[n];
                         ribbon::stage_checkbox(ui, stage, label, &mut self.example_stages[n]);
                     }
+                    ui.checkbox(
+                        &mut self.example_include_wav,
+                        "Automatically extract required audio",
+                    );
+                    ui.checkbox(&mut self.example_force, "Reprocess completed stages");
                 });
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.example_include_wav, "Automatically extract required audio")
-                        .on_hover_text("Reuse a compatible WAV or extract missing required audio; OCR alone never needs WAV.");
-                    ui.checkbox(&mut self.example_force, "Reprocess completed stages")
-                        .on_hover_text("Preview a new immutable version; prior artifacts are kept.");
-                });
-                // Examples offers no Run action. Keep global cancellation/status
-                // available if an existing background job is still processing.
             } else if !self.ocr_open {
                 self.show_stage_controls(ui, busy);
             }
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                ui.strong("Media Label");
                 ui.label(if diagnosing {
                     "Checking readiness"
                 } else if self.ready {
@@ -4616,17 +5386,32 @@ impl App {
                 } else {
                     "Source/output readiness not verified"
                 });
-                if !self.examples_open && ribbon::refresh(ui, !busy, "Run diagnostics").clicked() {
+                if !self.examples_open
+                    && (!self.options_open || self.tab == 0)
+                    && ribbon::refresh(ui, !busy, "Run diagnostics").clicked()
+                {
                     self.start(Job::Diagnose);
                 }
-                if !self.examples_open {
-                    if self.ready && !self.stage_ready[1] && ui.add_enabled(!busy, egui::Button::new("Check Whisper")).clicked() {
+                if !self.examples_open && !self.options_open {
+                    if self.ready
+                        && !self.stage_ready[1]
+                        && ui
+                            .add_enabled(!busy, egui::Button::new("Check Whisper"))
+                            .clicked()
+                    {
                         self.start(Job::CheckWhisper);
                     }
                     self.show_retry_action(ui, busy);
                 }
                 if ui
-                    .add_enabled(job_busy && !self.cancel.load(Ordering::Relaxed), egui::Button::new(if job_busy && self.cancel.load(Ordering::Relaxed) { "Cancelling…" } else { "Cancel active job" }))
+                    .add_enabled(
+                        job_busy && !self.cancel.load(Ordering::Relaxed),
+                        egui::Button::new(if job_busy && self.cancel.load(Ordering::Relaxed) {
+                            "Cancelling…"
+                        } else {
+                            "Cancel active job"
+                        }),
+                    )
                     .clicked()
                 {
                     self.cancel_confirmation = 1;
@@ -4649,14 +5434,38 @@ impl App {
                 }
                 if job_busy {
                     if let Some((state, age)) = thermal::latest_sample() {
-                        if age <= Duration::from_secs(5) { ui.label(format!("Thermal: {state:?}")); }
-                        else { ui.label("Thermal sample stale"); }
+                        if age <= Duration::from_secs(5) {
+                            ui.label(format!("Thermal: {state:?}"));
+                        } else {
+                            ui.label("Thermal sample stale");
+                        }
                     }
                 }
-                if busy { ui.spinner(); }
+                if busy {
+                    ui.spinner();
+                }
             });
+            if !self.options_open && !self.examples_open && !self.ocr_open {
+                if ui
+                    .selectable_label(self.stage_page == 1, "Queue & logs")
+                    .clicked()
+                {
+                    self.stage_page = if self.stage_page == 1 { 0 } else { 1 };
+                }
+                if self.stage_page == 1 {
+                    egui::ScrollArea::vertical()
+                        .id_salt("queue-details")
+                        .max_height(160.)
+                        .show(ui, |ui| self.show_activity(ui));
+                }
+            }
             if !self.playback_status.is_empty() {
-                ui.horizontal_wrapped(|ui| { ui.label(&self.playback_status); if ui.button("Dismiss").clicked() { self.playback_status.clear(); } });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(&self.playback_status);
+                    if ui.button("Dismiss").clicked() {
+                        self.playback_status.clear();
+                    }
+                });
             }
             if self.folder_picker.is_some() {
                 ui.label("Choose a folder in the system dialog.");
@@ -4697,13 +5506,50 @@ impl App {
                 .show(ctx, |ui| {
                     ui.selectable_value(&mut self.stage_page, 4, "Overview");
                     ui.selectable_value(&mut self.stage_page, 0, "Media Library");
-                    ui.selectable_value(&mut self.stage_page, 1, "Processing & logs");
                     ui.selectable_value(&mut self.stage_page, 2, "Classification review");
                     ui.selectable_value(&mut self.stage_page, 3, "Text & timeline");
                 });
         }
-        if !self.examples_open && !self.ocr_open && !self.options_open && self.stage_page == 0 {
+        if !self.examples_open
+            && !self.ocr_open
+            && !self.options_open
+            && matches!(self.stage_page, 0 | 1)
+        {
             self.show_inspector_panel(ctx, busy);
+        }
+        if !self.config.integrated_preview {
+            self.close_native_preview();
+        }
+        if self.native_preview.is_some() {
+            let mut close = false;
+            let mut rect = egui::Rect::NOTHING;
+            egui::TopBottomPanel::bottom("native-preview")
+                .resizable(true)
+                .default_height(260.)
+                .height_range(140. ..=500.)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(&self.preview_title);
+                        close = ui.button("Close preview").clicked();
+                    });
+                    let size = ui.available_size();
+                    let (_, allocated) = ui.allocate_space(size);
+                    rect = allocated;
+                });
+            if close {
+                self.close_native_preview();
+            } else if let Some(preview) = &self.native_preview {
+                let screen = ctx.screen_rect();
+                if screen.width() > 0. && screen.height() > 0. && rect.is_positive() {
+                    preview.frame(
+                        f64::from((rect.min.x - screen.min.x) / screen.width()),
+                        f64::from((rect.min.y - screen.min.y) / screen.height()),
+                        f64::from(rect.width() / screen.width()),
+                        f64::from(rect.height() / screen.height()),
+                        self.command_palette || self.cancel_confirmation != 0,
+                    );
+                }
+            }
         }
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -4736,7 +5582,7 @@ impl App {
                 if !self.options_open {
                     match self.stage_page {
                         0 => self.show_library(ui, busy),
-                        1 => self.show_activity(ui),
+                        1 => self.show_library(ui, busy),
                         2 => self.show_classification_review(ui, busy),
                         4 => self.show_overview(ui),
                         _ => self.show_evidence(ui, busy),
@@ -5287,14 +6133,15 @@ impl App {
         let summary = self.summary(true);
         let has_video = summary.total > summary.still;
         let has_image = summary.still > 0;
+        // Explicit confirmation is required for whole-library targets.
+        let all_targets = self.selected.is_empty() || self.selected.len() == self.rows.len();
+        ui.horizontal_wrapped(|ui| {
         ui.add_enabled(!busy, egui::Checkbox::new(&mut self.config.include_required_wav, "Automatically extract required audio"))
             .on_hover_text("Explicit permission to extract or reuse WAV before speech or enabled sound classification. Also applies to automatic jobs; saved batches retain their stage plan.");
         ui.add_enabled(
             !busy,
             egui::Checkbox::new(&mut self.force, "Reprocess completed stages"),
         ).on_hover_text("Save a separate version of selected stages even if compatible results exist. Old artifacts are preserved; this may require more space.");
-        // Keep legacy flag identities; explicit confirmation is required for whole-library targets.
-        let all_targets = self.selected.is_empty() || self.selected.len() == self.rows.len();
         if all_targets {
             ui.add_enabled(
                 !busy,
@@ -5306,11 +6153,13 @@ impl App {
         } else {
             self.confirm_library = false;
         }
+        });
         let total = summary.total;
         let saved = summary.compatible;
-        ui.label(format!("Processing targets: {total}"));
+
         let library_confirmed = !all_targets || self.confirm_library;
         ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{total} targets"));
             for n in [0, 1, 2, 4, 3] {
                 let (stage, label) = RUNNABLE_STAGES[n];
                 let selected = &mut self.stages_selected[n];
@@ -5332,7 +6181,7 @@ impl App {
             ui.vertical(|ui| {
                 let run = ui.add_enabled(
                     self.can_run_stages(self.stages_selected),
-                    egui::Button::new("Run").min_size(egui::vec2(112., 32.)),
+                    egui::Button::new("Run").min_size(egui::vec2(64., 24.)),
                 );
                 let all = ui.add_enabled(
                     self.can_run_stages([true; 5]),
@@ -5358,17 +6207,18 @@ impl App {
             self.config.include_required_wav,
             self.config.sound,
         );
+        ui.horizontal_wrapped(|ui| {
         if !self.ready {
-            ui.label("Run unavailable: verify source and output diagnostics.");
+            ui.label("Verify source and output diagnostics.");
         }
         if total == 0 {
-            ui.label("Run unavailable: no discovered media.");
+            ui.label("No discovered media.");
         }
         if !library_confirmed {
-            ui.label("Run unavailable: confirm the entire library or select media.");
+            ui.label("Confirm the entire library or select media.");
         }
         if requested.is_empty() {
-            ui.label("Run unavailable: select a processing stage.");
+            ui.label("Select a processing stage.");
         }
         for (stage, reason) in stage_plan::blocked_stages(
             &requested,
@@ -5392,21 +6242,25 @@ impl App {
         {
             ui.label("Plan includes Extract WAV before other stages; valid matching WAV may be reused unless Force is enabled.");
         }
+        });
         let plan = stage_plan::resolve(
             selected_stages(self.stages_selected),
             self.config.include_required_wav,
             self.config.sound,
         );
-        self.estimate_storage_button(ui, busy);
-        ui.collapsing("Storage forecast", |ui| {
-            self.show_storage_forecast(ui, &plan, self.force, true)
-        });
-        if plan.len() != 5 {
-            egui::CollapsingHeader::new("Run-all storage forecast").show(ui, |ui| {
-                self.show_storage_forecast(ui, &selected_stages([true; 5]), self.force, true);
+        ui.horizontal_wrapped(|ui| {
+            self.estimate_storage_button(ui, busy);
+            ui.menu_button("Storage forecast", |ui| {
+                self.show_storage_forecast(ui, &plan, self.force, true);
+                if plan.len() != 5 {
+                    ui.separator();
+                    ui.label("Run all");
+                    self.show_storage_forecast(ui, &selected_stages([true; 5]), self.force, true);
+                }
             });
-        }
+        });
     }
+
     fn show_locations(&mut self, ui: &mut egui::Ui, busy: bool) {
         ui.heading("Locations");
         ui.horizontal_wrapped(|ui| {
@@ -5560,6 +6414,27 @@ impl App {
             ui.label(format!("Output: {}", row.output_root.display()));
         }
         ui.label(format!("Processing: {}", row.processing().label()));
+        let date_id = ui.make_persistent_id(("processed-date", &row.stage_paths));
+        let processed = ui.ctx().data_mut(|data| {
+            if let Some(value) = data.get_temp::<String>(date_id) {
+                return value;
+            }
+            let latest = row
+                .stage_paths
+                .iter()
+                .flatten()
+                .filter_map(|path| {
+                    let metadata = fs::metadata(path.join("manifest.json")).ok()?;
+                    metadata.modified().or_else(|_| metadata.created()).ok()
+                })
+                .max();
+            let value = latest
+                .and_then(format_processed_date)
+                .unwrap_or_else(|| "Not available".into());
+            data.insert_temp(date_id, value.clone());
+            value
+        });
+        ui.label(format!("Last processed: {processed}"));
         if let Some(bytes) = row.media.bytes {
             ui.label(format!("Size: {}", library::source_size(u128::from(bytes))));
         }
@@ -5579,6 +6454,10 @@ impl App {
             self.start_playback(row.media.clone(), None, false, true);
         }
         if !row.media.is_still() {
+            ui.checkbox(
+                &mut self.config.integrated_preview,
+                "Use integrated preview",
+            );
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(!busy, egui::Button::new("Play")).clicked() {
                     self.start_playback(row.media.clone(), None, false, false);
@@ -5662,9 +6541,41 @@ impl App {
     }
 
     fn show_library(&mut self, ui: &mut egui::Ui, busy: bool) {
-        self.show_locations(ui, busy);
+        if let Some(check) = self
+            .checks
+            .iter()
+            .find(|check| check.label == "Output and free space" && !check.ok)
+            .map(|check| check.detail.clone())
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, "Output unavailable");
+                if ui.button("Storage settings").clicked() {
+                    self.dispatch_command(ui::commands::Command::Storage);
+                }
+                if ui.button("Diagnostics").clicked() {
+                    self.dispatch_command(ui::commands::Command::Diagnostics);
+                }
+            });
+            ui.label(check);
+        }
+        if self
+            .rows
+            .first()
+            .is_some_and(|row| row.output_root.as_os_str().is_empty())
+        {
+            ui.label("Source listing only · bind output and refresh to restore saved results.");
+        }
+        if let Some(error) = self
+            .checks
+            .iter()
+            .find(|check| check.label == "WebDAV" && !check.ok)
+        {
+            ui.colored_label(ui.visuals().warn_fg_color, "WebDAV unavailable");
+            ui.label(&error.detail);
+        }
+        egui::CollapsingHeader::new("Source & output").show(ui, |ui| self.show_locations(ui, busy));
         ui.horizontal_wrapped(|ui| {
-            if ribbon::refresh(ui, !busy && self.ready, "Library")
+            if ribbon::refresh(ui, !busy, "Refresh library")
                 .on_hover_text("Rediscover videos over read-only WebDAV; does not run stages.")
                 .clicked()
             {
@@ -5676,43 +6587,47 @@ impl App {
             {
                 self.start(Job::Load);
             }
-            for (name, job) in [
-                (
-                    "Scan (automatic stages held until storage limits are verified)",
-                    Job::Scan,
-                ),
-                ("Recover scan", Job::RecoverScan),
-                ("Benchmark Whisper", Job::Benchmark),
-                ("Benchmark vision", Job::VisionBenchmark),
-            ] {
-                let ready = match job {
-                    Job::Benchmark => self.stage_ready[1] && self.selected.len() == 1,
-                    Job::VisionBenchmark => {
-                        self.selected.len() == 1
-                            && self.config.vision_model.configured()
-                            && self.config.vision_model.backend == "llama.cpp"
+            ui.menu_button("More", |ui| {
+                for (name, job) in [
+                    (
+                        "Scan (automatic stages held until storage limits are verified)",
+                        Job::Scan,
+                    ),
+                    ("Recover scan", Job::RecoverScan),
+                    ("Benchmark Whisper", Job::Benchmark),
+                    ("Benchmark vision", Job::VisionBenchmark),
+                ] {
+                    let ready = match job {
+                        Job::Benchmark => self.stage_ready[1] && self.selected.len() == 1,
+                        Job::VisionBenchmark => {
+                            self.selected.len() == 1
+                                && self.config.vision_model.configured()
+                                && self.config.vision_model.backend == "llama.cpp"
+                        }
+                        _ => true,
+                    };
+                    let button =
+                        ui.add_enabled(!busy && self.ready && ready, egui::Button::new(name));
+                    let button = if matches!(job, Job::VisionBenchmark)
+                        && self.config.vision_model.backend == "oMLX"
+                    {
+                        button.on_disabled_hover_text(
+                            "Cold/warm benchmark requires app-managed llama.cpp.",
+                        )
+                    } else if matches!(job, Job::RecoverScan) {
+                        button.on_hover_text(
+                            "Ignore the previous snapshot. Prior records stay on disk.",
+                        )
+                    } else {
+                        button
+                    };
+                    if button.clicked() {
+                        self.start(job);
+                        ui.close_menu();
                     }
-                    _ => true,
-                };
-                let button = ui.add_enabled(!busy && self.ready && ready, egui::Button::new(name));
-                let button = if matches!(job, Job::VisionBenchmark)
-                    && self.config.vision_model.backend == "oMLX"
-                {
-                    button.on_disabled_hover_text(
-                        "Cold/warm benchmark requires app-managed llama.cpp.",
-                    )
-                } else if matches!(job, Job::RecoverScan) {
-                    button
-                        .on_hover_text("Ignore the previous snapshot. Prior records stay on disk.")
-                } else {
-                    button
-                };
-                if button.clicked() {
-                    self.start(job);
                 }
-            }
+            });
         });
-        ui.small("Select files below or confirm the entire library before running. Saved results are rechecked before reuse.");
         ui.horizontal(|ui| {
             ui.label("Search");
             if ui.text_edit_singleline(&mut self.search.text).changed() {
@@ -5949,25 +6864,25 @@ impl App {
             }
             if !self.location_status.is_empty() { ui.label(&self.location_status); }
             ui.separator();
-            ui.label(format!("Configuration: {}", self.config_path));
-            field(
-                ui,
-                "Save new config",
-                &mut self.save_path,
-                "Pass the new path at launch. Existing configs are preserved.",
-            );
+            ui.label(format!("Active configuration: {}", self.config_path));
             if ui.button("Save configuration").clicked() {
-                let result = toml::to_string_pretty(&self.config)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|text| {
-                        safety::write_new(Path::new(&self.save_path), text.as_bytes())
-                    });
-                self.config_save_status = match result {
-                    Ok(()) => format!("Saved {}. Launch with this file to use it.", self.save_path),
+                self.config_save_status = match save_active_configuration(Path::new(&self.config_path), &self.config) {
+                    Ok(()) => "Saved active configuration. Previous settings backed up.".into(),
                     Err(error) => format!("Save failed: {error:#}"),
                 };
                 self.logs.push(self.config_save_status.clone());
             }
+            ui.collapsing("Export configuration copy", |ui| {
+                field(ui, "Save copy", &mut self.save_path, "Export a separate configuration file.");
+                if ui.button("Export copy").clicked() {
+                    let result = toml::to_string_pretty(&self.config).map_err(anyhow::Error::from)
+                        .and_then(|text| safety::write_new(Path::new(&self.save_path), text.as_bytes()));
+                    self.config_save_status = match result {
+                        Ok(()) => format!("Exported {}", self.save_path),
+                        Err(error) => format!("Export failed: {error:#}"),
+                    };
+                }
+            });
             if !self.config_save_status.is_empty() {
                 ui.add(egui::Label::new(&self.config_save_status).selectable(true));
             }
@@ -6325,6 +7240,17 @@ fn open_output(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn open_media_file(path: &Path) -> Result<()> {
+    ensure!(path.is_absolute(), "Media path must be absolute");
+    let mut child = std::process::Command::new("/usr/bin/open")
+        .arg(path)
+        .spawn()?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 fn reveal_original(path: &Path) -> Result<()> {
     ensure!(path.is_absolute(), "Original path must be absolute");
     let mut child = std::process::Command::new("/usr/bin/open")
@@ -6477,13 +7403,29 @@ fn main() -> eframe::Result<()> {
             viewport: egui::ViewportBuilder::default().with_inner_size([1250., 850.]),
             ..Default::default()
         },
-        Box::new(|_| Ok(Box::new(App::new()))),
+        Box::new(|cc| {
+            ui::apply_style(&cc.egui_ctx);
+            Ok(Box::new(App::new()))
+        }),
     )
 }
 
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+
+    #[test]
+    fn batch_progress_weights_known_durations_and_never_rewinds() {
+        let positions = Mutex::new(BatchPositions {
+            fractions: vec![0., 0.],
+            weights: vec![10., 90.],
+            total_weight: 100.,
+            completed_weight: 0.,
+        });
+        assert!((update_batch_progress(&positions, 0, 1.) - 0.1).abs() < 0.001);
+        assert!((update_batch_progress(&positions, 0, 0.5) - 0.1).abs() < 0.001);
+        assert!((update_batch_progress(&positions, 1, 0.5) - 0.55).abs() < 0.001);
+    }
 
     #[test]
     fn whisper_edit_keeps_storage_ready_and_existing_selection() {
@@ -6499,6 +7441,35 @@ mod ui_tests {
         assert!(!app.stage_ready[1]);
         assert!(app.stage_ready[3]);
         assert!(app.selected.contains("selected-recording"));
+    }
+
+    #[test]
+    fn save_configuration_updates_active_file_and_keeps_backup() {
+        let directory = std::env::temp_dir().join(safety::id());
+        fs::create_dir(&directory).unwrap();
+        let directory = directory.canonicalize().unwrap();
+        let path = directory.join("config.toml");
+        let original = "min_free_gib = 5\n";
+        safety::write_new(&path, original.as_bytes()).unwrap();
+        let config = Config {
+            min_free_gib: 8,
+            ..Config::default()
+        };
+        save_active_configuration(&path, &config).unwrap();
+        let saved: Config = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.min_free_gib, 8);
+        let backup = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|file| {
+                file.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("config-backup-")
+            })
+            .unwrap();
+        assert_eq!(fs::read_to_string(backup).unwrap(), original);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -6595,7 +7566,10 @@ mod ui_tests {
         let render = |ctx: &egui::Context, app: &mut App| {
             app.show_inspector_panel(ctx, false);
             egui::CentralPanel::default().show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| app.show_library(ui, false));
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    app.show_locations(ui, false);
+                    app.show_library(ui, false);
+                });
             });
         };
         let frame = ctx.run(input(), |ctx| render(ctx, &mut app));
@@ -6898,7 +7872,7 @@ mod ui_tests {
                 reliable: false,
             };
             app.rows.push(Row {
-                output_root: PathBuf::new(),
+                output_root: PathBuf::from("/fixture/output"),
                 media,
                 compatible: [false; 5],
                 observed_stage_bytes: [None; 5],
@@ -7139,7 +8113,7 @@ mod ui_tests {
         let options = initial_tree
             .nodes
             .iter()
-            .find(|(_, node)| node.label() == Some("Options"))
+            .find(|(_, node)| node.label() == Some("Settings…"))
             .unwrap()
             .0;
         let (mut tree, _) = render(vec![egui::Event::AccessKitActionRequest(ActionRequest {
@@ -7152,10 +8126,10 @@ mod ui_tests {
             .iter()
             .any(|(_, node)| node.label() == Some("Media Library")));
         for (index, name) in [
-            "System Diagnostics",
-            "Whisper Configuration",
-            "Application Settings",
-            "PhotoPrism Integration",
+            "Diagnostics",
+            "Whisper",
+            "Processing and application",
+            "PhotoPrism",
         ]
         .iter()
         .enumerate()
@@ -7223,6 +8197,115 @@ mod ui_tests {
 }
 
 impl App {
+    fn start_thumbnails(&mut self, media: Vec<Media>) {
+        if self.rx.is_some() || self.folder_picker.is_some() {
+            return;
+        }
+        let media: Vec<_> = media
+            .into_iter()
+            .filter(|m| {
+                !self
+                    .thumbnails
+                    .contains_key(&(m.key.clone(), m.revision.clone()))
+            })
+            .collect();
+        if media.is_empty() {
+            return;
+        }
+        let config = self.config.clone();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.active_job = Job::Load;
+        self.progress = ("Loading thumbnails".into(), 0.);
+        self.stage_progress = None;
+        self.scan_count = None;
+        thread::spawn(move || {
+            let result = (|| -> Result<()> {
+                let dav = Dav::connect(&config, &cancel)?;
+                for (index, item) in media.iter().enumerate() {
+                    safety::check_cancel(&cancel)?;
+                    let _ = tx.send(Msg::Progress(
+                        format!("Thumbnail · {}", item.relative),
+                        index as f32 / media.len() as f32,
+                    ));
+                    match player::thumbnail(&config, &dav, item, &cancel) {
+                        Ok(pixels) => {
+                            let _ = tx.send(Msg::Thumbnail(
+                                item.key.clone(),
+                                item.revision.clone(),
+                                pixels,
+                            ));
+                        }
+                        Err(error) => {
+                            let _ = tx.send(Msg::Status(format!("{} · {error:#}", item.relative)));
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = &result {
+                let _ = tx.send(Msg::Status(format!("{error:#}")));
+            }
+            let _ = tx.send(Msg::Done(result.is_ok()));
+        });
+    }
+
+    fn search_query(&self) -> search_preferences::Query {
+        search_preferences::Query {
+            text: self.evidence_query.clone(),
+            scope: Some(self.evidence_scope),
+            library: self.search.clone(),
+            processing: self.processing_filter,
+            folder: self.folder_scope.clone(),
+            category: self.category_filter.clone(),
+            tag: self.tag_filter.clone(),
+            favorites_only: self.favorites_only,
+        }
+    }
+
+    fn restore_search(&mut self, query: search_preferences::Query) {
+        self.evidence_query = query.text;
+        self.evidence_scope = query.scope.unwrap_or(index::Scope::All);
+        self.search = query.library;
+        self.processing_filter = query.processing;
+        self.folder_scope = query.folder;
+        self.category_filter = query.category;
+        self.tag_filter = query.tag;
+        self.favorites_only = query.favorites_only;
+        self.evidence_key = None;
+        self.evidence_anchor = None;
+        self.evidence_page = 0;
+        self.evidence_loaded = false;
+    }
+
+    fn change_search_preferences(&mut self, change: search_preferences::Change) {
+        if self.rx.is_some() || self.folder_picker.is_some() {
+            return;
+        }
+        let config = self.config.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.active_job = Job::Load;
+        self.progress = ("Loading search preferences".into(), 0.);
+        self.stage_progress = None;
+        self.scan_count = None;
+        thread::spawn(move || {
+            let result = (|| -> Result<search_preferences::Preferences> {
+                let (volumes, _) = storage_pool::connected(&config);
+                let control = storage_pool::control(&config, &volumes)?;
+                let _lock = safety::lock_configured_root(&control.root, &control.config)?;
+                let source =
+                    safety::hash_bytes(&serde_json::to_vec(&(&config.source, &config.username))?);
+                search_preferences::update(&control.root, &source, change)
+            })();
+            let ok = result.is_ok();
+            let _ = tx.send(Msg::SearchPreferences(result.map_err(|e| format!("{e:#}"))));
+            let _ = tx.send(Msg::Done(ok));
+        });
+    }
+
     fn start_evidence(&mut self) {
         if self.rx.is_some() || self.folder_picker.is_some() {
             return;
@@ -7232,7 +8315,7 @@ impl App {
             || self.processing_filter != library::Processing::All
             || !self.category_filter.is_empty()
             || !self.tag_filter.is_empty();
-        let filtered_keys: Option<HashSet<_>> =
+        let mut filtered_keys: Option<HashSet<_>> =
             if self.ocr_open && self.evidence_key.is_none() && self.ocr_view.is_some() {
                 self.ocr_view.as_ref().map(|view| view.match_keys.clone())
             } else if self.evidence_key.is_none() && shared_active {
@@ -7251,6 +8334,15 @@ impl App {
             } else {
                 None
             };
+        if self.favorites_only && self.evidence_key.is_none() {
+            let favorites = &self.search_preferences.favorites;
+            match &mut filtered_keys {
+                Some(keys) => keys.retain(|key| favorites.contains(key)),
+                None => filtered_keys = Some(favorites.iter().cloned().collect()),
+            }
+        }
+        let recent = (self.evidence_key.is_none() && !self.evidence_query.trim().is_empty())
+            .then(|| self.search_query());
         let config = self.config.clone();
         let mut routes: std::collections::HashMap<_, _> = self
             .rows
@@ -7330,6 +8422,14 @@ impl App {
                     },
                 )?;
                 let _ = tx.send(Msg::Evidence(evidence, total));
+                if let Some(query) = recent {
+                    let prefs = search_preferences::update(
+                        &root,
+                        &source,
+                        search_preferences::Change::Recent(query),
+                    );
+                    let _ = tx.send(Msg::SearchPreferences(prefs.map_err(|e| format!("{e:#}"))));
+                }
                 Ok(())
             })();
             if let Err(e) = &result {
@@ -7341,6 +8441,99 @@ impl App {
     fn show_evidence(&mut self, ui: &mut egui::Ui, busy: bool) {
         let mut run = false;
         let mut changed = false;
+        let mut preference_change = None;
+        if !self.ocr_open {
+            if let Some(media) = self
+                .evidence_key
+                .as_ref()
+                .and_then(|key| self.rows.iter().find(|r| &r.media.key == key))
+                .filter(|r| !r.media.is_still())
+                .and_then(|r| r.duration.map(|duration| (r.media.clone(), duration)))
+            {
+                ui.collapsing("Add bookmark or note", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Seconds");
+                        ui.add(
+                            egui::DragValue::new(&mut self.annotation_seconds)
+                                .range(0. ..=media.1)
+                                .speed(0.1),
+                        );
+                        ui.text_edit_singleline(&mut self.annotation_text);
+                        let ms = (self.annotation_seconds * 1000.).round() as u64;
+                        let valid = (ms as f64) < media.1 * 1000.;
+                        if ui
+                            .add_enabled(!busy && valid, egui::Button::new("Bookmark"))
+                            .clicked()
+                        {
+                            let text = if self.annotation_text.trim().is_empty() {
+                                format!("Bookmark {}", format_time_ms(ms))
+                            } else {
+                                self.annotation_text.clone()
+                            };
+                            self.save_annotation(media.0.clone(), media.1, ms, text);
+                        }
+                    });
+                });
+            }
+        }
+        if self.evidence_key.is_none() && !self.ocr_open {
+            ui.collapsing("Saved searches and favorites", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Search name");
+                    ui.text_edit_singleline(&mut self.saved_search_name);
+                    if ui
+                        .add_enabled(
+                            !busy && !self.saved_search_name.trim().is_empty(),
+                            egui::Button::new("Save search"),
+                        )
+                        .clicked()
+                    {
+                        preference_change = Some(search_preferences::Change::Save(
+                            self.saved_search_name.clone(),
+                            self.search_query(),
+                        ));
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Reload saved searches"))
+                        .clicked()
+                    {
+                        preference_change = Some(search_preferences::Change::Load);
+                    }
+                });
+                for (name, query) in self.search_preferences.saved.clone() {
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!busy, egui::Button::new(&name)).clicked() {
+                            self.restore_search(query);
+                            run = true;
+                        }
+                        if ui.add_enabled(!busy, egui::Button::new("Remove")).clicked() {
+                            preference_change = Some(search_preferences::Change::Remove(name));
+                        }
+                    });
+                }
+                ui.collapsing("Recent searches", |ui| {
+                    for query in self.search_preferences.recent.clone() {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(&query.text))
+                            .clicked()
+                        {
+                            self.restore_search(query);
+                            run = true;
+                        }
+                    }
+                });
+            });
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Checkbox::new(&mut self.favorites_only, "Favorites only"),
+                )
+                .changed()
+            {
+                changed = true;
+                run = true;
+            }
+        }
         if self.evidence_key.is_none() && !self.ocr_open {
             ui.horizontal(|ui| {
                 ui.label("Filename");
@@ -7480,15 +8673,28 @@ impl App {
         let mut target = None;
         let mut playback = None;
         egui::Grid::new("evidence-table")
-            .num_columns(4)
+            .num_columns(5)
             .striped(true)
             .show(ui, |ui| {
-                for h in ["Media", "Source", "Time", "Text"] {
+                for h in ["Favorite", "Media", "Source", "Time", "Text"] {
                     ui.strong(h);
                 }
                 ui.end_row();
                 for (n, e) in self.evidence.iter().enumerate() {
                     ui.push_id((e.key.as_str(), e.start, n), |ui| {
+                        let favorite = self.search_preferences.favorites.contains(&e.key);
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(if favorite { "★" } else { "☆" }))
+                            .on_hover_text(if favorite {
+                                "Remove favorite"
+                            } else {
+                                "Mark favorite"
+                            })
+                            .clicked()
+                        {
+                            preference_change =
+                                Some(search_preferences::Change::Favorite(e.key.clone()));
+                        }
                         if ui
                             .add_enabled(!busy, egui::Button::new(&e.filename))
                             .on_hover_text("Open media evidence")
@@ -7570,6 +8776,7 @@ impl App {
             }
         }
         if let Some((key, start)) = target {
+            self.annotation_seconds = start.unwrap_or(0) as f64 / 1000.;
             self.evidence_key = Some(key);
             self.evidence_anchor = start;
             self.evidence_scope = index::Scope::All;
@@ -7578,11 +8785,45 @@ impl App {
             self.evidence_page = 0;
             run = true;
         }
-        if run {
+        if self.annotation_refresh && !busy {
+            self.annotation_refresh = false;
             self.start_evidence();
+        } else if let Some(change) = preference_change {
+            self.change_search_preferences(change);
+        } else if run {
+            self.start_evidence();
+        } else if !busy
+            && !self.search_preferences_loaded
+            && self.evidence_key.is_none()
+            && !self.ocr_open
+        {
+            self.search_preferences_loaded = true;
+            self.change_search_preferences(search_preferences::Change::Load);
         }
     }
 }
+fn format_processed_date(time: std::time::SystemTime) -> Option<String> {
+    let seconds: libc::time_t = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs()
+        .try_into()
+        .ok()?;
+    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+    if unsafe { libc::localtime_r(&seconds, local.as_mut_ptr()) }.is_null() {
+        return None;
+    }
+    let local = unsafe { local.assume_init() };
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        local.tm_year + 1900,
+        local.tm_mon + 1,
+        local.tm_mday,
+        local.tm_hour,
+        local.tm_min
+    ))
+}
+
 fn format_time_ms(ms: u64) -> String {
     format!(
         "{:02}:{:02}:{:02}.{:03}",

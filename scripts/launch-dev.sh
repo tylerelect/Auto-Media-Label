@@ -31,7 +31,7 @@ fi
 whisper_root=${WHISPER_CPP_DIR:-"$HOME/whisper.cpp"}
 if [[ -x "$whisper_root/build/bin/whisper-cli" ]]; then
     cli_hash=$(shasum -a 256 "$whisper_root/build/bin/whisper-cli")
-    worker="$root/target/whisper-worker-${cli_hash%% *}"
+    worker="$root/target/whisper-worker-v2-${cli_hash%% *}"
     if [[ ! -x "$worker" || native/whisper-worker.cpp -nt "$worker" || scripts/build-whisper-worker.sh -nt "$worker" ]]; then
         ./scripts/build-whisper-worker.sh || printf 'Using the configured Whisper CLI.\n' >&2
     fi

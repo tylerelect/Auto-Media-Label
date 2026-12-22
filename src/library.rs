@@ -67,7 +67,7 @@ pub fn filename_date(path: &str) -> Option<Date> {
     None
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Sort {
     #[default]
     Path,
@@ -96,7 +96,7 @@ impl Sort {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Processing {
     #[default]
     All,
@@ -141,7 +141,7 @@ impl Processing {
     }
 }
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Search {
     pub text: String,
     pub folder: String,

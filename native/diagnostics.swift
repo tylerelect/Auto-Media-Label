@@ -136,7 +136,9 @@ private func ocrRequest(corrected: Bool = false) -> VNRecognizeTextRequest {
     request.recognitionLevel = .accurate
     // Preserve handles, serial numbers and unusual spellings.
     request.usesLanguageCorrection = corrected
-    if #available(macOS 13.0, *) { request.automaticallyDetectsLanguage = true }
+    // Automatic language detection can fail inside the Vision runtime (reader error 9).
+    // Keep the supported default recognition languages and use the same request in every OCR path.
+    if #available(macOS 13.0, *) { request.automaticallyDetectsLanguage = false }
     return request
 }
 private func recognize(_ handler: VNImageRequestHandler, _ request: VNRecognizeTextRequest) throws -> [OCRLine] {
@@ -522,7 +524,15 @@ case "image-metadata":
     do { try imageMetadata(args[1]) } catch { fail("Image metadata: \(error)") }
 case "ocr-profile":
     let request = ocrRequest()
-    do { try emit(["revision": request.revision, "raw_frame_protocol": 2, "image_file_protocol": 1, "still_image_validation": 1]) } catch { fail("OCR: \(error)") }
+    struct OCRCapabilities: Encodable {
+        let revision: Int
+        let raw_frame_protocol = 2
+        let image_file_protocol = 1
+        let still_image_validation = 1
+        let recognition_languages: [String]
+        let automatically_detects_language = false
+    }
+    do { try emit(OCRCapabilities(revision: request.revision, recognition_languages: request.recognitionLanguages)) } catch { fail("OCR: \(error)") }
 case "ocr-smoke":
     guard args.count <= 2, let variant = Int(args.count == 2 ? args[1] : "0"), (0...8).contains(variant) else { fail("ocr-smoke expects a synthetic variant 0–8") }
     do { try ocrSmoke(variant) } catch { fail("OCR recognition smoke: \(describeError(error))") }

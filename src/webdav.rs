@@ -705,6 +705,86 @@ pub fn cached_input(
     )?;
     Ok((p, sha256))
 }
+/// Store a playback copy with its original filename for LaunchServices.
+pub(crate) fn playback_cached_input(
+    c: &Config,
+    root: &Path,
+    m: &Media,
+    filename: &str,
+    existing: Option<&(PathBuf, String)>,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(f32),
+) -> Result<PathBuf> {
+    safety::validate_media(m)?;
+    ensure!(
+        Path::new(filename).components().count() == 1,
+        "Invalid playback filename"
+    );
+    if m.reliable {
+        if let Some(parent) = safety::existing_dir(root, &Path::new("cache").join(&m.key))? {
+            for entry in std::fs::read_dir(parent)? {
+                safety::check_cancel(cancel)?;
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let Ok(receipt) =
+                    safety::read_json::<CacheReceipt>(&entry.path().join("receipt.json"))
+                else {
+                    continue;
+                };
+                let path = entry.path().join(filename);
+                if receipt.key == m.key
+                    && receipt.revision == m.revision
+                    && safety::hash_artifact(&path, cancel).is_ok_and(|hash| hash == receipt.sha256)
+                {
+                    return Ok(path);
+                }
+            }
+        }
+    }
+    let dir = safety::new_run(root, "cache", &m.key)?;
+    let path = dir.join(filename);
+    if let Some((source, hash)) = existing {
+        use std::io::{Read, Write};
+        let mut input = safety::open_artifact(source)?;
+        let size = input.metadata()?.len();
+        safety::free(root, c.min_free_gib, size)?;
+        let mut output = safety::create_new(&path)?;
+        let mut buffer = vec![0; 1024 * 1024];
+        let mut copied = 0u64;
+        loop {
+            safety::check_cancel(cancel)?;
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            output.write_all(&buffer[..count])?;
+            copied += count as u64;
+            progress(copied as f32 / size.max(1) as f32);
+        }
+        output.sync_all()?;
+        ensure!(
+            copied == size && safety::hash_artifact(&path, cancel)? == *hash,
+            "Playback copy changed"
+        );
+    } else {
+        let dav = Dav::connect(c, cancel)?;
+        dav.verify(m, cancel)?;
+        dav.download(m, &path, root, c.min_free_gib, cancel, &mut progress)?;
+        dav.verify(m, cancel)?;
+    }
+    let sha256 = safety::hash_artifact(&path, cancel)?;
+    safety::json_new(
+        &dir.join("receipt.json"),
+        &CacheReceipt {
+            key: m.key.clone(),
+            revision: m.revision.clone(),
+            sha256,
+        },
+    )?;
+    Ok(path)
+}
 impl Dav {
     pub(crate) fn original_hashes(
         &self,

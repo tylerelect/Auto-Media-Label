@@ -14,6 +14,7 @@ static whisper_context *load_once(const char *path, whisper_context_params param
 }
 static void keep_loaded(whisper_context *) {}
 static int decode(whisper_context *ctx, whisper_full_params params, const float *samples, int count, int processors) {
+    params.token_timestamps = true;
     params.progress_callback = [](whisper_context *, whisper_state *, int percent, void *) {
         fprintf(stderr, "progress = %d%%\n", percent);
     };
@@ -54,8 +55,13 @@ int main(int argc, char **argv) {
         output_txt(model_context, transcript, whisper_params{}, {});
         auto txt = transcript.str();
         auto srt = subtitles.str();
-        std::cout << '\n' << marker << ' ' << txt.size() << ' ' << srt.size() << '\n'
-                  << txt << srt << std::flush;
+        std::ostringstream evidence;
+        whisper_params evidence_params{};
+        evidence_params.output_jsn_full = true;
+        output_json(model_context, evidence, evidence_params, {});
+        auto json = evidence.str();
+        std::cout << '\n' << marker << ' ' << txt.size() << ' ' << srt.size() << ' ' << json.size() << '\n'
+                  << txt << srt << json << std::flush;
     }
     if (model_context) whisper_free(model_context);
 }

@@ -30,6 +30,6 @@ MACOSX_DEPLOYMENT_TARGET="$deployment" c++ -arch "$arch" -mmacosx-version-min="$
     "$source_dir/build/examples/libcommon.a" -L"$bin" -Wl,-rpath,"$bin" \
     -lwhisper -lggml -lggml-base -lggml-cpu -lggml-blas -lggml-metal -o "$work/whisper-worker"
 cli_hash=$(shasum -a 256 "$bin/whisper-cli")
-destination="$root/target/whisper-worker-${cli_hash%% *}"
+destination="$root/target/whisper-worker-v2-${cli_hash%% *}"
 install -m 755 "$work/whisper-worker" "$destination"
 printf '%s\n' "$destination"

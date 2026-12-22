@@ -29,6 +29,10 @@ fn whisper_path(relative: &str) -> String {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub library_columns: [bool; 13],
+    pub library_widths: [f32; 3],
+    pub library_gallery: bool,
+    pub integrated_preview: bool,
     pub source: String,
     pub username: String,
     pub keychain_service: String,
@@ -98,6 +102,10 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            library_columns: [true; 13],
+            library_widths: [190., 145., 180.],
+            library_gallery: false,
+            integrated_preview: true,
             source: String::new(),
             username: String::new(),
             keychain_service: "PhotoPrism Organizer WebDAV".into(),

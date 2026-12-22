@@ -23,7 +23,7 @@ pub fn executable(cli_hash: &str) -> Option<PathBuf> {
     if FORCE_CLI.get() {
         return None;
     }
-    let name = format!("whisper-worker-{cli_hash}");
+    let name = format!("whisper-worker-v2-{cli_hash}");
     let host = std::env::current_exe().ok()?;
     let parent = host.parent()?;
     [
@@ -40,7 +40,7 @@ pub fn executable(cli_hash: &str) -> Option<PathBuf> {
 
 enum Event {
     Log(String),
-    Files(Vec<u8>, Vec<u8>),
+    Files(Vec<u8>, Vec<u8>, Vec<u8>),
 }
 
 fn receive(pipe: impl Read, marker: &str, send: mpsc::SyncSender<Event>) -> Result<()> {
@@ -53,10 +53,8 @@ fn receive(pipe: impl Read, marker: &str, send: mpsc::SyncSender<Event>) -> Resu
             "Incomplete Whisper worker response"
         );
         if let Some(lengths) = line.strip_prefix(marker) {
-            let (txt, srt) = lengths
-                .trim()
-                .split_once(' ')
-                .context("Missing subtitle size")?;
+            let sizes: Vec<_> = lengths.split_whitespace().collect();
+            ensure!(sizes.len() == 3, "Missing Whisper output sizes");
             let read_file = |size: &str, pipe: &mut BufReader<_>| -> Result<Vec<u8>> {
                 let size = size.parse::<usize>()?;
                 ensure!(size <= 64 * 1024 * 1024, "Whisper output exceeds 64 MiB");
@@ -65,8 +63,9 @@ fn receive(pipe: impl Read, marker: &str, send: mpsc::SyncSender<Event>) -> Resu
                 Ok(bytes)
             };
             send.send(Event::Files(
-                read_file(txt, &mut pipe)?,
-                read_file(srt, &mut pipe)?,
+                read_file(sizes[0], &mut pipe)?,
+                read_file(sizes[1], &mut pipe)?,
+                read_file(sizes[2], &mut pipe)?,
             ))?;
         } else {
             send.send(Event::Log(line))?;
@@ -136,7 +135,7 @@ impl Session {
         cancel: &AtomicBool,
         mut progress: impl FnMut(f32),
         mut guard: impl FnMut() -> Result<()>,
-    ) -> Result<(Vec<u8>, Vec<u8>, String, bool)> {
+    ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, String, bool)> {
         ensure!(
             !wav.contains(['\n', '\r']),
             "Unsupported newline in WAV path"
@@ -190,7 +189,7 @@ impl Session {
                     }
                     log.push_str(&line);
                 }
-                Ok(Event::Files(txt, srt)) => {
+                Ok(Event::Files(txt, srt, evidence)) => {
                     if gpu_confirmed(&log) {
                         worker.backend = log
                             .lines()
@@ -214,7 +213,7 @@ impl Session {
                     guard()?;
                     worker.last_used = Instant::now();
                     self.worker = Some(worker);
-                    return Ok((txt, srt, log, reused));
+                    return Ok((txt, srt, evidence, log, reused));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => {
