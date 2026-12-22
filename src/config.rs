@@ -436,7 +436,7 @@ impl Default for Whisper {
             flash: true,
             threads: 4,
             processors: 1,
-            beam: 8,
+            beam: 12,
             best_of: 5,
             temperature: 0.,
             temperature_inc: 0.2,

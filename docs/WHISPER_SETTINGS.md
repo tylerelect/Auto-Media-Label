@@ -1,6 +1,6 @@
 # Whisper settings
 
-The live field inventory is in `src/whisper_settings.rs`. All 38 fields retain the existing settings schema and are mapped to arguments by `Whisper::args`. Defaults remain beam 8, best-of 5, four threads, one processor, VAD enabled and no-speech 0.60. Experimental high-accuracy profiles must retain their experimental status.
+The live field inventory is in `src/whisper_settings.rs`. All 38 fields retain the existing settings schema and are mapped to arguments by `Whisper::args`. Defaults are beam 12, best-of 5, four threads, one processor, VAD enabled and no-speech 0.60. Experimental high-accuracy profiles must retain their experimental status. Beam 12 requires a compatible Whisper backend.
 
 The local source examined on 2026-12-21 defines `WHISPER_MAX_DECODERS 16`. The beam strategy allocates the maximum of beam size and best-of, while greedy allocates best-of. This source inspection does not establish the compiled binary's decoder limit. CLI help validates the presence of options, not decoder capacity. Requests above 8 now require runtime fixture inference on the configured CLI and a compatible worker if present before transcription proceeds. The probe is cached for the current process by executable/model/settings fingerprint. The local CLI source hash changed from the worker build script's pinned revision; the production build must use the configured CLI until native worker compatibility with that source is verified. Do not patch or rebuild the external installation automatically.
 

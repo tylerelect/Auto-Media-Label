@@ -3253,7 +3253,7 @@ fn whisper_ui(ui: &mut egui::Ui, c: &mut Config, tab: &mut usize) {
                 ui,
                 "Beam size",
                 &mut w.beam,
-                "--beam-size; default 8; explores alternative candidate sequences (1–64).",
+                "--beam-size; default 12; explores alternative candidate sequences (1–64).",
             );
             number(
                 ui,
