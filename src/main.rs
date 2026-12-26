@@ -38,6 +38,8 @@ mod transcript_verification;
 mod ui;
 mod vision;
 mod vlm;
+mod waiting;
+mod waiting_ui;
 mod wav;
 mod webdav;
 mod whisper_settings;
@@ -214,6 +216,7 @@ enum Msg {
     Status(String),
     Progress(String, f32),
     ScanCount(usize),
+    PlanSaved(HashSet<String>),
     BatchStarted(Vec<String>),
     BatchProgress {
         index: usize,
@@ -1000,6 +1003,7 @@ fn retry_transient<T>(cancel: &AtomicBool, mut attempt: impl FnMut() -> Result<T
 }
 
 struct WorkerControl {
+    queued: Option<waiting::Request>,
     cancel: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
     current: Arc<queue::CurrentRecording>,
@@ -1016,6 +1020,7 @@ fn worker(
     control: WorkerControl,
 ) {
     let WorkerControl {
+        queued,
         cancel,
         pause,
         current,
@@ -1353,6 +1358,9 @@ fn worker(
             .into_iter()
             .filter(|m| stages.iter().any(|s| s.applies_to(m.kind)))
             .collect();
+        if let Some(request) = &queued {
+            request.check_revisions(targets.iter().copied())?;
+        }
         let has_video = targets.iter().any(|m| !m.is_still());
         let has_image = targets.iter().any(|m| m.is_still());
         if has_image && (stages.contains(&Stage::Ocr) || stages.contains(&Stage::Classification)) {
@@ -1426,6 +1434,9 @@ fn worker(
                 queue::Batch::schedule(&root, &c, force, &stages, &batch)?
             }
         };
+        let _ = tx.send(Msg::PlanSaved(
+            queue.items().iter().map(|m| m.key.clone()).collect(),
+        ));
         let force = queue.force();
         if !c.overflow_outputs.is_empty() && c.max_job_mib > 0 {
             status(&tx, "A bounded job uses one output volume so its cumulative write allowance stays enforced.");
@@ -2294,6 +2305,11 @@ struct ForecastKey {
 struct App {
     config: Config,
     config_path: String,
+    pending: waiting::Pending,
+    queue_notice: String,
+    active_keys: HashSet<String>,
+    queue_running: bool,
+    claimed_batch: bool,
     config_save_status: String,
     storage_capacity: Option<(String, u64, Instant)>,
     save_path: String,
@@ -2470,6 +2486,16 @@ impl App {
             }
         }
         let mut app = Self::empty(config, p, log);
+        match waiting::Pending::load(&app.queue_path()) {
+            Ok(queue) => {
+                if !queue.batches.is_empty() {
+                    app.stage_page = 1;
+                    app.queue_notice = "Waiting batches restored · review before starting.".into();
+                }
+                app.pending = queue;
+            }
+            Err(error) => app.queue_notice = format!("Load queue failed: {error:#}"),
+        }
         app.start(Job::Diagnose);
         app
     }
@@ -2486,6 +2512,11 @@ impl App {
         Self {
             config,
             config_path: p.clone(),
+            pending: waiting::Pending::default(),
+            queue_notice: String::new(),
+            active_keys: HashSet::new(),
+            queue_running: false,
+            claimed_batch: false,
             config_save_status: String::new(),
             storage_capacity: None,
             save_path: Path::new(&p)
@@ -2700,10 +2731,14 @@ impl App {
     }
 
     fn start(&mut self, j: Job) {
+        self.launch(j, None);
+    }
+
+    fn launch(&mut self, j: Job, queued: Option<waiting::Request>) {
         if self.rx.is_some() || self.folder_picker.is_some() {
             return;
         }
-        if let Job::Stages(stages) = j {
+        if let (Job::Stages(stages), None) = (j, &queued) {
             if !self.can_run_stages(stages) {
                 self.logs.push(
                     "Run blocked: verify selection, applicable stages and diagnostics".into(),
@@ -2722,6 +2757,7 @@ impl App {
             return;
         }
         if matches!(j, Job::Stages(_))
+            && queued.is_none()
             && (self.rows.is_empty()
                 || ((self.selected.is_empty() || self.selected.len() == self.rows.len())
                     && !self.confirm_library))
@@ -2766,15 +2802,22 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
-        let c = self.config.clone();
-        let selected = if matches!(j, Job::Scan | Job::RefreshScan | Job::RecoverScan) {
+        let mut c = self.config.clone();
+        let selected = if let Some(request) = &queued {
+            c.include_required_wav = request.wav;
+            request.items.keys().cloned().collect()
+        } else if matches!(j, Job::Scan | Job::RefreshScan | Job::RecoverScan) {
             HashSet::new()
         } else if matches!(j, Job::Stages(_)) && self.selected.is_empty() {
             self.rows.iter().map(|row| row.media.key.clone()).collect()
         } else {
             self.selected.clone()
         };
-        let force = self.force && !matches!(j, Job::Scan | Job::RefreshScan | Job::RecoverScan);
+        let force = queued.as_ref().map_or(self.force, |r| r.force)
+            && !matches!(j, Job::Scan | Job::RefreshScan | Job::RecoverScan);
+        self.active_keys = selected.clone();
+        self.claimed_batch = queued.is_some();
+        self.queue_running = self.claimed_batch;
         self.active_job = j;
         let available = self.stage_ready;
         let forecast_rows = if matches!(j, Job::Stages(_) | Job::Resume) {
@@ -2798,6 +2841,7 @@ impl App {
                 forecast_rows,
                 tx,
                 WorkerControl {
+                    queued,
                     cancel,
                     pause,
                     current,
@@ -2807,6 +2851,8 @@ impl App {
         self.rx = Some(rx);
     }
     fn poll(&mut self, ctx: &egui::Context) {
+        let mut plan_saved = false;
+        let mut disconnected = false;
         let mut done = None;
         let mut bound = None;
         let mut capacity = None;
@@ -3011,6 +3057,10 @@ impl App {
                         self.stage_progress = None;
                     }
                     Ok(Msg::ScanCount(n)) => self.scan_count = Some(n),
+                    Ok(Msg::PlanSaved(keys)) => {
+                        self.active_keys = keys;
+                        plan_saved = true;
+                    }
                     Ok(Msg::BatchStarted(paths)) => {
                         self.activity_selection = None;
                         self.file_progress = paths
@@ -3058,7 +3108,9 @@ impl App {
                             }
                         }
                     }
-                    Ok(Msg::BatchFinished(summary)) => self.batch_summary = Some(summary),
+                    Ok(Msg::BatchFinished(summary)) => {
+                        self.batch_summary = Some(summary);
+                    }
                     Ok(Msg::RetryState(state)) => self.retry_state = Some(state),
                     Ok(Msg::Done(ok)) => {
                         done = Some(ok);
@@ -3066,6 +3118,7 @@ impl App {
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
                         self.logs
                             .push("Worker disconnected without completion".into());
                         done = Some(false);
@@ -3073,6 +3126,13 @@ impl App {
                     }
                 }
             }
+        }
+        if plan_saved && self.pending.launching && self.claimed_batch {
+            self.edit_queue(|q| {
+                q.batches.remove(0);
+                q.launching = false;
+                Ok(())
+            });
         }
         if let Some(identity) = bound {
             let old = serde_json::to_vec(&self.config).ok();
@@ -3084,6 +3144,33 @@ impl App {
         }
         if done.is_some() {
             self.rx = None;
+            self.active_keys.clear();
+            if self.claimed_batch
+                && self.pending.launching
+                && done == Some(false)
+                && !disconnected
+                && !plan_saved
+            {
+                self.edit_queue(|q| {
+                    q.launching = false;
+                    Ok(())
+                });
+            }
+            self.claimed_batch = false;
+            if self.queue_running {
+                self.queue_running = false;
+                if done == Some(true)
+                    && !self.pause.load(Ordering::Relaxed)
+                    && !self.cancel.load(Ordering::Relaxed)
+                    && !self.pending.launching
+                    && !self.pending.batches.is_empty()
+                {
+                    self.start_next();
+                } else if !self.pending.batches.is_empty() && self.queue_notice.is_empty() {
+                    self.queue_notice =
+                        "Queue held · review the batch and choose Start next.".into();
+                }
+            }
             if done == Some(false)
                 && matches!(self.active_job, Job::Stages(_) | Job::Resume)
                 && self.batch_summary.is_none()
@@ -3830,7 +3917,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    !busy && !filtered.is_empty(),
+                    (!busy || self.processing_batch()) && !filtered.is_empty(),
                     egui::Button::new(format!("Select {} matches", filtered.len())),
                 )
                 .clicked()
@@ -3843,7 +3930,7 @@ impl App {
             let unfinished = summary.total - summary.processing[2];
             if ui
                 .add_enabled(
-                    !busy && unfinished > 0,
+                    (!busy || self.processing_batch()) && unfinished > 0,
                     egui::Button::new(format!("Select {unfinished} unfinished")),
                 )
                 .clicked()
@@ -5055,7 +5142,7 @@ impl App {
             self.config.include_required_wav,
             self.config.sound,
         );
-        self.rx.is_none()
+        (self.rx.is_none() || self.processing_batch())
             && self.folder_picker.is_none()
             && self.ready
             && self
@@ -5084,8 +5171,8 @@ impl App {
         use ui::commands::Command::*;
         let busy = self.rx.is_some() || self.folder_picker.is_some();
         match command {
-            RunSelected => self.can_run_stages(self.stages_selected),
-            RunAll => self.can_run_stages([true; 5]),
+            RunSelected => !busy && self.can_run_stages(self.stages_selected),
+            RunAll => !busy && self.can_run_stages([true; 5]),
             Retry => {
                 !busy
                     && self.ready
@@ -5447,10 +5534,20 @@ impl App {
             });
             if !self.options_open && !self.examples_open && !self.ocr_open {
                 if ui
-                    .selectable_label(self.stage_page == 1, "Queue & logs")
+                    .selectable_label(
+                        self.stage_page == 1,
+                        if self.pending.batches.is_empty() {
+                            "Queue & logs".to_owned()
+                        } else {
+                            format!("Queue & logs · {} waiting", self.pending.batches.len())
+                        },
+                    )
                     .clicked()
                 {
                     self.stage_page = if self.stage_page == 1 { 0 } else { 1 };
+                }
+                if !self.queue_notice.is_empty() {
+                    ui.label(&self.queue_notice);
                 }
                 if self.stage_page == 1 {
                     egui::ScrollArea::vertical()
@@ -6130,13 +6227,15 @@ impl App {
     }
 
     fn show_stage_controls(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let adding = self.processing_batch();
+        let busy = busy && !adding;
         let summary = self.summary(true);
         let has_video = summary.total > summary.still;
         let has_image = summary.still > 0;
         // Explicit confirmation is required for whole-library targets.
         let all_targets = self.selected.is_empty() || self.selected.len() == self.rows.len();
         ui.horizontal_wrapped(|ui| {
-        ui.add_enabled(!busy, egui::Checkbox::new(&mut self.config.include_required_wav, "Automatically extract required audio"))
+        ui.add_enabled(!busy && !adding, egui::Checkbox::new(&mut self.config.include_required_wav, "Automatically extract required audio"))
             .on_hover_text("Explicit permission to extract or reuse WAV before speech or enabled sound classification. Also applies to automatic jobs; saved batches retain their stage plan.");
         ui.add_enabled(
             !busy,
@@ -6181,11 +6280,17 @@ impl App {
             ui.vertical(|ui| {
                 let run = ui.add_enabled(
                     self.can_run_stages(self.stages_selected),
-                    egui::Button::new("Run").min_size(egui::vec2(64., 24.)),
+                    egui::Button::new(if adding { "Add to queue" } else { "Run" })
+                        .min_size(egui::vec2(64., 24.)),
                 );
                 let all = ui.add_enabled(
                     self.can_run_stages([true; 5]),
-                    egui::Button::new("Run all").small(),
+                    egui::Button::new(if adding {
+                        "Queue all stages"
+                    } else {
+                        "Run all"
+                    })
+                    .small(),
                 );
                 if run
                     .on_disabled_hover_text(
@@ -6193,12 +6298,20 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.start(Job::Stages(self.stages_selected));
+                    if adding {
+                        self.enqueue(self.stages_selected);
+                    } else {
+                        self.start(Job::Stages(self.stages_selected));
+                    }
                 } else if all
                     .on_disabled_hover_text("Verify readiness for all stages in Diagnostics.")
                     .clicked()
                 {
-                    self.start(Job::Stages([true; 5]));
+                    if adding {
+                        self.enqueue([true; 5]);
+                    } else {
+                        self.start(Job::Stages([true; 5]));
+                    }
                 }
             });
         });
@@ -6734,6 +6847,7 @@ impl App {
     }
 
     fn show_activity(&mut self, ui: &mut egui::Ui) {
+        self.show_waiting(ui);
         ui.heading("Activity");
         if !self.file_progress.is_empty() {
             let height = ui.text_style_height(&egui::TextStyle::Body) + 4.;
@@ -7710,6 +7824,78 @@ mod ui_tests {
             storage_probe: None,
             no_audio: false,
         }
+    }
+
+    #[test]
+    fn waiting_selection_survives_restart_and_rejects_duplicate_or_changed_work() {
+        let folder = std::env::temp_dir().join(safety::id());
+        fs::create_dir(&folder).unwrap();
+        let mut app = App::empty(
+            Config::default(),
+            folder.join("config.toml").to_string_lossy().into_owned(),
+            "Fixture".into(),
+        );
+        app.rows = (0..4).map(synthetic_library_row).collect();
+        for row in &mut app.rows {
+            row.output_root = folder.clone();
+        }
+        app.ready = true;
+        app.stage_ready = [true; 6];
+        let (tx, rx) = mpsc::channel();
+        app.rx = Some(rx);
+        app.active_job = Job::Stages([true; 5]);
+        app.active_keys.insert("synthetic-0".into());
+        let stages = [true, false, false, false, false];
+        app.selected.insert("synthetic-0".into());
+        app.enqueue(stages);
+        assert!(app.pending.batches.is_empty());
+        app.selected = HashSet::from(["synthetic-1".into(), "synthetic-2".into()]);
+        app.enqueue(stages);
+        assert!(app.selected.is_empty());
+        let restored = waiting::Pending::load(&app.queue_path()).unwrap();
+        assert_eq!(restored.batches.len(), 1);
+        let request = &restored.batches[0];
+        assert_eq!(request.items.len(), 2);
+        assert_eq!(request.stages, stages);
+        app.selected.insert("synthetic-2".into());
+        app.enqueue(stages);
+        assert_eq!(app.pending.batches.len(), 1);
+        app.config.whisper_settings.beam += 1;
+        assert!(request
+            .validate(&app.config, app.rows.iter().map(|r| &r.media))
+            .is_err());
+        app.config.whisper_settings.beam -= 1;
+        // A failed worker must leave the next request waiting for explicit review.
+        tx.send(Msg::Done(false)).unwrap();
+        app.poll(&egui::Context::default());
+        assert!(app.rx.is_none());
+        assert!(!app.queue_running);
+        assert_eq!(app.pending.batches.len(), 1);
+        let (tx, rx) = mpsc::channel();
+        app.rx = Some(rx);
+        app.queue_running = true;
+        app.rows[1].media.revision = "changed".into();
+        tx.send(Msg::Done(true)).unwrap();
+        app.poll(&egui::Context::default());
+        assert!(app.rx.is_none());
+        assert!(app.queue_notice.contains("changed"));
+        assert_eq!(app.pending.batches.len(), 1);
+
+        // Simulate a worker handing the first request to the existing retry journal.
+        let (tx, rx) = mpsc::channel();
+        app.rx = Some(rx);
+        app.claimed_batch = true;
+        app.queue_running = true;
+        app.pending.launching = true;
+        tx.send(Msg::PlanSaved(HashSet::from(["synthetic-1".into()])))
+            .unwrap();
+        tx.send(Msg::Done(false)).unwrap();
+        app.poll(&egui::Context::default());
+        let saved = waiting::Pending::load(&app.queue_path()).unwrap();
+        assert!(saved.batches.is_empty());
+        assert!(!saved.launching);
+        let mut stale = restored;
+        assert!(stale.save(&app.queue_path()).is_err());
     }
 
     #[test]

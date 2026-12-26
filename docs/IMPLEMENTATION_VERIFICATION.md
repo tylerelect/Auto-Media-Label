@@ -74,3 +74,7 @@ diff -qr "target/prod/Media Label.app" "/Applications/Media Label.app"
 Standard Rust tests passed 154, failed 0, skipped 25. Ten opt-in checks passed separately using synthetic media before rebuild. LaunchServices accepted the cached MP4. Visible playback and installed UI interaction remain unverified. Clippy reported 50 binary and 61 test warnings with 48 overlapping. Whisper CLI inference passed. The build skipped the persistent worker because its source revision was unsupported. Physical storage interruption, thermal transitions and independent classification accuracy remain open.
 
 Installed executable SHA-256 was `9316004c08b374897a02b4de8dedb4ee696d190ab798479ba0eefccdbcb0f005`. For rollback, quit the app, move the current bundle aside and restore `target/installed-backups/verified.GW4gWP/Media Label.app` to Applications. Verify the signature again.
+
+## Waiting batches — 2026-12-25
+
+The Rust queue regression uses a temporary configuration and synthetic media. It covers active and waiting duplicates, exact selection, reopening the waiting file, changed settings and revisions, failure hold, journal handoff and stale edits. The standard suite passed 155 tests with 25 ignored. Formatting and locked all-target checks passed. Installed visual interaction, interrupted launch recovery and live multi-volume handoff still need manual acceptance.

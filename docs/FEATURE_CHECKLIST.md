@@ -36,7 +36,7 @@ For the implemented desktop controls and workflows, see the [UI guide](UI_GUIDE.
 | When changing | Start in | Specification or evidence |
 | --- | --- | --- |
 | Desktop controls, labels, options | `src/main.rs`, `src/ribbon.rs`, `src/config.rs` | [UI rules](rust-clean-ui.md); preserve Whisper categories and validation |
-| Stages, dependencies, examples, resume | `src/stage_plan.rs`, `src/pipeline.rs`, `src/queue.rs`, `src/examples.rs`, `src/journal.rs`, `src/reuse_preview.rs` | [Feature specification](VIDEO_IMAGE_OCR_AND_TAGGING.md) |
+| Stages, dependencies, examples, resume | `src/stage_plan.rs`, `src/pipeline.rs`, `src/queue.rs`, `src/waiting.rs`, `src/waiting_ui.rs`, `src/examples.rs`, `src/journal.rs`, `src/reuse_preview.rs` | [Feature specification](VIDEO_IMAGE_OCR_AND_TAGGING.md) |
 | Video or still OCR, search and filters | `src/ocr.rs`, `src/still_ocr.rs`, `src/ocr_policy.rs`, `src/index.rs`, `native/diagnostics.swift` | [Video OCR](video-ocr.md), [OCR completion](OCR_COMPLETION.md) |
 | Journal, short form, food, calls, meetings or tags | `src/vision.rs`, `src/vlm.rs`, `src/classification.rs`, `src/review.rs`, `src/sound.rs` | [Pilot evidence](PILOT_VALIDATION.md); recheck categories and tags separately |
 | Whisper, transcripts, music markers | `src/whisper_worker.rs`, `src/wav.rs`, `src/subtitles.rs`, `src/sound.rs`, `native/whisper-worker.cpp` | [Development guide](DEVELOPMENT.md) |

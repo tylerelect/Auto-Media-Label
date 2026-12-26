@@ -617,7 +617,7 @@ fn default_whisper_arguments_match_requested_command() {
     let args = c.whisper_settings.args().unwrap();
     for (flag, value) in [
         ("--language", "en"),
-        ("--beam-size", "8"),
+        ("--beam-size", "12"),
         ("--max-context", "128"),
         ("--temperature", "0"),
         ("--vad-threshold", "0.35"),
@@ -902,6 +902,8 @@ fn whisper_without_version_transcribes_and_detects_executable_changes() {
     };
     c.whisper_settings.model = model.to_str().unwrap().into();
     c.whisper_settings.vad_model = model.to_str().unwrap().into();
+    // The synthetic CLI has no inference capability for the >8 decoder probe.
+    c.whisper_settings.beam = 8;
     c.whisper_settings.gpu = false; // Explicit CPU selection for this synthetic executable.
     let thermal = root.join("thermal-helper");
     safety::write_new(

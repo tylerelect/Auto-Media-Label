@@ -129,3 +129,7 @@ fixture_dir=$(mktemp -d)
 python3 tests/ocr_fixture.py "$fixture_dir" --mixed-only &&
 ORGANIZER_PLAYER_FIXTURE="$fixture_dir/dimensions-0.mp4" cargo test --locked real_default_player_cached_mp4 -- --ignored
 ```
+
+## Add media while processing
+
+Run `cargo test --locked waiting_selection`. With a small approved batch running, filter the library, select other files and click **Add to queue**. Add another selection with different stages. Check **Queue & logs** for counts and stage names. Move batches, remove a waiting entry and try **Hold after batch**. Choose **Start next** when idle and verify the saved selection. Check automatic handoff on a clean completion and a hold on cancellation. Reopen with pending work and verify explicit restart. If a launch was interrupted, check Retry / resume for a published plan before trying the waiting entry again.

@@ -1,5 +1,9 @@
 # Development checkpoint — macOS continuation
 
+## Waiting batches — 2026-12-25
+
+While a manual batch or retry runs, select library rows and choose Add to queue or Queue all stages. Queue & logs supports moving and removing waiting batches and holding after the current batch. The active worker keeps its own stage plan. A successful completion starts the next batch unless held. Processing errors, pause or cancellation hold waiting work. On restart, review the restored queue and choose Start next. See [verification](IMPLEMENTATION_VERIFICATION.md) for evidence.
+
 ## Applications verification — 2026-12-22
 
 Media Label 0.4.4 passed 154 standard Rust tests and 10 separately selected integration tests. All six Python scripts passed. The installed bundle matched production and passed strict signature verification and the native OCR smoke check. The active 50-field configuration matched the saved export and both volume identities matched. Samsung had only about 0.6 GiB above reserve. See [verification](IMPLEMENTATION_VERIFICATION.md) for limits and rollback.
